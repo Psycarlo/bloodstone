@@ -98,7 +98,11 @@ fn move_files(raw: [u8], folder: str, dir: str, state: std.sync.Mutex<Cellar>, m
             let size = if known is .Some((size, _)) { size } else {
                 let from = find_file(folder, m.hash)? ?? fail Bad { why: "${m.hash.text()} isn't in $folder" }
                 let size = std.sys.Fs.stat(from)?.len
-                if size + SPARE_ROOM > free_room(files_dir(dir)) { fail Refused { why: "there is no room for line $n and what comes after it" } }
+                if size + SPARE_ROOM > free_room(files_dir(dir)) {
+                    // What is copied already stays, so the next time goes on from here.
+                    let _ = unload(mut k, state, mut load)
+                    fail Refused { why: "there is no room for line $n and what comes after it" }
+                }
                 let (copied, hash) = copy_file(from, part)?
                 if hash != m.hash {
                     std.sys.Fs.remove(part)?
