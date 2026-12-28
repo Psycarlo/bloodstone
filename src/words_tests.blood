@@ -35,7 +35,7 @@ test "a search needs every word" {
 }
 
 test "letters of the world" {
-    let same: [(str, str); 16] = [
+    let same: [(str, str); 29] = [
         ("Café com açúcar, não há pão", "cafe ACUCAR nao ha pao"),
         ("cafe com acucar", "Café açúcar"),
         ("cafe\u{301}", "café"),
@@ -52,15 +52,35 @@ test "letters of the world" {
         ("bit12", "ＢＩＴ１２"),
         ("to the🚀moon", "moon the"),
         ("co\u{ad}ope\u{200d}rate", "cooperate"),
+        // One character or two, with an accent or without.
+        ("Vi\u{1ec7}t Nam", "vie\u{323}\u{302}t"),
+        ("Vi\u{1ec7}t Nam", "viet nam"),
+        ("\u{1ea4}m \u{1b0}\u{1a1}ng", "am uong"),
+        ("Bucure\u{219}ti", "bucures\u{326}ti"),
+        ("\u{386}\u{3bb}\u{3c6}\u{3b1}", "\u{3b1}\u{301}\u{3bb}\u{3c6}\u{3b1}"),
+        ("\u{3b1}\u{3bb}\u{3c6}\u{3b1}", "\u{3ac}\u{3bb}\u{3c6}\u{3b1}"),
+        ("\u{419}\u{43e}\u{433}\u{430}", "\u{438}\u{306}\u{43e}\u{433}\u{430}"),
+        // Vowels that are mostly left out: Arabic and Hebrew.
+        ("\u{645}\u{64f}\u{62d}\u{64e}\u{645}\u{651}\u{64e}\u{62f}", "\u{645}\u{62d}\u{645}\u{62f}"),
+        ("\u{623}\u{62d}\u{645}\u{62f}", "\u{627}\u{62d}\u{645}\u{640}\u{640}\u{62f}"),
+        ("\u{5e9}\u{5c1}\u{5b8}\u{5dc}\u{5d5}\u{5b9}\u{5dd}", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}"),
+        ("हिन्दी बिल्ली", "बिल्ली"),
+        ("हिन्दी", "हिन्दी"),
+        ("ไม้ไผ่", "ไม้"),
     ]
     for i in 0..same.len { assert finds(same[i].0, same[i].1)? }
-    let other: [(str, str); 6] = [
+    let other: [(str, str); 11] = [
         ("ビットコインを買う", "売る"),
         ("ビットコインを買う", "コビ"),
         ("比特币很好", "币特"),
         ("カ キ", "カキ"),
         ("カ、キ", "カキ"),
         ("カbキ", "カキ"),
+        ("दी हिन", "हिन्दी"),
+        ("बिल्ली", "ली"),
+        ("\u{5e9}\u{5be}\u{5dc}", "\u{5e9}\u{5dc}"),
+        ("ไม้", "ไม่"),
+        ("\u{1000}\u{103a}", "\u{1000}\u{1037}"),
     ]
     for i in 0..other.len { assert !finds(other[i].0, other[i].1)? }
 }

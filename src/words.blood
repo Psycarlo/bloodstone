@@ -8,8 +8,37 @@ const MOST_WORDS: u64 = 4096
 /// How many letters of a name are enough to find somebody: any number from two up to this.
 const BEGINNING: u64 = 20
 
-/// U+00C0 to U+017F without their accents, so that "cafe" finds "café". A dot stays what it is.
-const PLAIN: str = "aaaaaa.ceeeeiiii.nooooo.ouuuuy..aaaaaa.ceeeeiiii.nooooo.ouuuuy.yaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii..jjkk.llllllllllnnnnnn...oooooo..rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+/// U+00C0 to U+024F and U+1E00 to U+1EFF without their accents, so that "cafe" finds "café". A dot
+/// stays what it is.
+const PLAIN: str = "aaaaaa.ceeeeiiii.nooooo.ouuuuy..aaaaaa.ceeeeiiii.nooooo.ouuuuy.yaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii..jjkk.llllllllllnnnnnn...oooooo..rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs................................oo.............uu............................aaiioouuuuuuuuuu.aaaa....ggkkoooo..j...gg..nnaa....aaaaeeeeiiiioooorrrruuuusstt..hh......aaeeooooooooyy............................"
+const PLAIN_TOO: str = "aabbbbbbccddddddddddeeeeeeeeeeffgghhhhhhhhhhiiiikkkkkkllllllllmmmmmmnnnnnnnnoooooooopppprrrrrrrrssssssssssttttttttuuuuuuuuuuvvvvwwwwwwwwwwxxxxyyzzzzzzhtwy......aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeiiiioooooooooooooooooooooooouuuuuuuuuuuuuuyyyyyyyy......"
+
+/// The same for other scripts: letters that are often written as one character with their accent,
+/// and that some keyboards write as two.
+fn bare(c: u32) -> u32 {
+    match c {
+        0x03ac => 0x03b1,           // Greek
+        0x03ad => 0x03b5,
+        0x03ae => 0x03b7,
+        0x0390 | 0x03af | 0x03ca => 0x03b9,
+        0x03cc => 0x03bf,
+        0x03b0 | 0x03cb | 0x03cd => 0x03c5,
+        0x03ce => 0x03c9,
+        0x0439 | 0x045d => 0x0438,  // Cyrillic
+        0x0450 | 0x0451 => 0x0435,
+        0x0453 => 0x0433,
+        0x0457 => 0x0456,
+        0x045c => 0x043a,
+        0x045e => 0x0443,
+        0x0622 | 0x0623 | 0x0625 => 0x0627, // Arabic
+        0x0624 => 0x0648,
+        0x0626 => 0x064a,
+        0x06c0 => 0x06d5,
+        0x06c2 => 0x06c1,
+        0x06d3 => 0x06d2,
+        _ => c,
+    }
+}
 
 /// Takes text apart into words.
 struct Harvest {
@@ -83,9 +112,27 @@ fn is_dense(c: u32) -> bool {
         || c >= 0x20000
 }
 
-/// What is written inside of words without being a letter: accents that stand alone, and
-/// characters that nobody sees.
-fn is_silent(c: u32) -> bool { (c >= 0x0300 && c < 0x0370) || c == 0xad || c == 0x200c || c == 0x200d || c == 0xfe0f }
+/// What is written inside of words without being a letter: accents that stand alone, vowels that
+/// most people leave out, and characters that nobody sees.
+fn is_silent(c: u32) -> bool {
+    if c < 0x0300 { return c == 0xad }
+    c < 0x0370
+        || (c >= 0x0591 && c < 0x05c8 && c != 0x05be && c != 0x05c0 && c != 0x05c3 && c != 0x05c6)  // Hebrew
+        || (c >= 0x0610 && c < 0x061b) || c == 0x0640 || (c >= 0x064b && c < 0x0660) || c == 0x0670  // Arabic
+        || (c >= 0x06d6 && c < 0x06ee && c != 0x06dd && c != 0x06de && c != 0x06e9)
+        // India: what joins two consonants, and the dot under some. They have the same place in
+        // each script.
+        || (c >= 0x0900 && c < 0x0d80 && (c & 127 == 0x4d || c & 127 == 0x3c)) || c == 0x0dca
+        || c == 0x200c || c == 0x200d || c == 0xfe0f
+}
+
+/// Signs of scripts without spaces that aren't letters, but tell one word from another.
+fn is_sign(c: u32) -> bool {
+    c == 0x0e3a || (c >= 0x0e47 && c < 0x0e4f)                  // Thai
+        || c == 0x0eba || (c >= 0x0ec8 && c < 0x0ecf)           // Lao
+        || c == 0x1037 || c == 0x1039 || c == 0x103a            // Burmese
+        || (c >= 0x17c9 && c < 0x17d4) || c == 0x17dd           // Khmer
+}
 
 /// Reads the inside of a string in its canonical form. Whatever is escaped there isn't part of
 /// a word.
@@ -117,7 +164,7 @@ fn Harvest.read(mut h: Harvest, text: [u8]) {
 /// Takes a character that isn't in ASCII.
 fn Harvest.read_other(mut h: Harvest, char: std.text.Char) {
     if is_silent(char) { return }
-    if !std.text.is_alphanumeric(char) {
+    if !std.text.is_alphanumeric(char) && !is_sign(char) {
         h.end_word()
         h.before = .None
         return
@@ -143,11 +190,10 @@ fn Harvest.read_other(mut h: Harvest, char: std.text.Char) {
     if c >= 0xff10 && c < 0xff5b {
         // The wide letters and digits of Japanese keyboards.
         h.word.push_byte((c - 0xfee0).to_u8())
-    } else if c >= 0xc0 && c < 0x180 && PLAIN.byte((c - 0xc0).to_u64()) != '.' {
-        h.word.push_byte(PLAIN.byte((c - 0xc0).to_u64()))
-    } else {
-        let _ = h.word.push_scalar(c)
+        return
     }
+    let plain: u8 = if c >= 0xc0 && c < 0x250 { PLAIN.byte((c - 0xc0).to_u64()) } else if c >= 0x1e00 && c < 0x1f00 { PLAIN_TOO.byte((c - 0x1e00).to_u64()) } else { '.' }
+    if plain != '.' { h.word.push_byte(plain) } else { let _ = h.word.push_scalar(bare(c)) }
 }
 
 /// The hashes of all words, sorted.
