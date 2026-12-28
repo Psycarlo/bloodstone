@@ -33,16 +33,18 @@ fn short_reply(all: str) -> str {
 fn gate_of(header: str, body: str) -> str needs { Secp, Signing } fails { Bad, NoSecp } {
     let secp = SecpContext.open()?
     defer { SecpContext.close(move secp) }
-    let r = stranger(header, std.bytes.of_str(body), test_config()?, 1000, secp)
-    if r is .Some(reply) { "${reply.status} ${reply.body}" } else { "ok" }
+    match asker_of(header, std.bytes.of_str(body), test_config()?, 1000, secp) {
+        .Stranger { reply } => "${reply.status} ${reply.body}",
+        .Owner { until, .. } => "ok until $until",
+    }
 }
 
 test "only the owner manages the relay" {
     provide { Secp, Signing } {
         let body = "{\"method\":\"supportedmethods\",\"params\":[]}"
-        assert gate_of(approval(OWNER, SIGNED, 1000, SITE, "POST", body)?, body)? == "ok"
-        assert gate_of(approval(OWNER, SIGNED, 940, "wss://relay.example.com", "POST", body)?.replace("Nostr", "nostr"), body)? == "ok"
-        assert gate_of(approval(OWNER, SIGNED, 1060, "https://Relay.Example.com:443/", "POST", body)?, body)? == "ok"
+        assert gate_of(approval(OWNER, SIGNED, 1000, SITE, "POST", body)?, body)? == "ok until 1060"
+        assert gate_of(approval(OWNER, SIGNED, 940, "wss://relay.example.com", "POST", body)?.replace("Nostr", "nostr"), body)? == "ok until 1000"
+        assert gate_of(approval(OWNER, SIGNED, 1060, "https://Relay.Example.com:443/", "POST", body)?, body)? == "ok until 1120"
         assert gate_of(approval(MEMBER, SIGNED, 1000, SITE, "POST", body)?, body)? == "403 {\"error\":\"only the owner of this relay may do that\"}"
         let good = approval(OWNER, SIGNED, 1000, SITE, "POST", body)?
         assert gate_of(good, body.replace("supported", "Supported"))?.starts_with("401 {\"error\":\"the signature is for another request")
@@ -126,6 +128,10 @@ test "what follows from a call" {
     assert now(mut r, .AllowKind { kind: 7 }) == "ok" && list(r, .DeniedKinds) == "[]" && list(r, .AllowedKinds) == "[]"
     assert now(mut r, .AllowKind { kind: 1 }) == "ok" && now(mut r, .AllowKind { kind: 1 }) == "ok" && list(r, .AllowedKinds) == "[1]"
     assert now(mut r, .DenyKind { kind: 1 }) == "ok" && list(r, .DeniedKinds) == "[1]" && list(r, .AllowedKinds) == "[]"
+    // That the only one is gone doesn't let the others in.
+    for kind in [1u64, 4] { assert r.refusal(made(1, kind, 5, "[]", "")?) is .Some(_) }
+    assert now(mut r, .AllowKind { kind: 1 }) == "ok" && list(r, .DeniedKinds) == "[]" && list(r, .AllowedKinds) == "[1]"
+    assert r.refusal(made(1, 1, 5, "[]", "")?) is .None && r.refusal(made(1, 4, 5, "[]", "")?) is .Some(_)
     // What isn't there can be taken back all the same.
     for call in [Call.UnbanKey { key: [9; 32] }, Call.UnbanEvent { id: [9; 32] }, Call.Unblock { ip: "192.0.2.1" }, Call.UnallowKey { key: [9; 32] }] {
         assert now(mut r, call) == "ok"
@@ -195,6 +201,48 @@ test "the owner manages a running relay" {
         let d = x.guest()?
         defer { Guest.leave(move d) }
         assert x.knock(mut d, KNOCK)?.starts_with("HTTP/1.1 101 ")
+    }
+}
+
+test "a call of the owner works once" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(open_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let ban = order_of(OWNER, "{\"method\":\"banevent\",\"params\":[\"${hex_of([7u8; 32])}\"]}")?
+        assert short_reply(x.ask(ban)?) == "200 {\"result\":true}"
+        assert x.manage("{\"method\":\"unbanevent\",\"params\":[\"${hex_of([7u8; 32])}\"]}")? == "200 {\"result\":true}"
+        assert short_reply(x.ask(ban)?) == "401 {\"error\":\"this signature was already used\"}"
+        assert read_rules("/d")?.banned_events.len() == 0
+        // Two questions in the same second have the same signature.
+        let list = order_of(OWNER, "{\"method\":\"listbannedevents\"}")?
+        for _i in 0..2 { assert short_reply(x.ask(list)?) == "200 {\"result\":[]}" }
+        // A signature is remembered for as long as it is good.
+        assert x.h.is_first([1; 32], 100, 50) && x.h.is_first([2; 32], 200, 50) && !x.h.is_first([1; 32], 100, 100)
+        assert x.h.is_first([3; 32], 300, 101) && !x.h.is_first([2; 32], 200, 101)
+        let kept = x.h.used.with { all => all.len() }
+        // The ban, its end, and two of these three.
+        assert kept == 4
+    }
+}
+
+test "an answer that took the writer long" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let x = House.open(open_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let g = x.guest()?
+        defer { Guest.leave(move g) }
+        x.send(mut g, std.bytes.of_str(order_of(OWNER, "{\"method\":\"listblockedips\"}")?))?
+        while std.sync.Channel.len(x.h.tasks) == 0 { x.lounge.go_round(mut x.desk, mut x.w, x.h, 500000)? }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 30000000000 })
+        x.round()?
+        // The answer is there, and so is the time to look for clients that take too long.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2000000000 })
+        for _i in 0..4000 {
+            g.read()
+            if g.over { break }
+            x.round()?
+        }
+        assert short_reply(std.text.from_utf8_lossy(g.got.view_of())) == "200 {\"result\":[]}"
     }
 }
 

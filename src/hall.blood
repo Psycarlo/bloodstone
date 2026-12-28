@@ -72,6 +72,10 @@ pub fn Gate.new(c: Config, key: std.crypto.SipKey, now: u64) -> Gate {
     }
 }
 
+/// A signature of the owner under a call that was carried out, and until when it is good.
+@derive(Copy)
+struct Used { signature: [u8; 32], until: u64 }
+
 /// Not marked `linear`, though its parts are: a struct with that mark can't be shared by threads.
 pub struct Hall {
     shelf: std.sync.Mutex<Shelf>,
@@ -81,6 +85,7 @@ pub struct Hall {
     owner: [u8; 32],
     /// Only the writer changes the rules.
     policy: std.sync.Mutex<Policy>,
+    used: std.sync.Mutex<Vec<Used>>,
     /// Whether answers and news have to wait until the event is safe from a loss of power.
     waits: bool,
     tasks: std.sync.Channel<Task>,
@@ -103,6 +108,7 @@ pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, c: Conf
         gate: std.sync.Mutex.new(move gate),
         owner: c.owner,
         policy: std.sync.Mutex.new(Policy { listed: listed.clone(), rules: rules.clone() }),
+        used: std.sync.Mutex.new([]),
         waits: c.waits,
         tasks: std.sync.Channel.new(0),
         waiting: std.sync.Atomic.new(0),
@@ -113,11 +119,12 @@ pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, c: Conf
 }
 
 pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
-    let Hall { shelf, writer, gate, owner: _, policy, waits: _, tasks, waiting, inboxes, ears, tallies } = move h
+    let Hall { shelf, writer, gate, owner: _, policy, used, waits: _, tasks, waiting, inboxes, ears, tallies } = move h
     Shelf.close(std.sync.Mutex.into_inner(move shelf))
     Writer.close(std.sync.Mutex.into_inner(move writer))
     let _ = std.sync.Mutex.into_inner(move gate)
     let _ = std.sync.Mutex.into_inner(move policy)
+    let _ = std.sync.Mutex.into_inner(move used)
     std.sync.Channel.close_drain(move tasks) { move _t => () }
     let _ = std.sync.Atomic.into_inner(move waiting)
     let _ = std.sync.Mutex.into_inner(move tallies)
@@ -187,6 +194,19 @@ fn Hall.order(h: Hall, move o: Order) -> bool {
             h.waiting.fetch_sub(size, .Relaxed)
             false
         },
+    }
+}
+
+/// Whether a signature under a call comes for the first time. From then on it doesn't.
+fn Hall.is_first(h: Hall, signature: [u8; 32], until: u64, now: u64) -> bool {
+    h.used.with { mut all =>
+        // The others are too old to be accepted.
+        all = [u for u in all if u.until >= now]
+        for u in all {
+            if std.bytes.eq(u.signature, signature) { return false }
+        }
+        all.push(Used { signature: signature, until: until })
+        true
     }
 }
 

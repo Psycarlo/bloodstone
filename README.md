@@ -63,7 +63,7 @@ The owner can ban and allow people, events and kinds, block addresses and rename
 nak admin banpubkey --pubkey <hex> --reason "spam" --prompt-sec wss://relay.example.com
 ```
 
-A ban applies at once, also deletes what is stored, and holds for backups that are imported later. The rules are kept in `rules.json` in the data directory. They aren't part of an export.
+A ban applies at once, also deletes what is stored, and holds for backups that are imported later. The rules are kept in `rules.json` in the data directory. They aren't part of an export. Once a kind is allowed, all others are refused; to undo that, empty `allowed_kinds` in the file and restart.
 
 ### Putting it online
 

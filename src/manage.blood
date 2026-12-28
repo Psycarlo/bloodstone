@@ -127,6 +127,20 @@ fn call_of(method: str, params: std.json.Cursor) -> Call fails { std.json.Bad, B
     fail Bad { why: "this relay doesn't know this method" }
 }
 
+/// Whether the call only wants to know something.
+fn Call.only_asks(c: Call) -> bool {
+    match c {
+        .Methods => true,
+        .BannedKeys => true,
+        .AllowedKeys => true,
+        .BannedEvents => true,
+        .AllowedKinds => true,
+        .DeniedKinds => true,
+        .Blocked => true,
+        _ => false,
+    }
+}
+
 fn rpc(status: u32, move body: str) -> Reply { Reply { status: status, kind: RPC, body: body } }
 
 fn rpc_error(status: u32, why: str) -> Reply {
@@ -180,33 +194,41 @@ fn Event.says(e: Event, name: str, value: [u8]) -> bool {
     std.bytes.eq(cut(e.tags_text(), tag.value), value)
 }
 
-/// Why the owner didn't sign this request, if that is so: `header` is what it has for
-/// "Authorization", and `now` the time in seconds.
-fn stranger(header: str, body: [u8], c: Config, now: u64, secp: SecpContext) -> Option<Reply> needs { Secp } {
+/// Who a request is from.
+enum Asker {
+    /// The owner, whose signature has this id and is good until then.
+    Owner { signature: [u8; 32], until: u64 }
+    /// Somebody else, and this is the answer.
+    Stranger { reply: Reply }
+}
+
+/// Looks for the owner's signature under a request: `header` is what it has for "Authorization",
+/// and `now` the time in seconds.
+fn asker_of(header: str, body: [u8], c: Config, now: u64, secp: SecpContext) -> Asker needs { Secp } {
     let raw = std.bytes.of_str(header)
-    if raw.len() < 6 || !is_word(raw[0..6], "nostr ") { return .Some(rpc_error(401, "the owner has to sign this (NIP-98)")) }
-    let text = std.enc.base64_decode_vec(trimmed(raw[6..raw.len()]), .Standard) ?? return .Some(rpc_error(401, "the signature isn't in base64"))
+    if raw.len() < 6 || !is_word(raw[0..6], "nostr ") { return .Stranger { reply: rpc_error(401, "the owner has to sign this (NIP-98)") } }
+    let text = std.enc.base64_decode_vec(trimmed(raw[6..raw.len()]), .Standard) ?? return .Stranger { reply: rpc_error(401, "the signature isn't in base64") }
     let e = try {
         std.bytes.validate_utf8(text.view_of())?
         parse_event(text.view_of())?
-    } catch { _ => return .Some(rpc_error(401, "the signature isn't an event")) }
-    if e.kind != SIGNED { return .Some(rpc_error(401, "the signature has the wrong kind")) }
-    if !std.bytes.eq(e.author, c.owner) { return .Some(rpc_error(403, "only the owner of this relay may do that")) }
-    if e.time + SIGNED_WINDOW < now || now + SIGNED_WINDOW < e.time { return .Some(rpc_error(401, "the signature is too old, or from the future")) }
-    if !e.says("method", b"POST") { return .Some(rpc_error(401, "the signature is for another method")) }
+    } catch { _ => return .Stranger { reply: rpc_error(401, "the signature isn't an event") } }
+    if e.kind != SIGNED { return .Stranger { reply: rpc_error(401, "the signature has the wrong kind") } }
+    if !std.bytes.eq(e.author, c.owner) { return .Stranger { reply: rpc_error(403, "only the owner of this relay may do that") } }
+    if e.time + SIGNED_WINDOW < now || now + SIGNED_WINDOW < e.time { return .Stranger { reply: rpc_error(401, "the signature is too old, or from the future") } }
+    if !e.says("method", b"POST") { return .Stranger { reply: rpc_error(401, "the signature is for another method") } }
     let right = false
     if e.find_tag("u") is .Some(tag) {
         right = same_origin(as_relay(cut(e.tags_text(), tag.value)).view_of(), std.bytes.of_str(c.url))
     }
-    if !right { return .Some(rpc_error(401, "the signature is for another address than ${c.url}")) }
+    if !right { return .Stranger { reply: rpc_error(401, "the signature is for another address than ${c.url}") } }
     let h = std.crypto.Sha256.new()
     h.update(body)
     let sum = std.crypto.Sha256.finish(mut h)
-    if !e.says("payload", std.bytes.of_str(std.enc.hex_str(sum[0..32]))) { return .Some(rpc_error(401, "the signature is for another request")) }
+    if !e.says("payload", std.bytes.of_str(std.enc.hex_str(sum[0..32]))) { return .Stranger { reply: rpc_error(401, "the signature is for another request") } }
     if !std.bytes.eq(e.true_id(), e.id) || !secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) {
-        return .Some(rpc_error(401, "the signature is wrong"))
+        return .Stranger { reply: rpc_error(401, "the signature is wrong") }
     }
-    .None
+    .Owner { signature: e.id, until: e.time + SIGNED_WINDOW }
 }
 
 fn without(all: Vec<u64>, kind: u64) -> Vec<u64> { [k for k in all if k != kind] }
@@ -238,7 +260,7 @@ fn Rules.obey(mut r: Rules, listed: Members, owner: [u8; 32], call: Call) fails 
             if !r.allowed_kinds.contains(kind) && (!denied || r.allowed_kinds.len() > 0) { r.allowed_kinds.push(kind) }
         },
         .DenyKind { kind } => {
-            r.allowed_kinds = without(r.allowed_kinds, kind)
+            // It stays among the allowed ones: without any, all others would be taken.
             if !r.denied_kinds.contains(kind) { r.denied_kinds.push(kind) }
         },
         .Block { ip, reason } => { r.blocked.insert(ip.clone(), reason.clone()) },
@@ -272,7 +294,7 @@ fn Rules.list(r: Rules, listed: Members, call: Call) -> Option<std.bytes.Bytes> 
             push_reasons(mut out, "pubkey", all, "")
         },
         .BannedEvents => push_reasons(mut out, "id", r.banned_events, ""),
-        .AllowedKinds => push_kinds(mut out, r.allowed_kinds),
+        .AllowedKinds => push_kinds(mut out, [k for k in r.allowed_kinds if !r.denied_kinds.contains(k)]),
         .DeniedKinds => push_kinds(mut out, r.denied_kinds),
         .Blocked => push_reasons(mut out, "ip", r.blocked, ""),
         _ => return .None,

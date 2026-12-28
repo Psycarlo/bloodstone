@@ -183,11 +183,17 @@ fn Worker.reply_to(w: Worker, h: Hall, r: Request) -> Reply {
 /// answer.
 fn Worker.hand_over(w: Worker, h: Hall, seat: Seat, r: Request, body: [u8]) -> Option<Reply> needs { std.sys.Clock, Secp } {
     if r.path != "/" && r.path != "/private" { return .Some(plain(404, "There is no relay here")) }
-    let problem = stranger(r.authorization, body, w.config, seconds_now(), w.secp)
-    if problem is .Some(_) { return problem }
-    match parse_call(body) {
-        .No { reply } => .Some(reply),
-        .Call { call } => if h.manage(seat, call) { .None } else { .Some(plain(503, "The relay is stopping")) },
+    let now = seconds_now()
+    match asker_of(r.authorization, body, w.config, now, w.secp) {
+        .Stranger { reply } => .Some(reply),
+        .Owner { signature, until } => match parse_call(body) {
+            .No { reply } => .Some(reply),
+            .Call { call } => {
+                // Whoever has seen a request could send it again, after the owner has changed it back.
+                if !call.only_asks() && !h.is_first(signature, until, now) { return .Some(rpc_error(401, "this signature was already used")) }
+                if h.manage(seat, call) { .None } else { .Some(plain(503, "The relay is stopping")) }
+            },
+        },
     }
 }
 
@@ -541,7 +547,7 @@ fn Lounge.show_out(mut g: Lounge, mut poll: std.sys.Poller, w: Worker, h: Hall) 
 
 /// Deals with what the writer and others left for this thread. What the clients get to hear of it
 /// goes out in the next round.
-fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: Hall) needs { std.sys.Net, std.sys.Poll } {
+fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: Hall, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let (done, news, standing, replies) = h.inboxes[w.server].with { mut b =>
         (std.mem.replace(mut b.done, []), std.mem.replace(mut b.news, []), std.mem.replace(mut b.standing, .None), std.mem.replace(mut b.replies, []))
     }
@@ -561,6 +567,8 @@ fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: 
         if c.serial == a.seat.serial {
             push_reply(mut c.outbox, a.reply, false)
             c.waiting = false
+            // The time that the writer took isn't the client's.
+            c.since = now
             c.last = true
             c.more = true
         }
@@ -647,7 +655,7 @@ fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64
         if token == LISTENER {
             g.accept_all(mut d.poll, h.inboxes[w.server], d.listener, now)
         } else if token == EAR {
-            g.read_inbox(mut d.poll, mut w, h)
+            g.read_inbox(mut d.poll, mut w, h, now)
         } else {
             let fd = token.to_i32()
             if g.conns.get_view(fd) is .Some(c) {
@@ -663,7 +671,7 @@ fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64
     if now <= d.swept + NS { return }
     d.swept = now
     // The first time round, there may be something from before the ear was there.
-    g.read_inbox(mut d.poll, mut w, h)
+    g.read_inbox(mut d.poll, mut w, h, now)
     g.sweep(mut d.poll, h.inboxes[w.server], now)
     g.end_syncs(mut d.poll, h.inboxes[w.server], now)
     g.unpin(mut w)
