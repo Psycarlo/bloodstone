@@ -75,7 +75,7 @@ With `BLOODSTONE_BLOSSOM=true`, Bloodstone is also a [Blossom](https://github.co
 
 One file may have up to 110 MB, and all of them 10 GB together. [Both can be changed](.env.example). When it's full, uploads are refused and nothing is deleted. A member can have up to 64 uploads on their way at once.
 
-Whoever uploaded a file can delete it, and the owner can delete any. A ban also deletes the files of whoever is banned, while those of members who are only taken off the list stay.
+Whoever uploaded a file can delete it, and the owner can delete any. A ban also deletes the files of whoever is banned, while those of members who are only taken off the list stay. Browsers and CDNs that already have a file may keep their copy.
 
 ### Putting it online
 
@@ -104,7 +104,7 @@ A private relay lets an address open 9 connections at once and then 3 every 5 mi
 
 Exporting works while the relay runs. Importing needs it stopped, checks every signature, and changes nothing the second time. Names ending in `.jsonl` give plain text instead of a zip.
 
-Files aren't part of an export. To back them up, copy `files.jsonl` from the data directory first, and then the directory `files`. That works while the relay runs, too.
+Files aren't part of an export. To back them up, copy `files.jsonl` from the data directory first, and then the directory `files`. That works while the relay runs, too. If `cp` complains that a file vanished, that was an unfinished upload or a file that was just deleted.
 
 ### Moving from Haven
 
@@ -121,6 +121,8 @@ The files on Haven's Blossom server come along like this, where `blossom` is Hav
 ./haven backup -r blossom files.jsonl
 ./bloodstone import-files files.jsonl blossom
 ```
+
+Running it again only brings what isn't here, and that includes files that were deleted here since.
 
 ## Benchmark
 
