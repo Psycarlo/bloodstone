@@ -28,6 +28,14 @@ pub struct Request {
     about: About,
 }
 
+/// The query has a value of that name.
+fn Request.query_has(r: Request, name: str) -> bool {
+    for item in r.query.split("&") {
+        if item == name || item.starts_with("$name=") { return true }
+    }
+    false
+}
+
 /// The headers that are about a file.
 pub struct About {
     kind: str = "",
