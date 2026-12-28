@@ -120,7 +120,10 @@ fn Files.reserve(f: Files, o: Offer, asks: bool) -> Option<(u32, str)> needs { S
         let (all, own) = c.coming(o.key)
         // A file that is there already takes no more room in the end.
         let known = true
-        for hash in o.hashes { if !c.files.contains(hash) { known = false } }
+        for hash in o.hashes {
+            // With another size it's another file, whatever its name.
+            if !(match c.files.get_view(hash) { .Some(k) => k.size == o.size, .None => false }) { known = false }
+        }
         if !known && c.bytes + all + o.size > f.most || all + o.size + SPARE_ROOM > free { return .Some((507, "there is no room left")) }
         // One member can't take all of it with uploads that never end.
         if own > 0 && own + o.size > f.most / 2 { return .Some((429, "too much is on its way from you, try again later")) }

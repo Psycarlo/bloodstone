@@ -124,6 +124,12 @@ test "one member can't take all the room" {
         x.send(mut g, body.view_range(5, 3000000))?
         assert x.listen(mut g)?.starts_with("201 ")
         assert gist(x.ask(mine)?).starts_with("200 ")
+        // What is there already needs no room. Something else with its name does.
+        assert x.uploads(OWNER, "one")? == "201"
+        let again = "HEAD /upload HTTP/1.1\r\nX-SHA-256: ${sum_in(body.view_of()).text()}\r\nX-Content-Type: text/plain\r\n${pass_to(MEMBER, "upload", sum_in(body.view_of()))?}X-Content-Length: "
+        x.h.files[0].cellar.with { mut c => c.bytes = c.bytes + 4000000 }
+        assert gist(x.ask("${again}3000000\r\n\r\n")?).starts_with("200 ")
+        assert gist(x.ask("${again}3000001\r\n\r\n")?) == "507 (there is no room left)"
     }
 }
 
