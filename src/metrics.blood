@@ -89,7 +89,21 @@ fn Hall.metrics(h: Hall, members: u64) -> str {
     for (result, n) in [("accepted", t.accepted), ("duplicate", t.known), ("refused", t.refused)] { out.push_str("bloodstone_events_received_total{result=\"$result\"} $n\n") }
     push_about(mut out, "events_sent_total", "counter", "Events to clients: stored ones that they asked for, and new ones.")
     for (what, n) in [("stored", t.stored), ("new", t.news)] { out.push_str("bloodstone_events_sent_total{type=\"$what\"} $n\n") }
+    for i in 0..h.files.len() { h.files[i].push_numbers(mut out) }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+fn Files.push_numbers(f: Files, mut out: std.bytes.Bytes) {
+    let (files, size) = f.cellar.with { c => (c.files.len(), c.bytes) }
+    push_number(mut out, "files", "gauge", "Files that are stored.", files)
+    push_number(mut out, "files_bytes", "gauge", "Size of the files that are stored.", size)
+    f.traffic.with { t =>
+        push_number(mut out, "transfers", "gauge", "Uploads and downloads that are running.", t.running)
+        push_number(mut out, "uploads_total", "counter", "Files that were uploaded.", t.uploads)
+        push_number(mut out, "uploads_bytes_total", "counter", "Bytes of uploads.", t.taken)
+        push_number(mut out, "downloads_total", "counter", "Files that were downloaded, whole or in part.", t.downloads)
+        push_number(mut out, "downloads_bytes_total", "counter", "Bytes of downloads.", t.given)
+    }
 }
 
 /// Whether a request's "authorization" has the token.

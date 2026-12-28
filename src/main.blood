@@ -144,6 +144,10 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
     let most = max_u64((descriptors - min_u64(descriptors, spare)) / c.threads, 16)
     let listener = open_listener(c.listen)?
     let events = h.shelf.with { s => s.book.live }
+    if c.blossom {
+        let (files, size) = h.files[0].cellar.with { cellar => (cellar.files.len(), cellar.bytes) }
+        std.sys.Stdio.eprintln("${counted(files, "file")} with ${size / 1000000} of ${c.max_files / 1000000} MB")
+    }
     std.sys.Stdio.eprintln("${counted(events, "event")}, ${counted(h.standing().members.keys.len(), "member")}, listening on ${c.listen.text()} for ${c.url}. ${c.access()}")
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []

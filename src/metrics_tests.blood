@@ -129,3 +129,22 @@ test "threads add up" {
     assert a.messages == [2, 2, 2, 2, 2, 2, 2, 2, 10]
     assert [a.opened, a.accepted, a.known, a.refused, a.stored, a.news, a.connections, a.subscriptions, a.held] == [2, 4, 6, 8, 10, 12, 14, 16, 18]
 }
+
+test "numbers about files" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let c = files_config()?
+        c.metrics_token = TOKEN
+        let x = House.open(c, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        assert x.uploads(MEMBER, "a stone")? == "201"
+        assert x.uploads(MEMBER, "a stone")? == "200"
+        assert x.uploads(9, "a stone")?.starts_with("403")
+        x.ask("GET /${sum_for("a stone").text()} HTTP/1.1\r\n\r\n")?
+        x.wait(2)?
+        let page = x.ask("GET /metrics HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer $TOKEN\r\n\r\n")?
+        for (name, n) in [("files", "1"), ("files_bytes", "7"), ("transfers", "0"), ("uploads_total", "2"), ("uploads_bytes_total", "14"), ("downloads_total", "1"), ("downloads_bytes_total", "7")] {
+            assert number_in(page, name) == n
+        }
+        assert x.ask("GET / HTTP/1.1\r\n\r\n")?.contains("stores files")
+    }
+}

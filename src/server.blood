@@ -179,7 +179,8 @@ fn Worker.reply_to(w: Worker, h: Hall, r: Request) -> Reply {
     if r.path != "/" && r.path != "/private" { return plain(404, "There is nothing here") }
     if r.wants_info { return Reply { status: 200, kind: "application/nostr+json", body: w.config.info(w.standing.rules) } }
     let path = if r.path == "/" { "" } else { r.path }
-    plain(200, "${w.standing.rules.name ?? w.config.name}\n\nThis is a nostr relay. ${w.config.access()} Its address is ${w.config.url}$path")
+    let files = if w.config.blossom { " It also stores files (Blossom): members upload them, and anyone who has the link can open them." } else { "" }
+    plain(200, "${w.standing.rules.name ?? w.config.name}\n\nThis is a nostr relay. ${w.config.access()} Its address is ${w.config.url}$path$files")
 }
 
 /// Hands a request to manage the relay to the writer, if it is the owner's. Otherwise, gives the

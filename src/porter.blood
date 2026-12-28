@@ -184,7 +184,10 @@ fn Porter.begin(mut p: Porter, f: Files, move parcel: Parcel, now: u64) needs { 
                     x.say(reply)
                 }
             }
-            if x.stage == .Taking && early.len() > 0 { x.store(f, early.view_of()) }
+            if x.stage == .Taking && early.len() > 0 {
+                p.news.taken = p.news.taken + early.len()
+                x.store(f, early.view_of())
+            }
         },
     }
     p.go_on(f, fd, move x, now)

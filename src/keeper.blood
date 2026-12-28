@@ -8,7 +8,8 @@ const BUNDLE: u64 = 64
 /// How much of the disk uploads leave free, in bytes, so that events can still be saved.
 const SPARE_ROOM: u64 = 1000000000
 
-/// How many files may be on their way for one client. Proxies open many connections at once.
+/// How many files may be on their way for one client, at most. Proxies open many connections at
+/// once.
 const MAX_HAULS: u64 = 256
 
 /// What the keeper does.
@@ -86,7 +87,8 @@ fn Files.admit(f: Files, client: u64) -> Option<(u32, str)> {
     f.traffic.with { mut t =>
         let n = t.clients.get(client) ?? 0
         if t.running >= f.most_hauls { return .Some((503, "too many files are on their way, try again later")) }
-        if n >= MAX_HAULS { return .Some((429, "too many files are on their way to you, try again later")) }
+        // Nobody gets to keep everybody else out.
+        if n >= min_u64(MAX_HAULS, f.most_hauls / 2) { return .Some((429, "too many files are on their way to you, try again later")) }
         t.running = t.running + 1
         t.clients.insert(client, n + 1)
         .None
