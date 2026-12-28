@@ -169,6 +169,20 @@ strfry collects new events for 100 ms before it sends them on, which is a choice
 
 Bloodstone reads its whole file at the start and keeps every index in memory. Relays that keep their index on the drive start faster, and Haven with LMDB also needs less memory. It held fewer events at the end though, 39,000 against 188,000, because it takes fewer in the same time.
 
+**Files**, against the same Haven. Bloodstone confirms an upload when the drive has the file, Haven before that.
+
+| | Bloodstone | Haven |
+| --- | ---: | ---: |
+| Downloads per second, 10 KB, 2,000 files stored | **27,200** | 1,480 |
+| Downloads per second, 1 MB | **7,930** | 5,770 |
+| Downloads per second, 100 MB | 121 | **135** |
+| Uploads per second, 10 KB | 462 | **1,950** |
+| Uploads per second, 1 MB | 168 | **2,220** |
+| Uploads per second, 100 MB | 13 | **23** |
+| Memory while 8 clients upload 100 MB each | **6 MB** | 1,657 MB |
+
+Haven wins the uploads because it doesn't wait. It also keeps each file in memory until it has all of it, while Bloodstone writes it to the drive as it comes in. For a download, Haven goes through its list of files, so it gets slower with more of them: 12,100 per second with 200 files, 1,500 with 2,000.
+
 By default Bloodstone doesn't wait for the drive, so a power cut can cost the last events. `BLOODSTONE_WAIT_FOR_DISK=true` makes it wait, as in the first table.
 
 <details>
@@ -183,6 +197,7 @@ By default Bloodstone doesn't wait for the drive, so a power cut can cost the la
 - **Memory:** with 1,000 connections, after all the other tests.
 - **strfry and nostr-rs-relay:** built from source with the settings they ship with, except that strfry was told to accept old events. nostr-rs-relay left 11 to 19 requests per run without an answer. Its requests per second for 50 events change a lot from run to run (2,050 to 3,020), so that number is the median of 17 runs.
 - **Haven:** only its private relay was running (`RELAYS="private"`), with the default database settings. With `BADGER_PROFILE="low-memory"` it used 406 MB, started in 78 ms, read about 5% fewer events and wrote 13% fewer (one run).
+- **Files:** 16 clients, or 8 with 100 MB. Random bytes, each upload with its own token. 2,000 files with 10 KB, 400 with 1 MB and 24 with 100 MB. Downloads came from the system's memory, not from the drive, and each file was compared once with what was uploaded. Haven kept its list in Badger and had its limits raised. macOS is slow at bringing data to the drive here, too.
 - **Not measured:** speed on Linux, slow networks, and days of use.
 
 </details>
