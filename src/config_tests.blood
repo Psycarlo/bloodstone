@@ -1,0 +1,63 @@
+namespace bloodstone
+
+priv fn config_of(text: str) -> Config fails { Bad } {
+    provide { std.sys.Env = std.sys.Env.Empty } { read_config(parse_env(std.bytes.of_str(text))?)? }
+}
+
+priv fn complaint(text: str) -> str {
+    try {
+        let _ = config_of("OWNER_NPUB=$NPUB\nRELAY_URL=relay.example.com\n$text")?
+        "fine"
+    } catch { Bad { why } => why }
+}
+
+test "a file of settings" {
+    let c = config_of("# Haven's\nOWNER_NPUB=\"$NPUB\"\r\nRELAY_URL=\"relay.utxo.one\"\n\nRELAY_BIND_ADDRESS=\"127.0.0.1\" # not for all\nexport RELAY_PORT=4000 # a port\nPRIVATE_RELAY_NAME='it''s'\nPRIVATE_RELAY_NAME=\"utxo's \\\"private\\\" relay\"\nPRIVATE_RELAY_DESCRIPTION=drafts # and more\nLISTS_RELOAD_INTERVAL=1m30s\n".replace("'it''s'", "'x'"))?
+    assert c.url == "wss://relay.utxo.one"
+    assert std.sys.SocketAddr.text(c.listen) == "127.0.0.1:4000"
+    assert c.name == "utxo's \"private\" relay" && c.description == "drafts"
+    assert c.reload == 90 * NS && c.dir == "data" && c.members_file == ""
+    assert c.contact == c.owner && hex_of(c.owner).starts_with("e2ccf7cf")
+    assert c.by_key.most == 1000 && c.by_address.back == 50 && c.connections.every == 300 * NS
+    assert c.trusted.len() == 6 && c.ignored.len() == 0
+    let info = c.info()
+    let at: u64 = 0
+    skip_value(std.bytes.of_str(info), mut at, 0)?
+    assert at == info.len() && info.contains("utxo's \\\"private\\\" relay")
+}
+
+test "the environment wins" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("RELAY_PORT", "5000")
+        std.sys.Env.Test.set("RELAY_URL", "ws://localhost:5000/x")
+        let c = read_config(parse_env(std.bytes.of_str("OWNER_NPUB=$NPUB\nRELAY_PORT=4000\nRELAY_BIND_ADDRESS=\"\"\nBACKUP_PROVIDER=s3\nRELAYS=\n"))?)?
+        assert std.sys.SocketAddr.port(c.listen) == 5000 && c.url == "ws://localhost:5000"
+        assert std.sys.SocketAddr.text(c.listen) == "[::]:5000"
+        assert c.ignored.len() == 2
+    }
+}
+
+test "settings that are wrong" {
+    assert complaint("") == "fine"
+    assert complaint("RELAY_URL=\"\"") == "RELAY_URL: \"\" is not the name of a host"
+    assert complaint("RELAY_URL=ftp://x") == "RELAY_URL: \"ftp://x\" is not the name of a host"
+    assert complaint("RELAY_PORT=70000") == "RELAY_PORT: 70000 is not a port"
+    assert complaint("RELAY_PORT=x") == "RELAY_PORT: \"x\" is not a number"
+    assert complaint("RELAY_BIND_ADDRESS=localhost") == "RELAY_BIND_ADDRESS: \"localhost\" is not an address"
+    assert complaint("OWNER_NPUB=nsec1secret") == "OWNER_NPUB is not an npub"
+    assert complaint("TRUSTED_PROXIES=x") == "TRUSTED_PROXIES: \"x\" is not a network"
+    assert complaint("LISTS_RELOAD_INTERVAL=10") == "LISTS_RELOAD_INTERVAL: \"10\" is not a duration like 10s"
+    assert complaint("PRIVATE_RELAY_EVENT_IP_LIMITER_INTERVAL=0").starts_with("PRIVATE_RELAY_EVENT_IP_LIMITER_INTERVAL")
+    assert complaint("what") == ".env: line 3 is not NAME=value"
+    assert complaint("A=\"b") == ".env: line 3 has a quote without an end"
+    assert complaint("A=\"b\" c") == ".env: line 3 has a quote without an end"
+    provide { std.sys.Env = std.sys.Env.Empty } {
+        let why = try {
+            let _ = read_config(Map.new())?
+            ""
+        } catch { Bad { why } => why }
+        assert why == "OWNER_NPUB is not set"
+    }
+    assert duration_of("0") == .Some(0u64) && duration_of("250ms") == .Some(250000000u64) && duration_of("1h") == .Some(3600 * NS)
+    assert duration_of("1x") is .None && duration_of("s") is .None && duration_of("99999999999999h") is .None
+}

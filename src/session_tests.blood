@@ -1,0 +1,449 @@
+// Whole conversations, without connections: some clients, one server thread's worker, and the
+// writer, which take turns.
+namespace bloodstone
+
+/// What it takes to sign, which the relay itself never does.
+shareable extern service Signing {
+    fn keypair_create(ctx: SecpContext, @ptr mut pair: [u8], @ptr secret: [u8]) -> i32 = "secp256k1_keypair_create"
+    fn keypair_point(ctx: SecpContext, @ptr mut point: [u8], @ptr mut parity: [i32], @ptr pair: [u8]) -> i32 = "secp256k1_keypair_xonly_pub"
+    fn point_bytes(ctx: SecpContext, @ptr mut key: [u8], @ptr point: [u8]) -> i32 = "secp256k1_xonly_pubkey_serialize"
+    fn sign(ctx: SecpContext, @ptr mut sig: [u8], @ptr msg: [u8], @ptr pair: [u8], @ptr extra: [u8]) -> i32 = "secp256k1_schnorrsig_sign32"
+}
+
+/// The public key of the person whose secret key is `by`, 32 times, and their signature for `msg`.
+fn sign_as(by: u8, msg: [u8; 32]) -> ([u8; 32], [u8; 64]) needs { Secp, Signing } fails { NoSecp } {
+    let ctx = SecpContext.open()?
+    defer { SecpContext.close(move ctx) }
+    let secret: [u8; 32] = [by; 32]
+    let extra: [u8; 32] = [7; 32]
+    let pair: [u8; 96] = [0; 96]
+    let point: [u8; 64] = [0; 64]
+    let parity: [i32; 1] = [0]
+    let key: [u8; 32] = [0; 32]
+    let sig: [u8; 64] = [0; 64]
+    let ok = Signing.keypair_create(ctx, mut pair[0..96], secret[0..32]) == 1
+        && Signing.keypair_point(ctx, mut point[0..64], mut parity[0..1], pair[0..96]) == 1
+        && Signing.point_bytes(ctx, mut key[0..32], point[0..64]) == 1
+        && Signing.sign(ctx, mut sig[0..64], msg[0..32], pair[0..96], extra[0..32]) == 1
+    if !ok { fail NoSecp {} }
+    (key, sig)
+}
+
+fn key_of(by: u8) -> [u8; 32] needs { Secp, Signing } fails { NoSecp } { sign_as(by, [0; 32])?.0 }
+
+/// An event as `by` would publish it.
+fn signed_by(by: u8, kind: u64, time: u64, tags: str, content: str) -> Event needs { Secp, Signing } fails { Bad, NoSecp } {
+    let zeros = hex_of([0u8; 32])
+    let text = "{\"id\":\"$zeros\",\"pubkey\":\"${hex_of(key_of(by)?)}\",\"created_at\":$time,\"kind\":$kind,\"tags\":$tags,\"content\":\"$content\",\"sig\":\"$zeros$zeros\"}"
+    let id = parse_event(std.bytes.of_str(text))?.true_id()
+    let (_, sig) = sign_as(by, id)?
+    parse_event(std.bytes.of_str(text.replace("\"id\":\"$zeros\"", "\"id\":\"${hex_of(id)}\"").replace("$zeros$zeros", hex_of(sig))))?
+}
+
+/// The same with the signature's first byte replaced.
+fn badly_signed(text: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let at = (find_bytes(raw.view_of(), b"\"sig\":\"", 0) ?? 0) + 7
+    let other: u8 = if raw.byte(at) == '0' { '1' } else { '0' }
+    raw.set(at, other)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+fn wire(e: Event) -> str { std.text.from_utf8_lossy(e.line.view_of()) }
+
+/// The owner of the relay, and another member. Everybody else is a stranger.
+const OWNER: u8 = 1
+const MEMBER: u8 = 2
+
+fn test_config() -> Config needs { Secp, Signing } fails { Bad, NoSecp } {
+    provide { std.sys.Env = std.sys.Env.Empty } {
+        let c = read_config(parse_env(b"OWNER_NPUB=npub1utx00neqgqln72j22kej3ux7803c2k986henvvha4thuwfkper4s7r50e8\nRELAY_URL=relay.example.com\n")?)?
+        c.owner = key_of(OWNER)?
+        c
+    }
+}
+
+linear struct Room { w: Worker, h: Hall, people: Vec<Session>, out: Vec<std.bytes.Bytes> }
+
+fn Room.open(c: Config, clients: u64) -> Room needs { std.sys.Fs, std.sys.Clock, Secp, Signing } fails { std.sys.IoError, NoSecp } {
+    let members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
+    let secp = SecpContext.open()?
+    errdefer { SecpContext.close(move secp) }
+    std.sys.Fs.make_dir_all("/d")?
+    let (shelf, writer, _) = open_shelf("/d", test_keys())?
+    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1)
+    let w = Worker { server: 0, config: c.clone(), keys: test_keys(), members: members, pins: Pins.new(), secp: move secp }
+    Room {
+        w: move w,
+        h: move h,
+        people: [Session.new("challenge$i", i) for i in 0..clients],
+        out: [std.bytes.Bytes.new() for _i in 0..clients],
+    }
+}
+
+fn Room.close(move r: Room) needs { std.sys.Fs, Secp } {
+    let Room { w, h, people: _, out: _ } = move r
+    Worker.close(move w)
+    Hall.close(move h)
+}
+
+/// Has the writer write, and everybody get what is for them. A client's `fd` is its place.
+fn Room.settle(mut r: Room) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } fails { Halt } {
+    loop {
+        r.h.writer.with { mut w => take_orders(r.h, mut w, 0)? }
+        let (done, news) = r.h.inboxes[0].with { mut b => (std.mem.replace(mut b.done, []), std.mem.replace(mut b.news, [])) }
+        for d in done {
+            let who = d.seat.fd.to_u64()
+            r.people[who].pending = r.people[who].pending - 1
+            push_ok(mut r.out[who], d.id, d.accepted, d.message)
+        }
+        for n in 0..news.len() {
+            for i in 0..r.people.len() { r.people[i].tell(news[n], mut r.out[i]) }
+        }
+        let more = false
+        for i in 0..r.people.len() {
+            let seat = Seat { server: 0, fd: i.to_i32(), serial: i }
+            if r.people[i].take_held(seat, mut r.w, r.h, mut r.out[i], std.sys.Clock.now()) { more = true }
+            if r.people[i].go_on(r.w, r.h, mut r.out[i]) { more = true }
+        }
+        if !more { return }
+    }
+}
+
+/// What happens to a client when the members change.
+fn Room.recheck(mut r: Room, who: u64) { recheck_one(mut r.people[who], r.w, r.h, mut r.out[who]) }
+
+fn recheck_one(mut s: Session, w: Worker, h: Hall, mut out: std.bytes.Bytes) { s.check_access(w.members, h.inboxes[0], mut out) }
+
+/// A client says something, and nothing else happens yet.
+fn Room.tell(mut r: Room, who: u64, text: str) needs { std.sys.Clock, Secp } {
+    let seat = Seat { server: 0, fd: who.to_i32(), serial: who }
+    r.people[who].take_message(seat, mut r.w, r.h, std.bytes.of_str(text), mut r.out[who], std.sys.Clock.now())
+}
+
+/// What a client got to hear since the last time, in short.
+fn Room.heard(mut r: Room, who: u64) -> str {
+    let out = std.mem.replace(mut r.out[who], std.bytes.Bytes.new())
+    brief(out.view_of())
+}
+
+fn Room.say(mut r: Room, who: u64, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } fails { Halt } {
+    r.tell(who, text)
+    r.settle()?
+    r.heard(who)
+}
+
+fn Room.publish(mut r: Room, who: u64, e: Event) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } fails { Halt } { r.say(who, "[\"EVENT\",${wire(e)}]")? }
+
+fn login_of(by: u8, challenge: str) -> str needs { Secp, Signing } fails { Bad, NoSecp } {
+    "[\"AUTH\",${wire(signed_by(by, LOGIN, 0, "[[\"relay\",\"wss://relay.example.com\"],[\"challenge\",\"$challenge\"]]", "")?)}]"
+}
+
+fn Room.log_in(mut r: Room, who: u64, by: u8) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp, Signing } fails { Halt, Bad, NoSecp } { r.say(who, login_of(by, "challenge$who")?)? }
+
+/// The messages of a relay, in short: an event is its subscription and content, for example.
+fn brief(raw: [u8]) -> str {
+    let all: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len {
+        let len = (raw[at + 1] & 127).to_u64()
+        let from = at + 2
+        if len == 126 {
+            len = raw[at + 2].to_u64() * 256 + raw[at + 3].to_u64()
+            from = at + 4
+        } else if len == 127 {
+            len = 0
+            for i in 0..8 { len = len * 256 + raw[at + 2 + i].to_u64() }
+            from = at + 10
+        }
+        let kind = raw[at] & 15
+        at = from + len
+        if kind != TEXT {
+            let data = if kind == 8 && len >= 2 { "${raw[from].to_u64() * 256 + raw[from + 1].to_u64()}" } else { std.text.from_utf8_lossy(raw[from..at]) }
+            all.push("${if kind == 8 { "close" } else if kind == 9 { "ping" } else { "pong" }} $data")
+            continue
+        }
+        all.push(brief_one(raw[from..at]) ?? "broken: ${std.text.from_utf8_lossy(raw[from..at])}")
+    }
+    joined(all, ", ")
+}
+
+fn joined(all: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 { out.push(between) }
+        out.push(all[i])
+    }
+    out
+}
+
+fn brief_one(raw: [u8]) -> str fails { Bad } {
+    let at: u64 = 0
+    need_mark(raw, mut at, '[', "no list")?
+    let parts: Vec<str> = []
+    let first = std.bytes.Bytes.new()
+    take_string(raw, mut at, mut first)?
+    let event = std.bytes.eq(first.view_of(), b"\"EVENT\"")
+    while take_mark(raw, mut at, ',') {
+        let part = std.bytes.Bytes.new()
+        if event && parts.len() == 1 {
+            part.push_bytes(take_event(raw, mut at)?.content_text())
+        } else {
+            let from = at
+            skip_value(raw, mut at, 0)?
+            part.push_bytes(trimmed(raw[from..at]))
+        }
+        parts.push(std.text.from_utf8_lossy(part.view_of()).replace("\"", ""))
+    }
+    need_mark(raw, mut at, ']', "no end")?
+    need_end(raw, mut at)?
+    if event { return joined(parts, " ") }
+    let what = std.text.from_utf8_lossy(first.view_of()).replace("\"", "")
+    if what == "OK" { return if parts[2] == "" { parts[1].clone() } else { "${parts[1]} ${parts[2]}" } }
+    "$what ${joined(parts, " ")}"
+}
+
+const TO_READ: str = "auth-required: you must be authenticated to query this relay"
+const NOT_TO_READ: str = "restricted: you must be whitelisted to query this relay"
+const TO_POST: str = "auth-required: you must be authenticated to post to this relay"
+const NOT_TO_POST: str = "restricted: you must be whitelisted to post to this relay"
+
+test "strangers learn nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 3)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, MEMBER)? == "true"
+        assert r.publish(0, signed_by(MEMBER, 1, 5, "[]", "secret")?)? == "true"
+        // Not logged in, and logged in as nobody in particular.
+        assert r.say(1, r#"["REQ","a",{}]"#)? == "AUTH challenge1, CLOSED a $TO_READ"
+        assert r.say(1, r#"["COUNT","a",{}]"#)? == "AUTH challenge1, CLOSED a $TO_READ"
+        assert r.publish(1, signed_by(9, 1, 5, "[]", "spam")?)? == "AUTH challenge1, false $TO_POST"
+        assert r.log_in(2, 9)? == "true"
+        assert r.say(2, r#"["REQ","a",{"limit":0}]"#)? == "CLOSED a $NOT_TO_READ"
+        assert r.say(2, r#"["COUNT","a",{}]"#)? == "CLOSED a $NOT_TO_READ"
+        assert r.publish(2, signed_by(9, 1, 5, "[]", "spam")?)? == "false $NOT_TO_POST"
+        assert r.publish(2, signed_by(9, 20001, 5, "[]", "spam")?)? == "false $NOT_TO_POST"
+        // Nor from what happens later.
+        assert r.publish(0, signed_by(MEMBER, 1, 6, "[]", "another")?)? == "true"
+        assert r.heard(1) == "" && r.heard(2) == ""
+        assert r.say(0, r#"["REQ","a",{}]"#)? == "a another, a secret, EOSE a"
+        assert r.say(0, r#"["COUNT","b",{}]"#)? == "COUNT b {count:2}"
+        // A member's words are welcome, whoever brings them.
+        assert r.publish(1, signed_by(MEMBER, 1, 7, "[]", "carried")?)? == "true"
+        assert r.heard(0) == "a carried"
+        // And members may bring what others wrote.
+        assert r.publish(0, signed_by(9, 1059, 8, "[]", "wrapped")?)? == "true, a wrapped"
+    }
+}
+
+test "logins go wrong" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 2)?
+        defer { Room.close(move r) }
+        // Another client's.
+        assert r.say(0, login_of(MEMBER, "challenge1")?)? == "false error: failed to authenticate: wrong challenge"
+        assert r.say(0, badly_signed(login_of(MEMBER, "challenge0")?))? == "false error: failed to authenticate: wrong signature"
+        // The signature is for the id, but the id isn't for the key.
+        assert r.say(0, login_of(9, "challenge0")?.replace(hex_of(key_of(9)?), hex_of(key_of(MEMBER)?)))? == "false error: failed to authenticate: wrong signature"
+        assert r.say(0, r#"["REQ","a",{}]"#)? == "AUTH challenge0, CLOSED a $TO_READ"
+        assert r.log_in(0, MEMBER)? == "true"
+        assert r.say(0, r#"["REQ","a",{}]"#)? == "EOSE a"
+        // Whoever logs in as somebody else is somebody else.
+        assert r.log_in(0, 9)? == "true, CLOSED a $NOT_TO_READ"
+        assert r.h.inboxes[0].with { b => b.listeners } == 0
+    }
+}
+
+test "members come and go" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 2)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true"
+        assert r.say(1, r#"["REQ","a",{}]"#)? == "EOSE a" && r.say(1, r#"["REQ","b",{"kinds":[7]}]"#)? == "EOSE b"
+        r.w.members = Members.of([key_of(OWNER)?])
+        r.recheck(1)
+        assert r.heard(1) == "CLOSED a $NOT_TO_READ, CLOSED b $NOT_TO_READ"
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "not for all")?)? == "true"
+        assert r.heard(1) == ""
+        assert r.publish(1, signed_by(MEMBER, 1, 5, "[]", "still here")?)? == "false $NOT_TO_POST"
+        r.w.members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
+        assert r.say(1, r#"["REQ","a",{}]"#)? == "a not for all, EOSE a"
+    }
+}
+
+test "what is new comes once, and after what is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 2)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true"
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "one")?)? == "true"
+        // Saved before the question is answered, though the news of it comes later.
+        r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", "two")?)}]")
+        r.h.writer.with { mut w => take_orders(r.h, mut w, 0)? }
+        r.tell(1, r#"["REQ","a",{"kinds":[1]},{"since":1}]"#)
+        // And one that is saved while the answer is on its way.
+        r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 4, "[]", "three")?)}]")
+        r.settle()?
+        assert r.heard(1) == "a two, a one, EOSE a, a three"
+        assert r.heard(0) == "true, true"
+        // Again: nobody hears of it twice.
+        assert r.publish(0, signed_by(OWNER, 1, 6, "[]", "two")?)? == "true duplicate: already have this event"
+        assert r.heard(1) == ""
+        // Not kept, but passed on.
+        assert r.publish(0, signed_by(OWNER, 20001, 6, "[]", "typing")?)? == "true"
+        assert r.heard(1) == "a typing"
+        assert r.say(1, r#"["REQ","b",{"kinds":[20001]}]"#)? == "EOSE b"
+        // A name that is used again is another subscription.
+        assert r.say(1, r#"["REQ","a",{"kinds":[7]}]"#)? == "EOSE a"
+        assert r.publish(0, signed_by(OWNER, 1, 7, "[]", "four")?)? == "true"
+        assert r.heard(1) == ""
+        assert r.publish(0, signed_by(OWNER, 7, 7, "[]", "+")?)? == "true"
+        assert r.heard(1) == "a +"
+        assert r.say(1, r#"["CLOSE","a"]"#)? == ""
+        assert r.publish(0, signed_by(OWNER, 7, 8, "[]", "-")?)? == "true"
+        assert r.heard(1) == ""
+        assert r.h.inboxes[0].with { b => b.listeners } == 1
+    }
+}
+
+test "a question waits for the client's own events" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", "mine")?)}]")
+        r.tell(0, r#"["REQ","a",{}]"#)
+        assert r.heard(0) == "" && r.people[0].is_busy()
+        r.settle()?
+        assert r.heard(0) == "true, a mine, EOSE a" && !r.people[0].is_busy()
+    }
+}
+
+test "what a client asks for counts as its memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.people[0].size() == 0
+        let tags = joined(["\"$i\"" for i in 0..5000], ",")
+        assert r.say(0, "[\"REQ\",\"a\",{\"#t\":[$tags]}]")? == "EOSE a"
+        assert r.people[0].size() >= 80000 && r.people[0].size() < 200000
+        // Also while the question waits.
+        assert r.say(0, r#"["CLOSE","a"]"#)? == "" && r.people[0].size() == 0
+        r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", "mine")?)}]")
+        r.tell(0, "[\"REQ\",\"a\",{\"#t\":[$tags]}]")
+        assert r.people[0].is_busy() && r.people[0].size() >= 5000 * 6
+        r.settle()?
+        assert r.heard(0) == "true, EOSE a"
+    }
+}
+
+test "events that are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100000000000 })
+        let r = Room.open(test_config()?, 3)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true"
+        let note = signed_by(OWNER, 1, 5, "[]", "note")?
+        assert r.say(0, "[\"EVENT\",${wire(note).replace("note", "nota")}]")? == "false invalid: id is computed incorrectly"
+        assert r.say(0, "[\"EVENT\",${badly_signed(wire(note))}]")? == "false invalid: signature is invalid"
+        assert r.publish(0, signed_by(OWNER, LOGIN, 5, "[]", "")?)? == "false invalid: login events belong in an AUTH message"
+        assert r.publish(0, signed_by(OWNER, 30302, 5, "[[\"d\"]]", "")?)? == "false invalid: the d tag needs a value".replace("the d", "the \\d\\")
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "x data:image/png;base64,AAAA")?)? == "false blocked: event with base64 media"
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[[\"expiration\",\"100\"]]", "")?)? == "false invalid: event has expired"
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[[\"expiration\",\"101\"]]", "")?)? == "true"
+        // Only its author brings a protected event.
+        let own = signed_by(MEMBER, 1, 5, "[[\"-\"]]", "mine")?
+        assert r.publish(0, own)? == "false blocked: must be published by event author"
+        assert r.publish(2, own)? == "AUTH challenge2, false auth-required: must be published by authenticated event author"
+        assert r.publish(1, own)? == "true"
+        assert r.publish(0, signed_by(OWNER, 6, 5, "[]", r#"{\"kind\":1,\"tags\":[[\"-\"]],\"content\":\"\"}"#)?)? == "false blocked: can't repost nip70 protected"
+        // Deletions: of one's own, of others', and what was deleted.
+        assert r.publish(0, note)? == "true"
+        assert r.publish(1, signed_by(MEMBER, 5, 6, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?)? == "false blocked: you are not the author of this event"
+        assert r.publish(0, signed_by(OWNER, 5, 6, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?)? == "true"
+        assert r.publish(0, note)? == "false blocked: this event has been deleted"
+        // One who isn't a member anymore may still take back what is here.
+        let old = signed_by(9, 1, 5, "[]", "old")?
+        assert r.publish(0, old)? == "true"
+        assert r.publish(2, signed_by(9, 5, 6, "[[\"e\",\"${hex_of(old.id)}\"]]", "")?)? == "true"
+        assert r.publish(2, signed_by(9, 5, 6, "[[\"e\",\"${hex_of(own.id)}\"]]", "")?)? == "AUTH challenge2, false $TO_POST"
+    }
+}
+
+test "messages that make no sense" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        for bad in ["", "x", "[]", "{}", "[\"HELLO\"]", "[\"REQ\"]", "[\"EVENT\"]", "[\"EVENT\",{}]", "[\"REQ\",1,{}]", "[\"CLOSE\"]"] {
+            assert r.say(0, bad)?.starts_with("NOTICE invalid: ")
+        }
+        assert r.say(0, r#"["REQ","a"]"#)? == "CLOSED a invalid: no filters"
+        assert r.say(0, r#"["REQ","",{}]"#)?.starts_with("CLOSED  invalid: ")
+        assert r.say(0, "[\"REQ\",\"${"é".repeat(64)}\",{}]")? == "EOSE ${"é".repeat(64)}"
+        assert r.say(0, "[\"REQ\",\"${"é".repeat(65)}\",{}]")?.contains("invalid: a subscription's name has 1 to 64")
+        assert r.say(0, r#"["REQ","a",{"ids":["xyz"]}]"#)?.starts_with("CLOSED a invalid: ")
+        assert r.say(0, r#"["REQ","a",{"search":"x"}]"#)?.starts_with("CLOSED a unsupported: ")
+        assert r.say(0, r#"["REQ","a",{}] "#)? == "EOSE a"
+        assert r.say(0, r#"["REQ","a",{}]x"#)?.starts_with("CLOSED a invalid: ")
+        for i in 0..MAX_SUBS { r.say(0, "[\"REQ\",\"n$i\",{\"limit\":0}]")? }
+        assert r.say(0, r#"["REQ","more",{}]"#)? == "CLOSED more blocked: more than 256 subscriptions"
+    }
+}
+
+test "there is a limit to how much one may post" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing } {
+        let c = test_config()?
+        c.by_key = Rate { back: 1, every: NS, most: 3 }
+        c.by_address = Rate { back: 1, every: NS, most: 1 }
+        let r = Room.open(c, 3)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.log_in(1, OWNER)? == "true"
+        for i in 0..3 { assert r.publish(i & 1, signed_by(OWNER, 1, i, "[]", "")?)? == "true" }
+        // By key, not by connection.
+        assert r.publish(0, signed_by(OWNER, 1, 4, "[]", "")?)? == "false rate-limited: slow down, please"
+        assert r.publish(1, signed_by(OWNER, 1, 4, "[]", "")?)? == "false rate-limited: slow down, please"
+        assert r.publish(2, signed_by(9, 1, 4, "[]", "")?)? == "AUTH challenge2, false $TO_POST"
+        assert r.publish(2, signed_by(9, 1, 4, "[]", "")?)? == "false rate-limited: slow down, please"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000000 })
+        assert r.publish(0, signed_by(OWNER, 1, 4, "[]", "")?)? == "true"
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "")?)? == "false rate-limited: slow down, please"
+    }
+}
+
+test "broken messages do no harm" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+        let c = test_config()?
+        c.by_key = Rate { back: 1, every: 1, most: 1000000 }
+        let r = Room.open(c, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        let good = [
+            "[\"EVENT\",${wire(signed_by(OWNER, 30302, 5, "[[\"d\",\"x\"],[\"t\",\"a\\\\u00e9\"]]", "wörds \\\\n")?)}]",
+            "[\"REQ\",\"a\",{\"ids\":[\"${author(3)}\"],\"kinds\":[1,2],\"since\":5,\"#t\":[\"a\"]},{\"limit\":3}]",
+            "[\"COUNT\",\"b\",{\"authors\":[\"${hex_of(key_of(1)?)}\"]}]",
+            "[\"CLOSE\",\"a\"]",
+            login_of(OWNER, "challenge0")?,
+        ]
+        let state = seed * 7919 + 1
+        let marks = "[]{}\",:\\0u-e "
+        for round in 0..400 {
+            let raw = std.bytes.Bytes.new()
+            raw.push_str(good[roll(mut state, good.len())])
+            for _i in 0..roll(mut state, 3) + 1 {
+                let at = roll(mut state, raw.len())
+                match roll(mut state, 3) {
+                    0 => raw.set(at, marks.byte(roll(mut state, marks.len()))),
+                    1 => raw.truncate(at + 1),
+                    _ => raw.set(at, roll(mut state, 128).to_u8()),
+                }
+            }
+            r.say(0, std.text.from_utf8_lossy(raw.view_of()))?
+        }
+        // It still works.
+        assert r.log_in(0, OWNER)?.starts_with("true")
+        assert r.publish(0, signed_by(OWNER, 1, 9, "[]", "fine")?)?.starts_with("true")
+        assert r.say(0, r#"["REQ","z",{"since":9}]"#)?.contains("z fine")
+    }
+}

@@ -1,0 +1,311 @@
+// What the relay knows about its events: where each one is in the file, every way to find it, and
+// the rules on which events replace, delete and refuse others (NIP-01, NIP-09, NIP-40).
+// This is all in memory and is built from the file at every start.
+namespace bloodstone
+
+@derive(Copy)
+pub struct Slot {
+    id: [u8; 32],
+    /// Where the event's line starts in the file.
+    at: u64,
+    time: u64,
+    /// The first half of the author's key.
+    author: u64,
+    len: u32,
+    kind: u16,
+    state: SlotState,
+}
+
+@derive(Copy, Eq)
+pub enum SlotState {
+    Free,
+    Live,
+    /// Expired, and only here to keep older versions from coming back while the file has them.
+    Spent,
+}
+
+pub struct Book {
+    keys: Keys,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    tree: Tree,
+    /// How many events there are to be found.
+    live: u64,
+    /// The size of their lines, line breaks included.
+    live_bytes: u64,
+}
+
+pub fn Book.new(keys: Keys) -> Book { Book { keys: keys, slots: [], free: [], tree: Tree.new(), live: 0, live_bytes: 0 } }
+
+/// What is to be done with an event that arrives.
+pub enum Verdict {
+    /// Keep it, and drop the events in these slots.
+    Keep { gone: Vec<u32> }
+    /// It is here already.
+    Known
+    /// A newer version of it is here.
+    Older
+    /// Its author deleted it.
+    Deleted
+}
+
+/// The place of an event that others of its author replace: `kind:author:d`.
+fn Keys.address(k: Keys, kind: u64, author: [u8], d: [u8]) -> Key {
+    let text = std.bytes.Bytes.with_capacity(d.len + 40)
+    text.push_byte('a')
+    text.push_u16_le(kind.to_u16())
+    text.push_bytes(author)
+    // Kinds without a `d` tag have one place each.
+    if is_addressable(kind) { text.push_bytes(d) }
+    k.of(text.view_of())
+}
+
+fn Keys.address_deletion(k: Keys, kind: u64, author: [u8], d: [u8]) -> Key {
+    let text = std.bytes.Bytes.with_capacity(d.len + 40)
+    text.push_byte('y')
+    text.push_u16_le(kind.to_u16())
+    text.push_bytes(author)
+    if is_addressable(kind) { text.push_bytes(d) }
+    k.of(text.view_of())
+}
+
+/// The deletion of one event by one author.
+fn Keys.id_deletion(k: Keys, id: [u8], author: [u8]) -> Key {
+    let text = std.bytes.Bytes.with_capacity(65)
+    text.push_byte('x')
+    text.push_bytes(id)
+    text.push_bytes(author)
+    k.of(text.view_of())
+}
+
+/// Events by when they expire.
+fn Keys.expiry(k: Keys) -> Key { k.of(b"e") }
+
+/// The value of the event's `d` tag, still escaped; empty when there is none.
+fn Event.d(e: Event) -> [u8] {
+    let tag = e.find_tag("d") ?? return e.tags_text()[0..0]
+    cut(e.tags_text(), tag.value)
+}
+
+/// What a deletion names: events by id, or whole addresses.
+pub enum Target {
+    Id { id: [u8; 32] }
+    /// `d` is a place in the text of the tags.
+    Address { kind: u64, author: [u8; 32], d: std.bytes.Span }
+}
+
+/// Reads the `a` tag's `kind:author:d`.
+fn address_target(tags: [u8], value: std.bytes.Span) -> Option<Target> {
+    let from = value.off.to_u64()
+    let to = from + value.len.to_u64()
+    let colon = tags.find_byte(from, to, ':')
+    // The key of 64 digits, and the colon after it, have to fit.
+    if colon == to || colon == from || colon - from > 5 || to - colon < 66 || tags[colon + 65] != ':' { return .None }
+    let kind: u64 = 0
+    for i in from..colon {
+        if tags[i] < '0' || tags[i] > '9' { return .None }
+        kind = kind * 10 + (tags[i] - '0').to_u64()
+    }
+    if !has_address(kind) { return .None }
+    let author = hex_id(tags[colon + 1..colon + 65]) ?? return .None
+    .Some(.Address { kind: kind, author: author, d: std.bytes.Span { off: (colon + 66).to_u32(), len: (to - colon - 66).to_u32() } })
+}
+
+/// 32 bytes from 64 digits of lowercase hex.
+fn hex_id(text: [u8]) -> Option<[u8; 32]> {
+    if text.len != 64 { return .None }
+    let id: [u8; 32] = [0; 32]
+    for i in 0..64 {
+        if !std.enc.is_lower_hex_byte(text[i]) { return .None }
+        id[i / 2] = (id[i / 2] << 4) | (hex_value(text[i]) ?? 0).to_u8()
+    }
+    .Some(id)
+}
+
+/// Everything that a deletion names.
+fn Event.targets(e: Event) -> Vec<Target> {
+    let all: Vec<Target> = []
+    if e.kind != DELETION { return all }
+    let tags = e.tags_text()
+    let at: u64 = 0
+    while next_tag(tags, mut at) is .Some(tag) {
+        if tag.items < 2 { continue }
+        let name = cut(tags, tag.name)
+        if std.bytes.eq(name, b"e") {
+            if hex_id(cut(tags, tag.value)) is .Some(id) { all.push(.Id { id: id }) }
+        } else if std.bytes.eq(name, b"a") {
+            if address_target(tags, tag.value) is .Some(target) { all.push(move target) }
+        }
+    }
+    all
+}
+
+/// The slot of the event with that id.
+pub fn Book.find(b: Book, id: [u8]) -> Option<u32> {
+    let r = b.tree.range(b.keys.id(id), 0, MAX_NUMBER)
+    let e = b.tree.next(mut r) ?? return .None
+    .Some(e.slot)
+}
+
+/// The event that has an address now.
+fn Book.holder(b: Book, address: Key) -> Option<u32> {
+    let r = b.tree.range(address, 0, MAX_NUMBER)
+    let e = b.tree.next(mut r) ?? return .None
+    .Some(e.slot)
+}
+
+/// The slot of something that the deletion `e` names, whoever wrote it.
+fn Book.slot_of(b: Book, e: Event, target: Target) -> Option<u32> {
+    match target {
+        .Id { id } => b.find(id),
+        .Address { kind, author, d } => b.holder(b.keys.address(kind, author, cut(e.tags_text(), d))),
+    }
+}
+
+fn Book.is_deleted(b: Book, e: Event) -> bool {
+    if e.kind == DELETION { return false }
+    let by_id = b.tree.range(b.keys.id_deletion(e.id, e.author), 0, MAX_NUMBER)
+    if b.tree.next(mut by_id) is .Some(_) { return true }
+    if !has_address(e.kind) { return false }
+    // A deletion of an address is about the versions up to its own time.
+    let by_address = b.tree.range(b.keys.address_deletion(e.kind, e.author, e.d()), e.time, MAX_NUMBER)
+    b.tree.next(mut by_address) is .Some(_)
+}
+
+/// Decides about an event, by the rules alone: who may send it is another matter.
+pub fn Book.judge(b: Book, e: Event) -> Verdict {
+    if b.is_deleted(e) { return .Deleted }
+    if b.find(e.id) is .Some(_) { return .Known }
+    let gone: Vec<u32> = []
+    if has_address(e.kind) {
+        if b.holder(b.keys.address(e.kind, e.author, e.d())) is .Some(held) {
+            let old = b.slots[held.to_u64()]
+            let newer = old.time < e.time || (old.time == e.time && std.bytes.cmp(e.id, old.id) == .Less)
+            if !newer { return .Older }
+            gone.push(held)
+        }
+    }
+    let author = b.keys.author(e.author).hi
+    let targets = e.targets()
+    for i in 0..targets.len() {
+        let .Some(slot) = b.slot_of(e, targets[i]) else { continue }
+        let old = b.slots[slot.to_u64()]
+        let by_address = targets[i] is .Address { .. }
+        // Nobody deletes what others wrote, and deletions can't be deleted.
+        if old.author != author || old.kind.to_u64() == DELETION || (by_address && old.time > e.time) { continue }
+        if !gone.contains(slot) { gone.push(slot) }
+    }
+    .Keep { gone: gone }
+}
+
+/// Whether a deletion names stored events of its own author, and of others.
+pub fn Book.targets_of(b: Book, e: Event) -> (bool, bool) {
+    let own = false
+    let others = false
+    let author = b.keys.author(e.author).hi
+    let targets = e.targets()
+    for i in 0..targets.len() {
+        let .Some(slot) = b.slot_of(e, targets[i]) else { continue }
+        let old = b.slots[slot.to_u64()]
+        if old.state != .Live || (targets[i] is .Address { .. } && old.time > e.time) { continue }
+        if old.author != author { others = true } else if old.kind.to_u64() != DELETION { own = true }
+    }
+    (own, others)
+}
+
+/// Every entry that leads to an event, its address last if it has one.
+fn Book.entries_of(b: Book, e: Event, slot: u32) -> Vec<Entry> {
+    let facts = Facts.of(e, b.keys)
+    let all: Vec<Entry> = Vec.with_capacity(facts.tags.len() + 8)
+    all.push(entry_of(facts.id, e.time, slot))
+    all.push(entry_of(b.keys.all(), e.time, slot))
+    all.push(entry_of(facts.author, e.time, slot))
+    all.push(entry_of(b.keys.kind(e.kind), e.time, slot))
+    all.push(entry_of(b.keys.pair(facts.author, e.kind), e.time, slot))
+    for i in 0..facts.tags.len() { all.push(entry_of(facts.tags[i], e.time, slot)) }
+    if e.expires() is .Some(time) { all.push(entry_of(b.keys.expiry(), time, slot)) }
+    let targets = e.targets()
+    let deletions: Vec<Key> = []
+    for i in 0..targets.len() {
+        match targets[i] {
+            .Id { id } => deletions.push(b.keys.id_deletion(id, e.author)),
+            .Address { kind, author, d } => {
+                if std.bytes.eq(author, e.author) {
+                    deletions.push(b.keys.address_deletion(kind, author, cut(e.tags_text(), d)))
+                }
+            }
+        }
+    }
+    sort_keys(mut deletions)
+    for i in 0..deletions.len() { all.push(entry_of(deletions[i], e.time, slot)) }
+    if has_address(e.kind) { all.push(entry_of(b.keys.address(e.kind, e.author, e.d()), e.time, slot)) }
+    all
+}
+
+/// Takes an event in whose line is at `at` in the file.
+pub fn Book.add(mut b: Book, e: Event, at: u64) {
+    let size = e.line.len() + 1
+    let slot = Slot {
+        id: e.id,
+        at: at,
+        time: e.time,
+        author: b.keys.author(e.author).hi,
+        len: e.line.len().to_u32(),
+        kind: e.kind.to_u16(),
+        state: .Live,
+    }
+    let n = b.slots.len().to_u32()
+    if b.free.try_pop() is .Some(free) {
+        n = free
+        b.slots[n.to_u64()] = slot
+    } else {
+        b.slots.push(slot)
+    }
+    let entries = b.entries_of(e, n)
+    for i in 0..entries.len() { b.tree.add(entries[i], b.slots) }
+    b.live = b.live + 1
+    b.live_bytes = b.live_bytes + size
+}
+
+/// Drops the event in a slot. `e` is that event, read from the file.
+pub fn Book.drop(mut b: Book, slot: u32, e: Event) {
+    let state = b.slots[slot.to_u64()].state
+    if state == .Free { return }
+    let entries = b.entries_of(e, slot)
+    // Of a spent event, only the address is left.
+    let from = if state == .Live { 0 } else { entries.len() - 1 }
+    for i in from..entries.len() { b.tree.drop(entries[i], b.slots) }
+    if state == .Live { b.forget(e) }
+    b.slots[slot.to_u64()].state = .Free
+    b.free.push(slot)
+}
+
+fn Book.forget(mut b: Book, e: Event) {
+    b.live = b.live - 1
+    b.live_bytes = b.live_bytes - e.line.len() - 1
+}
+
+/// Hides an event that expired. If older versions of it are in the file, its address has to stay
+/// taken: they would come back at the next start.
+pub fn Book.expire(mut b: Book, slot: u32, e: Event) {
+    if !has_address(e.kind) {
+        b.drop(slot, e)
+        return
+    }
+    if b.slots[slot.to_u64()].state != .Live { return }
+    let entries = b.entries_of(e, slot)
+    for i in 0..entries.len() - 1 { b.tree.drop(entries[i], b.slots) }
+    b.forget(e)
+    b.slots[slot.to_u64()].state = .Spent
+}
+
+/// Up to `most` events that expired by `now`.
+pub fn Book.expired(b: Book, now: u64, most: u64) -> Vec<u32> {
+    let slots: Vec<u32> = []
+    let r = b.tree.range(b.keys.expiry(), 0, now)
+    while slots.len() < most {
+        let e = b.tree.next(mut r) ?? break
+        slots.push(e.slot)
+    }
+    slots
+}

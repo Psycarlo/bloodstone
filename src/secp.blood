@@ -1,0 +1,34 @@
+// Signatures (BIP 340), checked by bitcoin's own library, libsecp256k1.
+namespace bloodstone
+
+@repr(transparent)
+pub linear struct SecpContext { priv raw: u64 }
+
+pub shareable extern service Secp {
+    priv fn context_create(flags: u32) -> Option<SecpContext> = "secp256k1_context_create";
+    priv fn context_destroy(ctx: SecpContext) = "secp256k1_context_destroy";
+    priv fn pubkey_parse(ctx: SecpContext, @ptr mut point: [u8], @ptr key: [u8]) -> i32 = "secp256k1_xonly_pubkey_parse";
+    priv fn verify(ctx: SecpContext, @ptr sig: [u8], msg: [u8], @ptr point: [u8]) -> i32 = "secp256k1_schnorrsig_verify";
+}
+
+const CONTEXT_NONE: u32 = 1
+
+pub struct NoSecp {}
+
+pub fn SecpContext.open() -> SecpContext needs { Secp } fails { NoSecp } {
+    Secp.context_create(CONTEXT_NONE) ?? fail NoSecp {}
+}
+
+pub fn SecpContext.close(move ctx: SecpContext) needs { Secp } {
+    Secp.context_destroy(ctx)
+    let SecpContext { raw } = ctx
+    let _ = raw
+}
+
+/// Whether `sig` (64 bytes) is the signature of `key` (32 bytes) for `msg`.
+pub fn SecpContext.verifies(ctx: SecpContext, key: [u8], msg: [u8], sig: [u8]) -> bool needs { Secp } {
+    if key.len != 32 || sig.len != 64 { return false }
+    let point: [u8; 64] = [0; 64]
+    if Secp.pubkey_parse(ctx, mut point[0..64], key) != 1 { return false }
+    Secp.verify(ctx, sig, msg, point[0..64]) == 1
+}

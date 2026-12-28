@@ -1,0 +1,214 @@
+// Filters: what a client asks for (NIP-01).
+namespace bloodstone
+
+pub struct Filter {
+    /// `None` when the filter doesn't say; an empty list matches nothing.
+    ids: Option<Vec<Key>>,
+    authors: Option<Vec<Key>>,
+    kinds: Option<Vec<u64>>,
+    /// One list for every tag that the filter names: an event needs one value of each.
+    tags: Vec<Vec<Key>>,
+    since: u64,
+    until: u64,
+    limit: Option<u64>,
+}
+
+/// About how much memory a filter takes, in bytes.
+fn Filter.size(f: Filter) -> u64 {
+    let n: u64 = 160
+    if f.ids is .Some(list) { n = n + 16 * list.cap() }
+    if f.authors is .Some(list) { n = n + 16 * list.cap() }
+    if f.kinds is .Some(list) { n = n + 8 * list.cap() }
+    for i in 0..f.tags.len() { n = n + 24 + 16 * f.tags[i].cap() }
+    n
+}
+
+fn Keys.id(k: Keys, id: [u8]) -> Key {
+    let text: [u8; 33] = [0; 33]
+    text[0] = 'i'
+    for i in 0..32 { text[i + 1] = id[i] }
+    k.of(text)
+}
+
+fn Keys.author(k: Keys, author: [u8]) -> Key {
+    let text: [u8; 33] = [0; 33]
+    text[0] = 'p'
+    for i in 0..32 { text[i + 1] = author[i] }
+    k.of(text)
+}
+
+fn Keys.kind(k: Keys, kind: u64) -> Key { k.of([107, (kind >> 8).to_u8(), kind.to_u8()]) }
+
+/// All events there are.
+fn Keys.all(k: Keys) -> Key { k.of(b"t") }
+
+/// The events of one author and kind.
+fn Keys.pair(k: Keys, author: Key, kind: u64) -> Key {
+    let text = std.bytes.Bytes.with_capacity(16)
+    text.push_byte('q')
+    text.push_u64_le(author.hi)
+    text.push_u32_le(author.lo)
+    text.push_u16_le(kind.to_u16())
+    k.of(text.view_of())
+}
+
+/// A tag with a name of one letter. `value` is a string's inside, still escaped.
+fn Keys.tag(k: Keys, letter: u8, value: [u8]) -> Key {
+    let text = std.bytes.Bytes.with_capacity(value.len + 2)
+    text.push_byte('#')
+    text.push_byte(letter)
+    text.push_bytes(value)
+    k.of(text.view_of())
+}
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fn unsupported() -> Bad { Bad { why: "unsupported: filter contains unknown elements" } }
+
+fn take_kinds(raw: [u8], mut at: u64) -> Vec<u64> fails { Bad } {
+    let list: Vec<u64> = []
+    need_mark(raw, mut at, '[', "kinds have to be a list")?
+    if take_mark(raw, mut at, ']') { return list }
+    loop {
+        list.push(take_number(raw, mut at)?)
+        if take_mark(raw, mut at, ']') { break }
+        need_mark(raw, mut at, ',', "kinds have to be a list")?
+    }
+    list.sort_by { a, b => a.cmp(b) }
+    list.dedup()
+    list
+}
+
+fn sort_keys(mut list: Vec<Key>) {
+    list.sort_by { a, b => if a.hi == b.hi { a.lo.cmp(b.lo) } else { a.hi.cmp(b.hi) } }
+    list.dedup()
+}
+
+/// Whether a sorted list has the key.
+fn has_key(list: Vec<Key>, key: Key) -> bool {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let k = list[mid]
+        if k == key { return true }
+        if k.hi < key.hi || (k.hi == key.hi && k.lo < key.lo) { low = mid + 1 } else { high = mid }
+    }
+    false
+}
+
+/// What a list of strings in a filter is about.
+@derive(Copy, Eq)
+enum Want { Id, Author, Tag { letter: u8 } }
+
+fn take_wants(raw: [u8], mut at: u64, want: Want, keys: Keys) -> Vec<Key> fails { Bad } {
+    let list: Vec<Key> = []
+    need_mark(raw, mut at, '[', "a filter's field has to be a list")?
+    if take_mark(raw, mut at, ']') { return list }
+    let text = std.bytes.Bytes.new()
+    loop {
+        match want {
+            .Tag { letter } => {
+                text.clear()
+                take_string(raw, mut at, mut text)?
+                list.push(keys.tag(letter, text.view_range(1, text.len() - 1)))
+            }
+            _ => {
+                let id: [u8; 32] = [0; 32]
+                take_hex(raw, mut at, mut id[0..32])?
+                list.push(if want == .Id { keys.id(id) } else { keys.author(id) })
+            }
+        }
+        if take_mark(raw, mut at, ']') { break }
+        need_mark(raw, mut at, ',', "a filter's field has to be a list")?
+    }
+    sort_keys(mut list)
+    list
+}
+
+/// Reads the filter at `at` and moves past it.
+pub fn take_filter(raw: [u8], mut at: u64, keys: Keys) -> Filter fails { Bad } {
+    let f = Filter { ids: .None, authors: .None, kinds: .None, tags: [], since: 0, until: MAX_NUMBER, limit: .None }
+    need_mark(raw, mut at, '{', "a filter has to be an object")?
+    if take_mark(raw, mut at, '}') { return f }
+    let quoted = std.bytes.Bytes.new()
+    let seen: Vec<std.bytes.Bytes> = []
+    loop {
+        quoted.clear()
+        take_string(raw, mut at, mut quoted)?
+        need_mark(raw, mut at, ':', "not JSON")?
+        for i in 0..seen.len() {
+            if std.bytes.eq(seen[i].view_of(), quoted.view_of()) { fail Bad { why: "a field of the filter is there twice" } }
+        }
+        seen.push(quoted.clone())
+        let name = quoted.view_range(1, quoted.len() - 1)
+        if std.bytes.eq(name, b"ids") {
+            f.ids = .Some(take_wants(raw, mut at, .Id, keys)?)
+        } else if std.bytes.eq(name, b"authors") {
+            f.authors = .Some(take_wants(raw, mut at, .Author, keys)?)
+        } else if std.bytes.eq(name, b"kinds") {
+            f.kinds = .Some(take_kinds(raw, mut at)?)
+        } else if std.bytes.eq(name, b"since") {
+            f.since = take_number(raw, mut at)?
+        } else if std.bytes.eq(name, b"until") {
+            f.until = take_number(raw, mut at)?
+        } else if std.bytes.eq(name, b"limit") {
+            f.limit = .Some(take_number(raw, mut at)?)
+        } else if name.len == 2 && name[0] == '#' && is_letter(name[1]) {
+            f.tags.push(take_wants(raw, mut at, .Tag { letter: name[1] }, keys)?)
+        } else {
+            fail unsupported()
+        }
+        if take_mark(raw, mut at, '}') { return f }
+        need_mark(raw, mut at, ',', "not JSON")?
+    }
+}
+
+/// What filters look at in an event.
+pub struct Facts {
+    id: Key,
+    author: Key,
+    kind: u64,
+    time: u64,
+    /// Its tags with a name of one letter, sorted.
+    tags: Vec<Key>,
+}
+
+pub fn Facts.of(e: Event, keys: Keys) -> Facts {
+    let tags: Vec<Key> = []
+    let text = e.tags_text()
+    let at: u64 = 0
+    while next_tag(text, mut at) is .Some(tag) {
+        if tag.items < 2 || tag.name.len != 1 { continue }
+        let letter = text[tag.name.off.to_u64()]
+        if is_letter(letter) { tags.push(keys.tag(letter, cut(text, tag.value))) }
+    }
+    sort_keys(mut tags)
+    Facts { id: keys.id(e.id), author: keys.author(e.author), kind: e.kind, time: e.time, tags: tags }
+}
+
+fn has_kind(list: Vec<u64>, kind: u64) -> bool {
+    for i in 0..list.len() {
+        if list[i] == kind { return true }
+    }
+    false
+}
+
+/// Whether an event is one that the filter asks for. The limit is about stored events only.
+pub fn Filter.matches(f: Filter, e: Facts) -> bool {
+    if e.time < f.since || e.time > f.until { return false }
+    if f.kinds is .Some(list) && !has_kind(list, e.kind) { return false }
+    if f.authors is .Some(list) && !has_key(list, e.author) { return false }
+    if f.ids is .Some(list) && !has_key(list, e.id) { return false }
+    for i in 0..f.tags.len() {
+        let any = false
+        for t in 0..e.tags.len() {
+            if has_key(f.tags[i], e.tags[t]) {
+                any = true
+                break
+            }
+        }
+        if !any { return false }
+    }
+    true
+}

@@ -1,0 +1,269 @@
+// Who may do what: members, client addresses, rate limits and logins (NIP-42).
+namespace bloodstone
+
+const BECH32: [u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+/// What the five bits that leave the checksum add to it.
+const POLYMOD: [u32; 32] = [
+    0x00000000, 0x3b6a57b2, 0x26508e6d, 0x1d3ad9df, 0x1ea119fa, 0x25cb4e48, 0x38f19797, 0x039bc025,
+    0x3d4233dd, 0x0628646f, 0x1b12bdb0, 0x2078ea02, 0x23e32a27, 0x18897d95, 0x05b3a44a, 0x3ed9f3f8,
+    0x2a1462b3, 0x117e3501, 0x0c44ecde, 0x372ebb6c, 0x34b57b49, 0x0fdf2cfb, 0x12e5f524, 0x298fa296,
+    0x1756516e, 0x2c3c06dc, 0x3106df03, 0x0a6c88b1, 0x09f74894, 0x329d1f26, 0x2fa7c6f9, 0x14cd914b,
+]
+
+fn polymod_step(sum: u32, value: u8) -> u32 { (((sum & 0x1ffffff) << 5) ^ value.to_u32()) ^ POLYMOD[(sum >> 25).to_u64() & 31] }
+
+fn bech32_value(c: u8) -> Option<u8> {
+    for i in 0..32 {
+        if BECH32[i] == c { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+/// The key in an npub (NIP-19), if that is what it is.
+pub fn npub_key(text: [u8]) -> Option<[u8; 32]> {
+    // "npub1", 52 words of five bits, and 6 of the checksum.
+    if text.len != 63 || !std.bytes.eq(text[0..5], b"npub1") { return .None }
+    let sum: u32 = 1
+    for c in b"npub" { sum = polymod_step(sum, c >> 5) }
+    sum = polymod_step(sum, 0)
+    for c in b"npub" { sum = polymod_step(sum, c & 31) }
+    let key: [u8; 32] = [0; 32]
+    let n: u64 = 0
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 5..63 {
+        let .Some(v) = bech32_value(text[i]) else { return .None }
+        sum = polymod_step(sum, v)
+        if i >= 57 { continue }
+        acc = ((acc & 0xff) << 5) | v.to_u32()
+        bits = bits + 5
+        if bits >= 8 {
+            bits = bits - 8
+            key[n] = (acc >> bits).to_u8()
+            n = n + 1
+        }
+    }
+    // The four bits that are left over have to be zero.
+    if sum != 1 || acc & 15 != 0 { return .None }
+    .Some(key)
+}
+
+/// The keys that may read and write, sorted.
+pub struct Members { keys: Vec<[u8; 32]> }
+
+pub fn Members.of(move keys: Vec<[u8; 32]>) -> Members {
+    let all = move keys
+    all.sort_unstable_by { a, b => std.bytes.cmp(a[0..32], b[0..32]) }
+    all.dedup()
+    Members { keys: move all }
+}
+
+pub fn Members.has(m: Members, key: [u8; 32]) -> bool {
+    let low: u64 = 0
+    let high = m.keys.len()
+    while low < high {
+        let mid = (low + high) / 2
+        match std.bytes.cmp(m.keys[mid][0..32], key[0..32]) {
+            .Less => low = mid + 1,
+            .Equal => return true,
+            .Greater => high = mid,
+        }
+    }
+    false
+}
+
+/// Reads a JSON list of npubs. The owner is always a member.
+pub fn parse_members(raw: [u8], owner: [u8; 32]) -> Members fails { Bad } {
+    try { std.bytes.validate_utf8(raw)? } catch { std.Malformed { .. } => fail Bad { why: "not a JSON list of npubs" } }
+    let keys: Vec<[u8; 32]> = [owner]
+    let at: u64 = 0
+    let text = std.bytes.Bytes.new()
+    need_mark(raw, mut at, '[', "not a JSON list of npubs")?
+    if !take_mark(raw, mut at, ']') {
+        loop {
+            text.clear()
+            try { take_string(raw, mut at, mut text)? } catch { Bad { .. } => fail Bad { why: "not a JSON list of npubs" } }
+            let entry = trimmed(text.view_range(1, text.len() - 1))
+            let .Some(key) = npub_key(entry) else {
+                // It could be a secret key, pasted by mistake: that must not end up in a log.
+                let name = if entry.len > 5 && std.bytes.eq(entry[0..5], b"npub1") { std.text.from_utf8_lossy(entry) } else { "an entry" }
+                fail Bad { why: "$name is not an npub" }
+            }
+            keys.push(key)
+            if take_mark(raw, mut at, ']') { break }
+            need_mark(raw, mut at, ',', "not a JSON list of npubs")?
+        }
+    }
+    try { need_end(raw, mut at)? } catch { Bad { .. } => fail Bad { why: "not a JSON list of npubs" } }
+    Members.of(move keys)
+}
+
+/// Lets everyone do something `most` times, and gives `back` of those times back every interval.
+pub struct Limiter { back: u64, every: u64, most: u64, used: Map<u64, u64>, next: u64 }
+
+/// `every` is in nanoseconds, like all times that come from the clock.
+pub fn Limiter.new(back: u64, every: u64, most: u64, now: u64) -> Limiter {
+    Limiter { back: back, every: every, most: most, used: Map.new(), next: now + every }
+}
+
+/// Whether `who` may do it once more. It counts if so.
+pub fn Limiter.allows(mut l: Limiter, who: u64, now: u64) -> bool {
+    if l.every > 0 && now >= l.next {
+        let given = ((now - l.next) / l.every + 1)
+        l.next = l.next + given * l.every
+        let back = if given > MAX_NUMBER / max_u64(l.back, 1) { MAX_NUMBER } else { given * l.back }
+        let left: Map<u64, u64> = Map.new()
+        l.used.for_each { key, count => if count > back { left.insert(key, count - back) } }
+        l.used = move left
+    }
+    let count = l.used.get_cloned(who) ?? 0
+    if count >= l.most { return false }
+    l.used.insert(who, count + 1)
+    true
+}
+
+/// A range of addresses, like 10.0.0.0/8.
+@derive(Copy)
+pub struct Network { hi: u64, lo: u64, bits: u32 }
+
+/// An address as 128 bits. IPv4 is where IPv6 has a place for it.
+fn halves(ip: std.sys.IpAddr) -> (u64, u64) {
+    match ip {
+        .V4(v4) => (0, 0xffff00000000 | std.sys.Ipv4Addr.bits(v4).to_u64()),
+        .V6(v6) => {
+            let all = std.sys.Ipv6Addr.octets(v6)
+            let hi: u64 = 0
+            let lo: u64 = 0
+            for i in 0..8 {
+                hi = (hi << 8) | all[i].to_u64()
+                lo = (lo << 8) | all[i + 8].to_u64()
+            }
+            (hi, lo)
+        }
+    }
+}
+
+/// `x` with only its first `bits` bits left.
+fn front(x: u64, bits: u32) -> u64 { if bits == 0 { 0 } else if bits >= 64 { x } else { (x >> (64 - bits)) << (64 - bits) } }
+
+fn Network.contains(n: Network, ip: std.sys.IpAddr) -> bool {
+    let (hi, lo) = halves(ip)
+    if front(hi, n.bits) != n.hi { return false }
+    n.bits <= 64 || front(lo, n.bits - 64) == n.lo
+}
+
+/// Reads a list like "10.0.0.0/8, ::1". Nothing, or "none", is an empty one.
+pub fn parse_networks(text: str) -> Vec<Network> fails { Bad } {
+    let all: Vec<Network> = []
+    let whole = trimmed(std.bytes.of_str(text))
+    if whole.len == 0 || is_word(whole, "none") { return all }
+    let from: u64 = 0
+    while from <= whole.len {
+        let to = find_bytes(whole, b",", from) ?? whole.len
+        let entry = trimmed(whole[from..to])
+        let wrong = Bad { why: "\"${std.text.from_utf8_lossy(entry)}\" is not a network" }
+        let slash = find_bytes(entry, b"/", 0) ?? entry.len
+        let ip = try { std.sys.IpAddr.parse_bytes(entry[0..slash])? } catch { std.Malformed { .. } => fail wrong }
+        let width: u32 = match ip { .V4(_) => 32, .V6(_) => 128 }
+        let bits = width
+        if slash < entry.len {
+            let n = decimal(entry[slash + 1..entry.len]) ?? 999
+            if n > width.to_u64() { fail wrong }
+            bits = n.to_u32()
+        }
+        let (hi, lo) = halves(ip)
+        bits = bits + 128 - width
+        all.push(Network { hi: front(hi, bits), lo: if bits > 64 { front(lo, bits - 64) } else { 0 }, bits: bits })
+        from = to + 1
+    }
+    all
+}
+
+/// `text` as a decimal number; `None` for anything but digits, or more than any setting needs.
+fn decimal(text: [u8]) -> Option<u64> {
+    if text.len == 0 || text.len > 15 { return .None }
+    let n: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+fn is_trusted(ip: std.sys.IpAddr, trusted: Vec<Network>) -> bool {
+    for i in 0..trusted.len() {
+        if trusted[i].contains(ip) { return true }
+    }
+    false
+}
+
+/// The address a request came from. Each proxy appends the address that it got the request from
+/// to X-Forwarded-For, so the list is read from its end: what trusted proxies say is believed, and
+/// the first address that isn't one of them is the client. The client itself could have written
+/// what is before that.
+pub fn client_of(peer: std.sys.IpAddr, forwarded: str, trusted: Vec<Network>) -> std.sys.IpAddr {
+    let client = peer
+    let raw = std.bytes.of_str(forwarded)
+    let to = forwarded.len()
+    while is_trusted(client, trusted) && to > 0 {
+        let from = to
+        while from > 0 && raw[from - 1] != ',' { from = from - 1 }
+        // Unreadable: the last address that a trusted proxy vouched for has to do.
+        client = try { std.sys.IpAddr.parse_bytes(trimmed(raw[from..to]))? } catch { std.Malformed { .. } => return client }
+        if from == 0 { return client }
+        to = from - 1
+    }
+    client
+}
+
+/// What limits are counted by. Whoever has one IPv6 address has the 2^64 around it as well.
+/// The key keeps clients from picking addresses that share a number.
+pub fn number_of_client(ip: std.sys.IpAddr, key: std.crypto.SipKey) -> u64 {
+    let (hi, lo) = halves(ip)
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(hi)
+    raw.push_u64_be(if hi == 0 && lo >> 32 == 0xffff { lo } else { 0 })
+    std.crypto.SipKey.hash24(key, raw.view_of())
+}
+
+/// How far the clock of whoever logs in may be off, in seconds.
+const LOGIN_WINDOW: u64 = 600
+
+/// The scheme and the host of an address, without the port if it is the usual one. The rest
+/// doesn't matter: whatever comes after the host is the same server.
+fn origin_of(url: [u8]) -> Option<(bool, [u8])> {
+    let secure = url.len > 6 && is_word(url[0..6], "wss://")
+    if !secure && (url.len <= 5 || !is_word(url[0..5], "ws://")) { return .None }
+    let from: u64 = if secure { 6 } else { 5 }
+    let to = from
+    while to < url.len && url[to] != '/' && url[to] != '?' && url[to] != '#' { to = to + 1 }
+    let port = if secure { ":443" } else { ":80" }
+    if to - from > port.len() && std.bytes.eq(url[to - port.len()..to], std.bytes.of_str(port)) { to = to - port.len() }
+    .Some((secure, url[from..to]))
+}
+
+fn same_origin(a: [u8], b: [u8]) -> bool {
+    let .Some((secure, host)) = origin_of(a) else { return false }
+    let .Some((also, other)) = origin_of(b) else { return false }
+    if secure != also || host.len != other.len { return false }
+    for i in 0..host.len {
+        if lower(host[i]) != lower(other[i]) { return false }
+    }
+    true
+}
+
+/// What is wrong with an event that should log somebody in, besides its id and signature.
+pub fn login_problem(e: Event, challenge: str, url: str, now: u64) -> Option<str> {
+    if e.kind != LOGIN { return .Some("not a login event") }
+    let tags = e.tags_text()
+    let given = e.find_tag("challenge")
+    let right = false
+    if given is .Some(tag) { right = std.bytes.eq(cut(tags, tag.value), std.bytes.of_str(challenge)) }
+    if !right { return .Some("wrong challenge") }
+    right = false
+    if e.find_tag("relay") is .Some(tag) { right = same_origin(cut(tags, tag.value), std.bytes.of_str(url)) }
+    if !right { return .Some("for another relay") }
+    if e.time + LOGIN_WINDOW < now || now + LOGIN_WINDOW < e.time { return .Some("too old, or from the future") }
+    .None
+}

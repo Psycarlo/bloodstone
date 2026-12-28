@@ -1,0 +1,198 @@
+// As much of HTTP/1.1 as a relay needs: one request for each connection, without a body. It
+// either starts a websocket or gets a short answer and a goodbye.
+namespace bloodstone
+
+pub struct Request {
+    method: str,
+    path: str,
+    /// Asks for the relay's description (NIP-11).
+    wants_info: bool,
+    /// The items of all X-Forwarded-For headers, in their order.
+    forwarded: str,
+    /// Asks for a websocket. The key is in `key` if everything about it is right.
+    upgrade: bool,
+    key: Option<str>,
+    /// The version of the protocol isn't the one that everybody uses.
+    other_version: bool,
+}
+
+pub enum Parsed {
+    /// More bytes are needed.
+    Partial
+    Broken { status: u32, message: str }
+    /// A request that takes the first `used` bytes.
+    Whole { request: Request, used: u64 }
+}
+
+pub const MAX_HEAD: u64 = 65536
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// The first place at or after `from` where `needle` is.
+fn find_bytes(raw: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + needle.len <= raw.len {
+        if raw[i] == needle[0] && std.bytes.eq(raw[i..i + needle.len], needle) { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+/// Same text, where `word` is in small letters and `value` in any.
+fn is_word(value: [u8], word: str) -> bool {
+    if value.len != word.len() { return false }
+    for i in 0..value.len {
+        if lower(value[i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+fn is_blank(c: u8) -> bool { c == 32 || c == 9 }
+
+/// Any but the tab, which may stand where a space may.
+fn is_control(c: u8) -> bool { c < 32 && c != 9 || c == 127 }
+
+/// Without the blanks around it.
+fn trimmed(raw: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = raw.len
+    while a < b && is_blank(raw[a]) { a = a + 1 }
+    while b > a && is_blank(raw[b - 1]) { b = b - 1 }
+    raw[a..b]
+}
+
+/// `word` is one of the items of a list like "keep-alive, upgrade". What follows a semicolon, as
+/// in "text/html;q=0.8", doesn't matter.
+fn has_item(value: [u8], word: str) -> bool {
+    let from: u64 = 0
+    while from <= value.len {
+        let to = find_bytes(value, b",", from) ?? value.len
+        let stop = find_bytes(value[0..to], b";", from) ?? to
+        if is_word(trimmed(value[from..stop]), word) { return true }
+        from = to + 1
+    }
+    false
+}
+
+/// A character that a header's name or a method may have.
+fn in_name(c: u8) -> bool {
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { return true }
+    for x in b"!#$%&'*+-.^_`|~" {
+        if x == c { return true }
+    }
+    false
+}
+
+/// The key of a handshake: 16 bytes in base64.
+fn is_key(value: [u8]) -> bool {
+    if value.len != 24 { return false }
+    let raw = std.enc.base64_decode_vec(value, .Standard) ?? return false
+    raw.len() == 16
+}
+
+fn broken(status: u32, move message: str) -> Parsed { .Broken { status: status, message: message } }
+
+/// Reads the request at the start of `raw`. After `Partial`, call again with more bytes.
+pub fn parse_request(raw: [u8]) -> Parsed {
+    let .Some(end) = find_bytes(raw, b"\r\n\r\n", 0) else {
+        return if raw.len > MAX_HEAD { broken(431, "Request headers too large") } else { .Partial }
+    }
+    if end > MAX_HEAD { return broken(431, "Request headers too large") }
+    let eol = find_bytes(raw, b"\r\n", 0) ?? end
+    for c in raw[0..eol] {
+        if c < 33 && c != ' ' || c > 126 { return broken(400, "Bad request") }
+    }
+    let line = std.text.from_utf8_lossy(raw[0..eol]).split(" ")
+    if line.len() != 3 || line[0].len() == 0 { return broken(400, "Bad request") }
+    if line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0" { return broken(400, "Bad request") }
+    let target = line[1].clone()
+    if target.len() == 0 || target.byte(0) != '/' { return broken(400, "Bad request") }
+    let stop = find_bytes(std.bytes.of_str(target), b"?", 0) ?? target.len()
+    let request = Request {
+        method: line[0].clone(),
+        path: target[0..stop].clone(),
+        wants_info: false,
+        forwarded: "",
+        upgrade: false,
+        key: .None,
+        other_version: false,
+    }
+    let forwarded = std.bytes.Bytes.new()
+    let connection = false
+    let version = false
+    let keys: u64 = 0
+    let at = eol + 2
+    while at < end + 2 {
+        let to = find_bytes(raw, b"\r\n", at) ?? end
+        let colon = at
+        while colon < to && in_name(raw[colon]) { colon = colon + 1 }
+        if colon == at || colon == to || raw[colon] != ':' { return broken(400, "Bad request") }
+        for c in raw[colon..to] {
+            if is_control(c) { return broken(400, "Bad request") }
+        }
+        let name = raw[at..colon]
+        let value = trimmed(raw[colon + 1..to])
+        if is_word(name, "transfer-encoding") || is_word(name, "content-length") && !is_word(value, "0") {
+            return broken(413, "Requests with a body have no use here")
+        } else if is_word(name, "upgrade") {
+            if has_item(value, "websocket") { request.upgrade = true }
+        } else if is_word(name, "connection") {
+            if has_item(value, "upgrade") { connection = true }
+        } else if is_word(name, "sec-websocket-version") {
+            if is_word(value, "13") { version = true }
+        } else if is_word(name, "sec-websocket-key") {
+            keys = keys + 1
+            if is_key(value) { request.key = .Some(std.text.from_utf8_lossy(value)) }
+        } else if is_word(name, "accept") {
+            if has_item(value, "application/nostr+json") { request.wants_info = true }
+        } else if is_word(name, "x-forwarded-for") {
+            if forwarded.len() > 0 { forwarded.push_byte(',') }
+            forwarded.push_bytes(value)
+        }
+        at = to + 2
+    }
+    request.forwarded = std.text.from_utf8_lossy(forwarded.view_of())
+    request.other_version = !version
+    if keys != 1 || !version || !connection || request.method != "GET" || line[2] != "HTTP/1.1" { request.key = .None }
+    .Whole { request: move request, used: end + 4 }
+}
+
+fn reason(status: u32) -> str {
+    if status == 200 { return "OK" }
+    if status == 204 { return "No Content" }
+    if status == 400 { return "Bad Request" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 408 { return "Request Timeout" }
+    if status == 413 { return "Payload Too Large" }
+    if status == 426 { return "Upgrade Required" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 503 { return "Service Unavailable" }
+    "Unknown"
+}
+
+pub struct Reply { status: u32, kind: str, body: str }
+
+fn plain(status: u32, message: str) -> Reply { Reply { status: status, kind: "text/plain; charset=utf-8", body: "$message\n" } }
+
+/// Appends the reply as it goes over the wire. The answer to a HEAD request has no body.
+pub fn push_reply(mut out: std.bytes.Bytes, r: Reply, bodyless: bool) {
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\ncontent-type: ${r.kind}\r\n")
+    // Web clients read the description from other sites.
+    out.push_str("access-control-allow-origin: *\r\naccess-control-allow-headers: *\r\naccess-control-allow-methods: GET, HEAD, OPTIONS\r\n")
+    if r.status == 426 { out.push_str("sec-websocket-version: 13\r\n") }
+    out.push_str("connection: close\r\ncontent-length: ${r.body.len()}\r\n\r\n")
+    if !bodyless { out.push_str(r.body) }
+}
+
+/// Appends the answer that turns the connection into a websocket.
+pub fn push_handshake(mut out: std.bytes.Bytes, key: str) {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str(key))
+    h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let sum = std.crypto.Sha1.finish(mut h)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ")
+    out.push_str(std.enc.base64_str(sum[0..20], .Standard))
+    out.push_str("\r\n\r\n")
+}

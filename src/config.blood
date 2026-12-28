@@ -1,0 +1,230 @@
+// The settings: from the environment, and from `.env` in the directory the relay runs in. They
+// have the names that Haven gave them, so that its `.env` works here as well.
+namespace bloodstone
+
+pub struct Config {
+    owner: [u8; 32],
+    /// The address that clients use, like "wss://relay.example.com".
+    url: str,
+    listen: std.sys.SocketAddr,
+    /// Where the events are kept.
+    dir: str,
+    name: str,
+    description: str,
+    icon: str,
+    /// The key that the description names.
+    contact: [u8; 32],
+    members_file: str,
+    /// How often that file is looked at, in nanoseconds; 0 for only once.
+    reload: u64,
+    trusted: Vec<Network>,
+    by_address: Rate,
+    by_key: Rate,
+    connections: Rate,
+    /// How many threads talk to clients.
+    threads: u64,
+    /// Settings that ask for what isn't there, for the log.
+    ignored: Vec<str>,
+}
+
+@derive(Copy)
+pub struct Rate { back: u64, every: u64, most: u64 }
+
+const NS: u64 = 1000000000
+
+const PROXIES: str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
+
+/// The value after the equals sign of a line: in quotes, or up to a comment.
+fn value_of(raw: [u8]) -> Option<str> {
+    let text = trimmed(raw)
+    if text.len > 0 && (text[0] == '"' || text[0] == '\'') {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 1
+        while i < text.len && text[i] != text[0] {
+            if text[0] == '"' && text[i] == '\\' && i + 1 < text.len {
+                i = i + 1
+                out.push_byte(if text[i] == 'n' { '\n' } else { text[i] })
+            } else {
+                out.push_byte(text[i])
+            }
+            i = i + 1
+        }
+        if i >= text.len { return .None }
+        let rest = trimmed(text[i + 1..text.len])
+        if rest.len > 0 && rest[0] != '#' { return .None }
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    let to: u64 = 0
+    while to < text.len && !(text[to] == '#' && (to == 0 || is_blank(text[to - 1]))) { to = to + 1 }
+    .Some(std.text.from_utf8_lossy(trimmed(text[0..to])))
+}
+
+/// Reads the lines of a `.env` file. The last one wins.
+pub fn parse_env(raw: [u8]) -> Map<str, str> fails { Bad } {
+    let all: Map<str, str> = Map.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < raw.len {
+        let end = raw.find_byte(at, raw.len, '\n')
+        n = n + 1
+        let stop = if end > at && raw[end - 1] == '\r' { end - 1 } else { end }
+        let line = trimmed(raw[at..stop])
+        at = end + 1
+        if line.len == 0 || line[0] == '#' { continue }
+        let from: u64 = if line.len > 7 && std.bytes.eq(line[0..7], b"export ") { 7 } else { 0 }
+        let equals = line.find_byte(from, line.len, '=')
+        let name = trimmed(line[from..equals])
+        if equals == line.len || name.len == 0 { fail Bad { why: ".env: line $n is not NAME=value" } }
+        let .Some(value) = value_of(line[equals + 1..line.len]) else { fail Bad { why: ".env: line $n has a quote without an end" } }
+        all.insert(std.text.from_utf8_lossy(name), value)
+    }
+    all
+}
+
+/// A setting. The environment wins over the file.
+fn setting(file: Map<str, str>, name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(value) { return .Some(value) }
+    file.get_cloned(name)
+}
+
+fn number_setting(file: Map<str, str>, name: str, usual: u64) -> u64 needs { std.sys.Env } fails { Bad } {
+    let .Some(text) = setting(file, name) else { return usual }
+    decimal(trimmed(std.bytes.of_str(text))) ?? fail Bad { why: "$name: \"$text\" is not a number" }
+}
+
+fn rate_setting(file: Map<str, str>, name: str, back: u64, minutes: u64, most: u64) -> Rate needs { std.sys.Env } fails { Bad } {
+    let every = number_setting(file, "${name}_INTERVAL", minutes)?
+    if every == 0 || every > 1000000 { fail Bad { why: "${name}_INTERVAL: must be between 1 and 1000000 minutes" } }
+    Rate {
+        back: number_setting(file, "${name}_TOKENS_PER_INTERVAL", back)?,
+        every: every * 60 * NS,
+        most: number_setting(file, "${name}_MAX_TOKENS", most)?,
+    }
+}
+
+/// A key. What isn't one could be a secret, so it is not repeated.
+fn key_setting(name: str, text: str) -> [u8; 32] fails { Bad } {
+    npub_key(trimmed(std.bytes.of_str(text))) ?? fail Bad { why: "$name is not an npub" }
+}
+
+/// A duration like "10s" or "1m30s", in nanoseconds.
+pub fn duration_of(text: str) -> Option<u64> {
+    let raw = trimmed(std.bytes.of_str(text))
+    if raw.len == 0 { return .None }
+    if raw.len == 1 && raw[0] == '0' { return .Some(0) }
+    let total: u64 = 0
+    let at: u64 = 0
+    while at < raw.len {
+        let from = at
+        while at < raw.len && raw[at] >= '0' && raw[at] <= '9' { at = at + 1 }
+        let n = decimal(raw[from..at]) ?? return .None
+        let start = at
+        while at < raw.len && (raw[at] < '0' || raw[at] > '9') { at = at + 1 }
+        let unit = raw[start..at]
+        let size: u64 = if is_word(unit, "ms") { NS / 1000 } else if is_word(unit, "s") { NS } else if is_word(unit, "m") { 60 * NS } else if is_word(unit, "h") { 3600 * NS } else { return .None }
+        if n > 100000000 { return .None }
+        total = total + n * size
+        if total > 1000000000 * NS { return .None }
+    }
+    .Some(total)
+}
+
+fn listen_setting(file: Map<str, str>) -> std.sys.SocketAddr needs { std.sys.Env } fails { Bad } {
+    let port = number_setting(file, "RELAY_PORT", 3355)?
+    if port > 65535 { fail Bad { why: "RELAY_PORT: $port is not a port" } }
+    let text = setting(file, "RELAY_BIND_ADDRESS") ?? "0.0.0.0"
+    let bare = trimmed(std.bytes.of_str(text))
+    if bare.len > 1 && bare[0] == '[' && bare[bare.len - 1] == ']' { bare = bare[1..bare.len - 1] }
+    // Nothing means all addresses, of both kinds.
+    if bare.len == 0 { return .V6 { ip: std.sys.Ipv6Addr.UNSPECIFIED, port: port.to_u16(), scope_id: 0 } }
+    match try { std.sys.IpAddr.parse_bytes(bare)? } catch { std.Malformed { .. } => fail Bad { why: "RELAY_BIND_ADDRESS: \"$text\" is not an address" } } {
+        .V4(ip) => .V4 { ip: ip, port: port.to_u16() },
+        .V6(ip) => .V6 { ip: ip, port: port.to_u16(), scope_id: 0 },
+    }
+}
+
+/// The address with its scheme and without anything after the host. Haven has it without the
+/// scheme; Tor's addresses and an explicit "ws://" are the ones that go without TLS.
+fn url_setting(text: str) -> str fails { Bad } {
+    let raw = trimmed(std.bytes.of_str(text))
+    let wrong = "RELAY_URL: \"$text\" is not the name of a host"
+    let scheme = "wss://"
+    let from: u64 = 0
+    if find_bytes(raw, b"://", 0) is .Some(at) {
+        if is_word(raw[0..at], "ws") || is_word(raw[0..at], "http") {
+            scheme = "ws://"
+        } else if !is_word(raw[0..at], "wss") && !is_word(raw[0..at], "https") {
+            fail Bad { why: wrong }
+        }
+        from = at + 3
+    } else if find_bytes(raw, b".onion", 0) is .Some(_) {
+        scheme = "ws://"
+    }
+    let to = from
+    while to < raw.len && raw[to] != '/' {
+        if raw[to] <= 32 || raw[to] >= 127 || raw[to] == '"' || raw[to] == '\\' { fail Bad { why: wrong } }
+        to = to + 1
+    }
+    if from == to { fail Bad { why: wrong } }
+    "$scheme${std.text.from_utf8_lossy(raw[from..to])}"
+}
+
+/// Where the events are kept.
+pub fn dir_setting(file: Map<str, str>) -> str needs { std.sys.Env } { setting(file, "BLOODSTONE_DIR") ?? "data" }
+
+/// Puts the settings together. `file` is what `.env` says.
+pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { Bad } {
+    let owner = key_setting("OWNER_NPUB", setting(file, "OWNER_NPUB") ?? fail Bad { why: "OWNER_NPUB is not set" })?
+    let contact = owner
+    if setting(file, "PRIVATE_RELAY_NPUB") is .Some(text) { contact = key_setting("PRIVATE_RELAY_NPUB", text)? }
+    let reload_text = setting(file, "LISTS_RELOAD_INTERVAL") ?? "10s"
+    let ignored: Vec<str> = []
+    let backup = setting(file, "BACKUP_PROVIDER") ?? "none"
+    if backup != "none" && backup != "" {
+        ignored.push("BACKUP_PROVIDER: this relay makes no backups by itself. Run `bloodstone export` for one.")
+    }
+    let threads = number_setting(file, "BLOODSTONE_THREADS", 4)?
+    if threads == 0 || threads > 64 { fail Bad { why: "BLOODSTONE_THREADS: must be between 1 and 64" } }
+    let relays = setting(file, "RELAYS") ?? "private"
+    if relays != "private" {
+        ignored.push("RELAYS: only the private relay is here.")
+    }
+    Config {
+        owner: owner,
+        url: url_setting(setting(file, "RELAY_URL") ?? fail Bad { why: "RELAY_URL is not set" })?,
+        listen: listen_setting(file)?,
+        dir: dir_setting(file),
+        name: setting(file, "PRIVATE_RELAY_NAME") ?? "Bloodstone",
+        description: setting(file, "PRIVATE_RELAY_DESCRIPTION") ?? "",
+        icon: setting(file, "PRIVATE_RELAY_ICON") ?? "",
+        contact: contact,
+        members_file: setting(file, "WHITELISTED_NPUBS_FILE") ?? "",
+        reload: duration_of(reload_text) ?? fail Bad { why: "LISTS_RELOAD_INTERVAL: \"$reload_text\" is not a duration like 10s" },
+        trusted: try { parse_networks(setting(file, "TRUSTED_PROXIES") ?? PROXIES)? } catch { Bad { why } => fail Bad { why: "TRUSTED_PROXIES: $why" } },
+        by_address: rate_setting(file, "PRIVATE_RELAY_EVENT_IP_LIMITER", 50, 1, 100)?,
+        by_key: rate_setting(file, "PRIVATE_RELAY_EVENT_KEY_LIMITER", 300, 1, 1000)?,
+        connections: rate_setting(file, "PRIVATE_RELAY_CONNECTION_RATE_LIMITER", 3, 5, 9)?,
+        threads: threads,
+        ignored: move ignored,
+    }
+}
+
+/// Appends a string as JSON.
+fn push_json(mut out: std.bytes.Bytes, text: str) { push_quoted(mut out, std.bytes.of_str(text)) }
+
+/// What the relay says about itself (NIP-11).
+pub fn Config.info(c: Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":")
+    push_json(mut out, c.name)
+    out.push_str(",\"description\":")
+    push_json(mut out, c.description)
+    if c.icon != "" {
+        out.push_str(",\"icon\":")
+        push_json(mut out, c.icon)
+    }
+    out.push_str(",\"pubkey\":\"")
+    push_hex(mut out, c.contact[0..32])
+    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID,\"max_subscriptions\":$MAX_SUBS,\"auth_required\":true,\"restricted_writes\":true}}")
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,326 @@
+namespace bloodstone
+
+/// A file of events in memory, with the index of it, to try the rules on.
+struct Pile { book: Book, file: std.bytes.Bytes }
+
+fn test_keys() -> Keys {
+    Keys {
+        first: std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        second: std.crypto.SipKey.from_bytes([9, 9, 9, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+    }
+}
+
+fn Pile.new() -> Pile { Pile { book: Book.new(test_keys()), file: std.bytes.Bytes.new() } }
+
+fn hex_of(data: [u8]) -> str { std.enc.hex_str(data) }
+
+/// 32 bytes that begin with `n`.
+fn author(n: u8) -> str { hex_of([n; 32]) }
+
+/// An event with a true id and no signature.
+fn made(by: u8, kind: u64, time: u64, tags: str, content: str) -> Event fails { Bad } {
+    let zeros = hex_of([0u8; 32])
+    let text = "{\"id\":\"$zeros\",\"pubkey\":\"${author(by)}\",\"created_at\":$time,\"kind\":$kind,\"tags\":$tags,\"content\":\"$content\",\"sig\":\"$zeros$zeros\"}"
+    let draft = parse_event(std.bytes.of_str(text))?
+    parse_event(std.bytes.of_str(text.replace("\"id\":\"$zeros\"", "\"id\":\"${hex_of(draft.true_id())}\"")))?
+}
+
+fn Pile.load(s: Pile, slot: u32) -> Event fails { Bad } {
+    let k = s.book.slots[slot.to_u64()]
+    parse_event(s.file.view_range(k.at, k.at + k.len.to_u64()))?
+}
+
+/// Offers an event and says what came of it.
+fn Pile.offer(mut s: Pile, e: Event) -> str fails { Bad } {
+    match s.book.judge(e) {
+        .Known => "known",
+        .Older => "older",
+        .Deleted => "deleted",
+        .Keep { gone } => {
+            for i in 0..gone.len() {
+                let old = s.load(gone[i])?
+                s.book.drop(gone[i], old)
+            }
+            let at = s.file.len()
+            s.file.push_bytes(e.line.view_of())
+            s.file.push_byte('\n')
+            s.book.add(e, at)
+            "kept"
+        }
+    }
+}
+
+fn filters_of(text: str) -> Vec<Filter> fails { Bad } {
+    let raw = std.bytes.of_str(text)
+    let at: u64 = 0
+    let all: Vec<Filter> = []
+    loop {
+        all.push(take_filter(raw, mut at, test_keys())?)
+        if !take_mark(raw, mut at, ',') { break }
+    }
+    need_end(raw, mut at)?
+    all
+}
+
+/// The contents of the events that filters find, in order.
+fn Pile.find(s: Pile, filters: str) -> str fails { Bad } {
+    let all = filters_of(filters)?
+    let found = s.book.query(all)
+    let out = ""
+    for i in 0..found.len() {
+        let e = parse_event(s.file.view_range(found[i].at, found[i].at + found[i].len.to_u64()))?
+        if i > 0 { out.push(" ") }
+        out.push(std.text.from_utf8_lossy(e.content_text()).replace("\"", ""))
+    }
+    let count = s.book.count(all)
+    // Limits don't matter to counts.
+    if filters.contains("limit") { assert count >= found.len() } else { assert count == found.len() }
+    out
+}
+
+/// Nothing of what was dropped may be left.
+fn Pile.entries(s: Pile) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.book.tree.chunks.len() { n = n + s.book.tree.chunks[i].len() }
+    n
+}
+
+test "events are found by all they have" {
+    let s = Pile.new()
+    assert s.offer(made(1, 1, 100, "[[\"t\",\"nostr\"],[\"e\",\"x\"]]", "a")?)? == "kept"
+    assert s.offer(made(1, 7, 101, "[[\"e\",\"x\"]]", "b")?)? == "kept"
+    assert s.offer(made(2, 1, 102, "[[\"t\",\"nostr-dev\"],[\"t\",\"nostr\"],[\"title\",\"t\"]]", "c")?)? == "kept"
+    let again = made(2, 1, 102, "[[\"t\",\"nostr-dev\"],[\"t\",\"nostr\"],[\"title\",\"t\"]]", "c")?
+    assert s.offer(again)? == "known"
+    assert s.find("{}")? == "c b a"
+    assert s.find("{\"limit\":2}")? == "c b"
+    assert s.find("{\"limit\":0}")? == ""
+    assert s.find("{\"kinds\":[1]}")? == "c a"
+    assert s.find("{\"kinds\":[]}")? == ""
+    assert s.find("{\"kinds\":[1,7,70000]}")? == "c b a"
+    assert s.find("{\"authors\":[\"${author(1)}\"]}")? == "b a"
+    assert s.find("{\"authors\":[\"${author(1)}\",\"${author(2)}\",\"${author(3)}\"],\"kinds\":[1]}")? == "c a"
+    assert s.find("{\"#t\":[\"nostr\"]}")? == "c a"
+    assert s.find("{\"#t\":[\"nostr\",\"nostr-dev\"]}")? == "c a"
+    assert s.find("{\"#t\":[\"nost\"]}")? == ""
+    assert s.find("{\"#t\":[\"nostr\"],\"#e\":[\"x\"]}")? == "a"
+    assert s.find("{\"#t\":[\"n\\u006fstr\"],\"authors\":[\"${author(2)}\"]}")? == "c"
+    assert s.find("{\"since\":101}")? == "c b"
+    assert s.find("{\"until\":101}")? == "b a"
+    assert s.find("{\"since\":101,\"until\":101}")? == "b"
+    assert s.find("{\"since\":102,\"until\":101}")? == ""
+    assert s.find("{\"ids\":[\"${hex_of(again.id)}\"]}")? == "c"
+    assert s.find("{\"ids\":[\"${hex_of(again.id)}\"],\"kinds\":[7]}")? == ""
+    assert s.find("{\"ids\":[]}")? == ""
+    assert s.find("{\"kinds\":[7]},{\"kinds\":[1]}")? == "b c a"
+    assert s.find("{\"kinds\":[7]},{\"authors\":[\"${author(1)}\"]}")? == "b a"
+}
+
+test "deleted events stay deleted" {
+    let s = Pile.new()
+    let note = made(1, 1, 100, "[]", "note")?
+    assert s.offer(note)? == "kept"
+    let gone = made(1, 5, 90, "[[\"e\",\"${hex_of(note.id)}\"],[\"e\",\"nonsense\"],[\"e\"]]", "gone")?
+    assert s.offer(gone)? == "kept"
+    assert s.find("{}")? == "gone"
+    assert s.offer(note)? == "deleted"
+    assert s.offer(gone)? == "known"
+    // Also when the deletion comes first.
+    let later = made(1, 1, 200, "[]", "later")?
+    assert s.offer(made(1, 5, 90, "[[\"e\",\"${hex_of(later.id)}\"]]", "early")?)? == "kept"
+    assert s.offer(later)? == "deleted"
+}
+
+test "others cannot delete" {
+    let s = Pile.new()
+    let note = made(1, 1, 100, "[]", "note")?
+    let card = made(1, 30302, 100, "[[\"d\",\"x\"]]", "card")?
+    assert s.offer(note)? == "kept"
+    assert s.offer(card)? == "kept"
+    let theirs = made(2, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"],[\"a\",\"30302:${author(1)}:x\"]]", "theirs")?
+    assert s.book.targets_of(theirs) == (false, true)
+    assert s.offer(theirs)? == "kept"
+    assert s.find("{}")? == "theirs note card" || s.find("{}")? == "theirs card note"
+    assert s.offer(note)? == "known"
+    assert s.offer(made(1, 30302, 101, "[[\"d\",\"x\"]]", "card2")?)? == "kept"
+    assert s.book.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?) == (true, false)
+    // A deletion can't be deleted, and is no reason to let a stranger write.
+    assert s.book.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?) == (false, false)
+    assert s.offer(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "no")?)? == "kept"
+    assert s.find("{\"ids\":[\"${hex_of(theirs.id)}\"]}")? == "theirs"
+}
+
+test "one version is kept" {
+    let s = Pile.new()
+    let kinds: [u64; 4] = [0, 3, 10002, 30023]
+    for i in 0..4 {
+        let kind = kinds[i]
+        assert s.offer(made(1, kind, 100, "[[\"d\",\"x\"]]", "v1")?)? == "kept"
+        assert s.offer(made(1, kind, 102, "[[\"d\",\"x\"]]", "v3")?)? == "kept"
+        assert s.offer(made(1, kind, 101, "[[\"d\",\"x\"]]", "v2")?)? == "older"
+        assert s.offer(made(2, kind, 100, "[[\"d\",\"x\"]]", "w1")?)? == "kept"
+        assert s.find("{\"kinds\":[$kind]}")? == "v3 w1"
+        // The `d` tag only matters to addressable kinds.
+        assert s.offer(made(1, kind, 101, "[[\"d\",\"y\"]]", "y")?)? == (if kind == 30023 { "kept" } else { "older" })
+    }
+    // In the same second, the lower id wins, whichever comes first.
+    let a = made(3, 0, 100, "[]", "a")?
+    let b = made(3, 0, 100, "[]", "b")?
+    let a_wins = std.bytes.cmp(a.id, b.id) == .Less
+    assert s.offer(a)? == "kept"
+    assert s.offer(b)? == (if a_wins { "older" } else { "kept" })
+    assert s.find("{\"authors\":[\"${author(3)}\"]}")? == (if a_wins { "a" } else { "b" })
+}
+
+test "addresses are deleted up to the deletion's time" {
+    let s = Pile.new()
+    assert s.offer(made(1, 30302, 100, "[[\"d\",\"card-1\"]]", "one")?)? == "kept"
+    assert s.offer(made(1, 30302, 100, "[[\"d\",\"card-10\"]]", "ten")?)? == "kept"
+    assert s.offer(made(1, 30302, 100, "[]", "none")?)? == "kept"
+    assert s.offer(made(1, 5, 110, "[[\"a\",\"30302:${author(1)}:card-1\"]]", "d")?)? == "kept"
+    assert s.find("{\"kinds\":[30302],\"#d\":[\"card-10\"]}")? == "ten"
+    assert s.book.count(filters_of("{\"kinds\":[30302]}")?) == 2
+    assert s.offer(made(1, 30302, 110, "[[\"d\",\"card-1\"]]", "one")?)? == "deleted"
+    assert s.offer(made(1, 30302, 111, "[[\"d\",\"card-1\"]]", "new")?)? == "kept"
+    assert s.offer(made(1, 5, 110, "[[\"a\",\"30302:${author(1)}:card-1\"]]", "d again")?)? == "kept"
+    assert s.find("{\"#d\":[\"card-1\"]}")? == "new"
+    // Without a `d` tag, the address ends in nothing.
+    assert s.offer(made(1, 5, 112, "[[\"a\",\"30302:${author(1)}:\"]]", "d")?)? == "kept"
+    assert s.book.count(filters_of("{\"kinds\":[30302]}")?) == 2
+    let odd = [
+        "30302:${author(1)}", "30302", "", ":::", "1:${author(1)}:card-1", "x:${author(1)}:card-1", ":${author(1)}:card-1",
+        "300000302:${author(1)}:card-1", "30302:${author(1).replace("0", "X")}:card-1", "30302:abc:card-1",
+    ]
+    for i in 0..odd.len() { assert s.offer(made(1, 5, 500 + i, "[[\"a\",\"${odd[i]}\"]]", "odd")?)? == "kept" }
+    assert s.find("{\"#d\":[\"card-1\"]}")? == "new"
+    assert s.offer(made(1, 0, 100, "[]", "me")?)? == "kept"
+    assert s.offer(made(1, 5, 120, "[[\"a\",\"0:${author(1)}:\"]]", "d")?)? == "kept"
+    assert s.find("{\"kinds\":[0]}")? == ""
+}
+
+test "expired events go, and don't let older versions back in" {
+    let s = Pile.new()
+    assert s.offer(made(1, 1, 100, "[[\"expiration\",\"150\"]]", "note")?)? == "kept"
+    assert s.offer(made(1, 30023, 100, "[[\"d\",\"x\"]]", "v1")?)? == "kept"
+    let v2 = made(1, 30023, 101, "[[\"d\",\"x\"],[\"expiration\",\"160\"]]", "v2")?
+    assert s.offer(v2)? == "kept"
+    assert s.offer(made(1, 5, 100, "[[\"expiration\",\"150\"]]", "deletion")?)? == "kept"
+    assert s.offer(made(1, 1, 90, "[[\"expiration\",\"soon\"]]", "odd")?)? == "kept"
+    assert s.book.expired(149, 10).len() == 0
+    let first = s.book.expired(155, 10)
+    assert first.len() == 1
+    s.book.expire(first[0], s.load(first[0])?)
+    let second = s.book.expired(160, 10)
+    assert second.len() == 1
+    s.book.expire(second[0], s.load(second[0])?)
+    assert s.book.expired(1000, 10).len() == 0
+    assert s.find("{}")? == "deletion odd"
+    assert s.book.live == 2
+    assert s.offer(made(1, 30023, 100, "[[\"d\",\"x\"]]", "v1")?)? == "older"
+    assert s.offer(made(1, 30023, 102, "[[\"d\",\"x\"]]", "v3")?)? == "kept"
+    assert s.find("{\"kinds\":[30023]}")? == "v3"
+    // An address that only a spent event has can be deleted as well.
+    let last = made(2, 30023, 100, "[[\"d\",\"x\"],[\"expiration\",\"150\"]]", "z")?
+    assert s.offer(last)? == "kept"
+    let slot = s.book.expired(1000, 10)[0]
+    s.book.expire(slot, last)
+    let deletion = made(2, 5, 200, "[[\"a\",\"30023:${author(2)}:x\"]]", "d")?
+    assert s.book.targets_of(deletion) == (false, false)
+    assert s.offer(deletion)? == "kept"
+    assert s.offer(last)? == "deleted"
+}
+
+/// A cheap source of numbers that look random.
+fn roll(mut state: u64, n: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % n
+}
+
+fn pick_list(mut state: u64, most: u64, make: u64 -> str) -> str {
+    let n = roll(mut state, most) + 1
+    let out = "["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push(make(roll(mut state, 12)))
+    }
+    out.push("]")
+    out
+}
+
+/// Everything at random, and every answer compared with going through all the events.
+test "random events and filters" (seed: u64) {
+    let state = seed * 7919 + 1
+    let s = Pile.new()
+    let all: Vec<Event> = []
+    let kinds: [u64; 5] = [1, 7, 0, 30023, 5]
+    for n in 0..1500 {
+        let kind = kinds[roll(mut state, 5)]
+        let tags = "["
+        for t in 0..roll(mut state, 4) {
+            if t > 0 { tags.push(",") }
+            tags.push("[\"${["t", "p", "d"][roll(mut state, 3)]}\",\"v${roll(mut state, 12)}\"]")
+        }
+        if kind == 5 && all.len() > 0 {
+            if tags.len() > 1 { tags.push(",") }
+            tags.push("[\"e\",\"${hex_of(all[roll(mut state, all.len())].id)}\"],[\"a\",\"30023:${author(roll(mut state, 4).to_u8())}:v${roll(mut state, 12)}\"]")
+        }
+        tags.push("]")
+        let e = made(roll(mut state, 4).to_u8(), kind, 100 + roll(mut state, 60), tags, "$n")?
+        if s.offer(e)? == "kept" { all.push(e.clone()) }
+    }
+    // What should be left, by the rules said plainly.
+    let left: Vec<Event> = []
+    for i in 0..all.len() {
+        if s.book.find(all[i].id) is .Some(_) { left.push(all[i].clone()) }
+    }
+    assert left.len() == s.book.live
+    for i in 0..left.len() {
+        for k in 0..left.len() {
+            let a = left[i]
+            let b = left[k]
+            if i == k || !std.bytes.eq(a.author, b.author) { continue }
+            assert !(has_address(a.kind) && a.kind == b.kind && (a.kind == 0 || std.bytes.eq(a.d(), b.d())))
+            if a.kind == 5 && b.kind != 5 { assert !a.line.to_str()?.contains("[\"e\",\"${hex_of(b.id)}\"") }
+        }
+    }
+    left.sort_by { a, b => if a.time == b.time { std.bytes.cmp(a.id, b.id) } else { b.time.cmp(a.time) } }
+    let keys = test_keys()
+    let facts: Vec<Facts> = [Facts.of(e, keys) for e in left]
+    for _ in 0..300 {
+        let parts: Vec<str> = []
+        if roll(mut state, 2) == 0 { parts.push("\"kinds\":${pick_list(mut state, 3) { n => "${[1u64, 7, 0, 30023, 5][n % 5]}" }}") }
+        if roll(mut state, 2) == 0 { parts.push("\"authors\":${pick_list(mut state, 3) { n => "\"${author((n % 5).to_u8())}\"" }}") }
+        if roll(mut state, 2) == 0 { parts.push("\"#t\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
+        if roll(mut state, 3) == 0 { parts.push("\"#p\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
+        if roll(mut state, 3) == 0 { parts.push("\"since\":${100 + roll(mut state, 60)}") }
+        if roll(mut state, 3) == 0 { parts.push("\"until\":${100 + roll(mut state, 60)}") }
+        if roll(mut state, 8) == 0 { parts.push("\"ids\":${pick_list(mut state, 12) { n => "\"${hex_of(left[n].id)}\"" }}") }
+        let text = "{"
+        for i in 0..parts.len() {
+            if i > 0 { text.push(",") }
+            text.push(parts[i])
+        }
+        let limit = roll(mut state, 20) + 1
+        let full = filters_of("$text}")?
+        let want: Vec<u64> = []
+        for i in 0..left.len() {
+            if full[0].matches(facts[i]) { want.push(i) }
+        }
+        assert s.book.count(full) == want.len()
+        if parts.len() > 0 { text.push(",") }
+        text.push("\"limit\":$limit}")
+        let found = s.book.query(filters_of(text)?)
+        assert found.len() == (if want.len() < limit { want.len() } else { limit })
+        for i in 0..found.len() {
+            let line = s.file.view_range(found[i].at, found[i].at + found[i].len.to_u64())
+            assert std.bytes.eq(line, left[want[i]].line.view_of())
+        }
+    }
+    // With every event gone, no entry is left.
+    for i in 0..left.len() {
+        let slot = s.book.find(left[i].id) ?? continue
+        s.book.drop(slot, left[i])
+    }
+    assert s.entries() == 0
+    assert s.book.live == 0 && s.book.live_bytes == 0
+}

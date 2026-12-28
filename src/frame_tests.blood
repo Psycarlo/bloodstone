@@ -1,0 +1,130 @@
+namespace bloodstone
+
+/// A frame as a client sends it.
+fn push_masked(mut out: std.bytes.Bytes, first: u8, data: [u8]) {
+    out.push_byte(first)
+    if data.len < 126 {
+        out.push_byte(128 | data.len.to_u8())
+    } else if data.len < 65536 {
+        out.push_byte(254)
+        out.push_u16_be(data.len.to_u16())
+    } else {
+        out.push_byte(255)
+        out.push_u64_be(data.len)
+    }
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    out.push_bytes(mask[0..4])
+    for i in 0..data.len { out.push_byte(data[i] ^ mask[i & 3]) }
+}
+
+/// Everything that comes out of some bytes, in words.
+priv fn all_of(raw: std.bytes.Bytes) -> str {
+    let work = raw.clone()
+    let at: u64 = 0
+    let pieces = Pieces.new()
+    let said = ""
+    loop {
+        let before = at
+        let got = take_frame(mut work, mut at, mut pieces)
+        match got {
+            .Partial => return if before == work.len() { said } else { "${said}partial" },
+            .Nothing => said.push("nothing "),
+            .Message { from, to } => said.push("text(${std.text.from_utf8_lossy(work.view_range(from, to))}) "),
+            .Joined => {
+                said.push("joined(${std.text.from_utf8_lossy(pieces.text.view_of())}) ")
+                pieces.text.clear()
+            }
+            .Ping { from, to } => said.push("ping(${std.text.from_utf8_lossy(work.view_range(from, to))}) "),
+            .Close { code } => return "${said}close $code",
+            .Broken { code } => return "${said}broken $code",
+        }
+    }
+}
+
+priv fn one(first: u8, data: [u8]) -> str {
+    let raw = std.bytes.Bytes.new()
+    push_masked(mut raw, first, data)
+    all_of(raw)
+}
+
+test "messages, whole and in pieces" {
+    let raw = std.bytes.Bytes.new()
+    push_masked(mut raw, 0x81, b"Hello")
+    // The example of RFC 6455.
+    assert std.enc.hex_str(raw.view_of()) == "818537fa213d7f9f4d5158"
+    push_masked(mut raw, 0x01, b"Hel")
+    push_masked(mut raw, 0x89, b"you?")
+    push_masked(mut raw, 0x00, b"")
+    push_masked(mut raw, 0x80, b"lo")
+    push_masked(mut raw, 0x82, b"")
+    push_masked(mut raw, 0x8a, b"pong")
+    push_masked(mut raw, 0x88, [3, 233, 'b', 'y', 'e'])
+    let said = "text(Hello) nothing ping(you?) nothing joined(Hello) text() nothing close 1001"
+    assert all_of(raw) == said
+    // However few bytes come at a time, nothing is taken before all of it is there.
+    let part = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let pieces = Pieces.new()
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        part.push_byte(raw.byte(i))
+        if take_frame(mut part, mut at, mut pieces) != .Partial {
+            n = n + 1
+            assert at == part.len()
+        }
+        if n == 5 { pieces.text.clear() }
+    }
+    assert n == 8
+}
+
+test "long messages" {
+    for len in [125u64, 126, 65535, 65536, MAX_MESSAGE] {
+        let text = "x".repeat(len)
+        assert one(0x81, std.bytes.of_str(text)) == "text($text) "
+        let out = std.bytes.Bytes.new()
+        push_frame(mut out, TEXT, len)
+        assert out.len() == (if len < 126 { 2u64 } else if len < 65536 { 4 } else { 10 })
+    }
+    // Refused as soon as the length is known.
+    assert all_of(std.bytes.Bytes.from_vec([0x81, 0xff, 0, 0, 0, 0, 0, 7, 0xd0, 1])) == "broken 1009"
+    assert all_of(std.bytes.Bytes.from_vec([0x81, 0xff, 255, 255, 255, 255, 255, 255, 255, 255])) == "broken 1009"
+    let raw = std.bytes.Bytes.new()
+    push_masked(mut raw, 0x01, std.bytes.of_str("x".repeat(MAX_MESSAGE)))
+    push_masked(mut raw, 0x80, b"y")
+    assert all_of(raw) == "nothing broken 1009"
+}
+
+test "frames that aren't allowed" {
+    // Without a mask, with bits of an extension, of unknown kinds.
+    assert all_of(std.bytes.Bytes.from_vec([0x81, 1, 'a'])) == "broken 1002"
+    assert one(0xc1, b"a") == "broken 1002"
+    assert one(0x83, b"a") == "broken 1002"
+    assert one(0x8b, b"a") == "broken 1002"
+    // Control frames in pieces, or too long.
+    assert one(0x09, b"a") == "broken 1002"
+    assert one(0x89, [97u8; 126]) == "broken 1002"
+    // A piece of nothing, and a new message before the last one ended.
+    assert one(0x80, b"a") == "broken 1002"
+    let raw = std.bytes.Bytes.new()
+    push_masked(mut raw, 0x01, b"a")
+    push_masked(mut raw, 0x81, b"b")
+    assert all_of(raw) == "nothing broken 1002"
+    assert one(0x81, [0xc3, 0x28]) == "broken 1007"
+    assert one(0x88, b"") == "close 1000"
+    assert one(0x88, [3]) == "broken 1002"
+    assert one(0x88, [3, 237]) == "broken 1002"
+    assert one(0x88, [3, 232, 0xff]) == "broken 1007"
+}
+
+test "frames of random bytes" (seed: u64) {
+    let state = seed
+    for _ in 0..5000 {
+        let raw = std.bytes.Bytes.new()
+        for _ in 0..roll(mut state, 4) {
+            raw.push_byte([0x81u8, 0x01, 0x00, 0x80, 0x88, 0x89, 0xff][roll(mut state, 7)])
+            raw.push_byte([0x80u8, 0x81, 0x84, 0xfe, 0xff, 0x05][roll(mut state, 6)])
+            for _ in 0..roll(mut state, 12) { raw.push_byte(roll(mut state, 256).to_u8()) }
+        }
+        let _ = all_of(raw)
+    }
+}

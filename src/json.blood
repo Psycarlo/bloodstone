@@ -1,0 +1,256 @@
+// Reading JSON from strangers, value by value and without building a tree. The text is known to
+// be valid UTF-8 before it gets here.
+namespace bloodstone
+
+/// What is wrong with a message, in words for whoever sent it.
+pub struct Bad { why: str }
+
+/// Every number in Nostr has to survive JavaScript.
+const MAX_NUMBER: u64 = 9007199254740991
+
+const MAX_DEPTH: u64 = 32
+
+const STOPS: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\"\\")
+
+fn skip_space(raw: [u8], mut at: u64) {
+    while at < raw.len && (raw[at] == ' ' || raw[at] == '\n' || raw[at] == '\r' || raw[at] == '\t') { at = at + 1 }
+}
+
+/// Moves past `mark` and the space before it, if that is what comes next.
+fn take_mark(raw: [u8], mut at: u64, mark: u8) -> bool {
+    skip_space(raw, mut at)
+    if at >= raw.len || raw[at] != mark { return false }
+    at = at + 1
+    true
+}
+
+fn need_mark(raw: [u8], mut at: u64, mark: u8, why: str) fails { Bad } {
+    if !take_mark(raw, mut at, mark) { fail Bad { why: why.clone() } }
+}
+
+/// Fails unless only space is left.
+fn need_end(raw: [u8], mut at: u64) fails { Bad } {
+    skip_space(raw, mut at)
+    if at != raw.len { fail Bad { why: "text after the end of the message" } }
+}
+
+fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+/// The four digits after `\u`.
+fn take_unit(raw: [u8], mut at: u64) -> u32 fails { Bad } {
+    if raw.len - at < 4 { fail Bad { why: "incomplete escape in a string" } }
+    let unit: u32 = 0
+    for i in 0..4 {
+        let .Some(v) = hex_value(raw[at + i]) else { fail Bad { why: "bad escape in a string" } }
+        unit = unit * 16 + v
+    }
+    at = at + 4
+    unit
+}
+
+/// Appends a character the way `take_string` promises.
+fn push_escaped(mut out: std.bytes.Bytes, code: u32) {
+    if code == 34 {
+        out.push_str("\\\"")
+    } else if code == 92 {
+        out.push_str("\\\\")
+    } else if code == 8 {
+        out.push_str("\\b")
+    } else if code == 9 {
+        out.push_str("\\t")
+    } else if code == 10 {
+        out.push_str("\\n")
+    } else if code == 12 {
+        out.push_str("\\f")
+    } else if code == 13 {
+        out.push_str("\\r")
+    } else if code < 32 {
+        out.push_str("\\u")
+        out.push_hex(code.to_u64(), 4, .Lower)
+    } else if code < 128 {
+        out.push_byte(code.to_u8())
+    } else if code < 2048 {
+        out.push_byte((192 | (code >> 6)).to_u8())
+        out.push_byte((128 | (code & 63)).to_u8())
+    } else if code < 65536 {
+        out.push_byte((224 | (code >> 12)).to_u8())
+        out.push_byte((128 | ((code >> 6) & 63)).to_u8())
+        out.push_byte((128 | (code & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (code >> 18)).to_u8())
+        out.push_byte((128 | ((code >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((code >> 6) & 63)).to_u8())
+        out.push_byte((128 | (code & 63)).to_u8())
+    }
+}
+
+/// What comes after a backslash.
+fn take_escape(raw: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Bad } {
+    if at >= raw.len { fail Bad { why: "string without an end" } }
+    let c = raw[at]
+    at = at + 1
+    match c {
+        '"' | '\\' | '/' => push_escaped(mut out, c.to_u32()),
+        'b' | 'f' | 'n' | 'r' | 't' => {
+            out.push_byte('\\')
+            out.push_byte(c)
+        }
+        'u' => {
+            let unit = take_unit(raw, mut at)?
+            if unit >= 56320 && unit < 57344 { fail Bad { why: "half a character in a string" } }
+            if unit < 55296 || unit >= 57344 {
+                push_escaped(mut out, unit)
+                return
+            }
+            // The first half of a character that takes two units.
+            if raw.len - at < 6 || raw[at] != '\\' || raw[at + 1] != 'u' { fail Bad { why: "half a character in a string" } }
+            at = at + 2
+            let second = take_unit(raw, mut at)?
+            if second < 56320 || second >= 57344 { fail Bad { why: "half a character in a string" } }
+            push_escaped(mut out, 65536 + ((unit - 55296) << 10) + (second - 56320))
+        }
+        _ => fail Bad { why: "bad escape in a string" },
+    }
+}
+
+/// Reads a string and appends it, with its quotes, the way ids are computed from: as
+/// JavaScript's `JSON.stringify` writes it. Equal strings come out as equal bytes, however they
+/// were escaped, so nothing here ever needs them unescaped.
+fn take_string(raw: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Bad } {
+    need_mark(raw, mut at, '"', "expected a string")?
+    out.push_byte('"')
+    loop {
+        let .Some(stop) = STOPS.find_first(raw, at) else { fail Bad { why: "string without an end" } }
+        out.push_bytes(raw[at..stop])
+        at = stop + 1
+        if raw[stop] == '"' {
+            out.push_byte('"')
+            return
+        }
+        if raw[stop] != '\\' { fail Bad { why: "control character in a string" } }
+        take_escape(raw, mut at, mut out)?
+    }
+}
+
+/// Reads a whole number that isn't negative.
+fn take_number(raw: [u8], mut at: u64) -> u64 fails { Bad } {
+    skip_space(raw, mut at)
+    let from = at
+    let n: u64 = 0
+    while at < raw.len && raw[at] >= '0' && raw[at] <= '9' {
+        n = n * 10 + (raw[at] - '0').to_u64()
+        if n > MAX_NUMBER { fail Bad { why: "number out of range" } }
+        at = at + 1
+    }
+    let more = at < raw.len && (raw[at] == '.' || raw[at] == 'e' || raw[at] == 'E')
+    if at == from || more || (raw[from] == '0' && at - from > 1) { fail Bad { why: "expected a whole number" } }
+    n
+}
+
+/// Reads `out.len` bytes written as lowercase hex in a string.
+fn take_hex(raw: [u8], mut at: u64, mut out: [u8]) fails { Bad } {
+    need_mark(raw, mut at, '"', "expected a string of hex")?
+    let digits = out.len * 2
+    if raw.len - at <= digits || raw[at + digits] != '"' { fail Bad { why: "expected $digits digits of lowercase hex" } }
+    for i in 0..digits {
+        let c = raw[at + i]
+        let .Some(v) = hex_value(c) else { fail Bad { why: "expected $digits digits of lowercase hex" } }
+        if c >= 'A' && c <= 'F' { fail Bad { why: "expected $digits digits of lowercase hex" } }
+        out[i / 2] = (out[i / 2] << 4) | v.to_u8()
+    }
+    at = at + digits + 1
+}
+
+fn skip_word(raw: [u8], mut at: u64, word: [u8]) fails { Bad } {
+    if raw.len - at < word.len || !std.bytes.eq(raw[at..at + word.len], word) { fail Bad { why: "not JSON" } }
+    at = at + word.len
+}
+
+fn skip_digits(raw: [u8], mut at: u64) fails { Bad } {
+    let from = at
+    while at < raw.len && raw[at] >= '0' && raw[at] <= '9' { at = at + 1 }
+    if at == from { fail Bad { why: "not JSON" } }
+}
+
+fn skip_number(raw: [u8], mut at: u64) fails { Bad } {
+    if raw[at] == '-' { at = at + 1 }
+    let from = at
+    skip_digits(raw, mut at)?
+    if raw[from] == '0' && at - from > 1 { fail Bad { why: "not JSON" } }
+    if at < raw.len && raw[at] == '.' {
+        at = at + 1
+        skip_digits(raw, mut at)?
+    }
+    if at < raw.len && (raw[at] == 'e' || raw[at] == 'E') {
+        at = at + 1
+        if at < raw.len && (raw[at] == '+' || raw[at] == '-') { at = at + 1 }
+        skip_digits(raw, mut at)?
+    }
+}
+
+/// Moves past any value, `depth` levels down.
+fn skip_value(raw: [u8], mut at: u64, depth: u64) fails { Bad } {
+    if depth > MAX_DEPTH { fail Bad { why: "nested too deep" } }
+    skip_space(raw, mut at)
+    if at >= raw.len { fail Bad { why: "message without an end" } }
+    match raw[at] {
+        '"' => {
+            let scrap = std.bytes.Bytes.new()
+            take_string(raw, mut at, mut scrap)?
+        }
+        '[' => {
+            at = at + 1
+            if take_mark(raw, mut at, ']') { return }
+            loop {
+                skip_value(raw, mut at, depth + 1)?
+                if take_mark(raw, mut at, ']') { return }
+                need_mark(raw, mut at, ',', "not JSON")?
+            }
+        }
+        '{' => {
+            at = at + 1
+            if take_mark(raw, mut at, '}') { return }
+            let scrap = std.bytes.Bytes.new()
+            loop {
+                take_string(raw, mut at, mut scrap)?
+                need_mark(raw, mut at, ':', "not JSON")?
+                skip_value(raw, mut at, depth + 1)?
+                if take_mark(raw, mut at, '}') { return }
+                need_mark(raw, mut at, ',', "not JSON")?
+            }
+        }
+        't' => skip_word(raw, mut at, b"true")?,
+        'f' => skip_word(raw, mut at, b"false")?,
+        'n' => skip_word(raw, mut at, b"null")?,
+        _ => skip_number(raw, mut at)?,
+    }
+}
+
+/// Appends text as a JSON string.
+fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    let at: u64 = 0
+    while STOPS.find_first(text, at) is .Some(stop) {
+        out.push_bytes(text[at..stop])
+        push_escaped(mut out, text[stop].to_u32())
+        at = stop + 1
+    }
+    out.push_bytes(text[at..text.len])
+    out.push_byte('"')
+}
+
+fn push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0..data.len {
+        out.push_byte(std.enc.hex_digit_lower((data[i] >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((data[i] & 15).to_u64()))
+    }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

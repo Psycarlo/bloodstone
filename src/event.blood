@@ -1,0 +1,228 @@
+// Events, kept as one line of JSON in one canonical form: the fields in the order of NIP-01, no
+// space between them, and strings escaped the way ids are computed from.
+namespace bloodstone
+
+pub struct Event {
+    /// The canonical form, without a line break.
+    line: std.bytes.Bytes,
+    id: [u8; 32],
+    author: [u8; 32],
+    sig: [u8; 64],
+    time: u64,
+    kind: u64,
+    /// Where the tags and the content are in the line.
+    tags: std.bytes.Span,
+    content: std.bytes.Span,
+}
+
+const DELETION: u64 = 5
+const LOGIN: u64 = 22242
+
+/// Only the newest event of an author counts.
+fn is_replaceable(kind: u64) -> bool { kind == 0 || kind == 3 || (kind >= 10000 && kind < 20000) }
+
+/// Passed on to whoever listens, never kept.
+fn is_ephemeral(kind: u64) -> bool { kind >= 20000 && kind < 30000 }
+
+/// Only the newest event of an author counts for every `d` tag.
+fn is_addressable(kind: u64) -> bool { kind >= 30000 && kind < 40000 }
+
+fn has_address(kind: u64) -> bool { is_replaceable(kind) || is_addressable(kind) }
+
+/// Reads a list of lists of strings and appends it without any space.
+fn take_tags(raw: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Bad } {
+    need_mark(raw, mut at, '[', "tags have to be a list")?
+    out.push_byte('[')
+    let first = true
+    while !take_mark(raw, mut at, ']') {
+        if !first {
+            need_mark(raw, mut at, ',', "tags have to be a list of lists of strings")?
+            out.push_byte(',')
+        }
+        first = false
+        need_mark(raw, mut at, '[', "tags have to be a list of lists of strings")?
+        out.push_byte('[')
+        let first_item = true
+        while !take_mark(raw, mut at, ']') {
+            if !first_item {
+                need_mark(raw, mut at, ',', "tags have to be a list of lists of strings")?
+                out.push_byte(',')
+            }
+            first_item = false
+            take_string(raw, mut at, mut out)?
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// A bit for every field that an event has to have, 0 for other names.
+fn field_bit(name: [u8]) -> u64 {
+    let names: [str; 7] = ["\"id\"", "\"pubkey\"", "\"created_at\"", "\"kind\"", "\"tags\"", "\"content\"", "\"sig\""]
+    for i in 0..7 {
+        if std.bytes.eq(name, std.bytes.of_str(names[i])) { return 1 << i }
+    }
+    0
+}
+
+/// Reads the event at `at` and moves past it. Says nothing about its id and signature.
+pub fn take_event(raw: [u8], mut at: u64) -> Event fails { Bad } {
+    let id: [u8; 32] = [0; 32]
+    let author: [u8; 32] = [0; 32]
+    let sig: [u8; 64] = [0; 64]
+    let time: u64 = 0
+    let kind: u64 = 0
+    let tags = std.bytes.Bytes.new()
+    let content = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    need_mark(raw, mut at, '{', "an event has to be an object")?
+    let name = std.bytes.Bytes.new()
+    if !take_mark(raw, mut at, '}') {
+        loop {
+            name.clear()
+            take_string(raw, mut at, mut name)?
+            need_mark(raw, mut at, ':', "not JSON")?
+            let bit = field_bit(name.view_of())
+            if seen & bit != 0 { fail Bad { why: "a field of the event is there twice" } }
+            seen = seen | bit
+            match bit {
+                1 => take_hex(raw, mut at, mut id[0..32])?,
+                2 => take_hex(raw, mut at, mut author[0..32])?,
+                4 => { time = take_number(raw, mut at)? }
+                8 => { kind = take_number(raw, mut at)? }
+                16 => take_tags(raw, mut at, mut tags)?,
+                32 => take_string(raw, mut at, mut content)?,
+                64 => take_hex(raw, mut at, mut sig[0..64])?,
+                _ => skip_value(raw, mut at, 0)?,
+            }
+            if take_mark(raw, mut at, '}') { break }
+            need_mark(raw, mut at, ',', "not JSON")?
+        }
+    }
+    if seen != 127 { fail Bad { why: "an event needs id, pubkey, created_at, kind, tags, content and sig" } }
+    if kind > 65535 { fail Bad { why: "kind out of range" } }
+    let line = std.bytes.Bytes.with_capacity(tags.len() + content.len() + 400)
+    line.push_str("{\"id\":\"")
+    push_hex(mut line, id)
+    line.push_str("\",\"pubkey\":\"")
+    push_hex(mut line, author)
+    line.push_str("\",\"created_at\":")
+    line.push_u64(time)
+    line.push_str(",\"kind\":")
+    line.push_u64(kind)
+    line.push_str(",\"tags\":")
+    let tags_at = line.len()
+    line.push_bytes(tags.view_of())
+    line.push_str(",\"content\":")
+    let content_at = line.len()
+    line.push_bytes(content.view_of())
+    line.push_str(",\"sig\":\"")
+    push_hex(mut line, sig)
+    line.push_str("\"}")
+    Event {
+        id: id,
+        author: author,
+        sig: sig,
+        time: time,
+        kind: kind,
+        tags: std.bytes.Span { off: tags_at.to_u32(), len: tags.len().to_u32() },
+        content: std.bytes.Span { off: content_at.to_u32(), len: content.len().to_u32() },
+        line: line,
+    }
+}
+
+/// Reads a text that has to be one event and nothing else.
+pub fn parse_event(raw: [u8]) -> Event fails { Bad } {
+    let at: u64 = 0
+    let e = take_event(raw, mut at)?
+    need_end(raw, mut at)?
+    e
+}
+
+fn cut(raw: [u8], span: std.bytes.Span) -> [u8] { raw[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()] }
+
+pub fn Event.tags_text(e: Event) -> [u8] { cut(e.line.view_of(), e.tags) }
+
+/// The content as a JSON string, quotes included.
+pub fn Event.content_text(e: Event) -> [u8] { cut(e.line.view_of(), e.content) }
+
+/// The id that the event's own fields come to.
+pub fn Event.true_id(e: Event) -> [u8; 32] {
+    let head = std.bytes.Bytes.with_capacity(128)
+    head.push_str("[0,\"")
+    push_hex(mut head, e.author)
+    head.push_str("\",")
+    head.push_u64(e.time)
+    head.push_byte(',')
+    head.push_u64(e.kind)
+    head.push_byte(',')
+    let sum = std.crypto.Sha256.new()
+    sum.update(head.view_of())
+    sum.update(e.tags_text())
+    sum.update(b",")
+    sum.update(e.content_text())
+    sum.update(b"]")
+    sum.finish()
+}
+
+/// A tag, as places in the canonical text it was read from. Strings are without their quotes and
+/// still escaped.
+@derive(Copy)
+pub struct Tag {
+    name: std.bytes.Span,
+    /// The item after the name; empty when there is none.
+    value: std.bytes.Span,
+    /// How many items it has, the name included.
+    items: u64,
+}
+
+/// Only these two, so that looking for the end of a string always moves on.
+priv const QUOTES: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\"\\")
+
+/// The next tag of a canonical list of tags. `at` starts at 0.
+pub fn next_tag(tags: [u8], mut at: u64) -> Option<Tag> {
+    // Past the opening bracket or the comma, to the tag's own bracket.
+    if at + 2 >= tags.len { return .None }
+    at = at + 2
+    let nothing = std.bytes.Span { off: 0, len: 0 }
+    let tag = Tag { name: nothing, value: nothing, items: 0 }
+    while tags[at] != ']' {
+        if tags[at] == ',' { at = at + 1 }
+        let from = at + 1
+        at = from
+        while tags[at] != '"' {
+            at = QUOTES.find_first(tags, at) ?? tags.len
+            if tags[at] == '\\' { at = at + 2 }
+        }
+        let item = std.bytes.Span { off: from.to_u32(), len: (at - from).to_u32() }
+        if tag.items == 0 { tag.name = item }
+        if tag.items == 1 { tag.value = item }
+        tag.items = tag.items + 1
+        at = at + 1
+    }
+    at = at + 1
+    .Some(tag)
+}
+
+/// The first tag of that name.
+pub fn Event.find_tag(e: Event, name: str) -> Option<Tag> {
+    let tags = e.tags_text()
+    let at: u64 = 0
+    while next_tag(tags, mut at) is .Some(tag) {
+        if std.bytes.eq(cut(tags, tag.name), std.bytes.of_str(name)) { return .Some(tag) }
+    }
+    .None
+}
+
+/// When the event wants to be gone (NIP-40). Deletions stay, or what they deleted could return.
+pub fn Event.expires(e: Event) -> Option<u64> {
+    if e.kind == DELETION { return .None }
+    let .Some(tag) = e.find_tag("expiration") else { return .None }
+    let at: u64 = 0
+    let text = cut(e.tags_text(), tag.value)
+    let time = take_number(text, mut at) ?? return .None
+    if at == text.len { .Some(time) } else { .None }
+}
+
+/// Whether only its author may publish it (NIP-70).
+pub fn Event.is_protected(e: Event) -> bool { e.find_tag("-") is .Some(_) }

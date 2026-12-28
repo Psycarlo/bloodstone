@@ -1,0 +1,215 @@
+// Answering filters: pick the shortest lists that hold every match, walk them together from the
+// newest event on, and check the rest of the filter on the way.
+namespace bloodstone
+
+/// Where the line of an event is.
+@derive(Copy)
+pub struct Found { at: u64, len: u32 }
+
+/// The lists of the index that are walked, as a heap: the one with the newest event is on top.
+struct Walk { range: Range, head: Entry }
+
+/// One bit for every slot, or nothing at all when it isn't needed.
+struct Marks { bits: Vec<u64> }
+
+fn Marks.new(slots: u64) -> Marks { Marks { bits: Vec.filled(slots / 64 + 1, 0) } }
+
+fn Marks.none() -> Marks { Marks { bits: [] } }
+
+fn Marks.is_none(m: Marks) -> bool { m.bits.len() == 0 }
+
+fn Marks.has(m: Marks, slot: u32) -> bool { (m.bits[(slot >> 6).to_u64()] >> (slot & 63).to_u64()) & 1 == 1 }
+
+fn Marks.set(mut m: Marks, slot: u32) {
+    let i = (slot >> 6).to_u64()
+    m.bits[i] = m.bits[i] | (1u64 << (slot & 63).to_u64())
+}
+
+/// Which part of the filter the lists were picked by.
+@derive(Copy, Eq)
+enum Driver { All, Ids, Authors, Kinds, Pairs, Tag { n: u64 } }
+
+struct Plan { driver: Driver, ranges: Vec<Range>, cost: u64 }
+
+/// More pairs of author and kind than this aren't looked at one by one.
+const MOST_PAIRS: u64 = 2048
+
+/// Up to so many values of a tag, each event is looked up under every one of them.
+const FEW: u64 = 8
+
+fn Book.consider(b: Book, mut best: Plan, driver: Driver, wanted: Vec<Key>, f: Filter) {
+    let ranges: Vec<Range> = Vec.with_capacity(wanted.len())
+    // Starting to walk a list costs about as much as reading a few entries.
+    let cost: u64 = 0
+    for i in 0..wanted.len() {
+        let r = b.tree.range(wanted[i], f.since, f.until)
+        if r.from == r.to { continue }
+        cost = cost + 4 + b.tree.count(r)
+        if cost >= best.cost { return }
+        ranges.push(r)
+    }
+    best = Plan { driver: driver, ranges: ranges, cost: cost }
+}
+
+fn Book.plan(b: Book, f: Filter) -> Plan {
+    let all = b.tree.range(b.keys.all(), f.since, f.until)
+    let best = Plan { driver: .All, ranges: [], cost: 4 + b.tree.count(all) }
+    if all.from != all.to { best.ranges.push(all) }
+    if f.ids is .Some(ids) { b.consider(mut best, .Ids, ids, f) }
+    for i in 0..f.tags.len() { b.consider(mut best, .Tag { n: i }, f.tags[i], f) }
+    if f.authors is .Some(authors) {
+        if f.kinds is .Some(kinds) && authors.len() * kinds.len() <= MOST_PAIRS {
+            let pairs: Vec<Key> = Vec.with_capacity(authors.len() * kinds.len())
+            for a in 0..authors.len() {
+                for k in 0..kinds.len() {
+                    if kinds[k] < 65536 { pairs.push(b.keys.pair(authors[a], kinds[k])) }
+                }
+            }
+            b.consider(mut best, .Pairs, pairs, f)
+        } else {
+            b.consider(mut best, .Authors, authors, f)
+        }
+    }
+    if f.kinds is .Some(kinds) {
+        let wanted: Vec<Key> = Vec.with_capacity(kinds.len())
+        for k in 0..kinds.len() {
+            if kinds[k] < 65536 { wanted.push(b.keys.kind(kinds[k])) }
+        }
+        b.consider(mut best, .Kinds, wanted, f)
+    }
+    best
+}
+
+fn is_newer(a: Walk, b: Walk, slots: Vec<Slot>) -> bool {
+    if a.head.back != b.head.back { return a.head.back < b.head.back }
+    is_first(a.head.slot, b.head.slot, slots)
+}
+
+fn sift_down(mut heap: Vec<Walk>, from: u64, slots: Vec<Slot>) {
+    let i = from
+    loop {
+        let child = 2 * i + 1
+        if child >= heap.len() { return }
+        if child + 1 < heap.len() && is_newer(heap[child + 1], heap[child], slots) { child = child + 1 }
+        if !is_newer(heap[child], heap[i], slots) { return }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+/// The newest entry of all the lists.
+fn Book.pull(b: Book, mut heap: Vec<Walk>) -> Option<Entry> {
+    if heap.len() == 0 { return .None }
+    let e = heap[0].head
+    if b.tree.next(mut heap[0].range) is .Some(next) {
+        heap[0].head = next
+    } else {
+        let last = heap.try_pop() ?? return .Some(e)
+        if heap.len() > 0 { heap[0] = move last }
+    }
+    sift_down(mut heap, 0, b.slots)
+    .Some(e)
+}
+
+/// Whether a sorted list has an author with this half of the key.
+fn has_author(list: Vec<Key>, author: u64) -> bool {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid].hi == author { return true }
+        if list[mid].hi < author { low = mid + 1 } else { high = mid }
+    }
+    false
+}
+
+/// Whether the event in `slot` has one of the values. For a long list of values, `marks` gets
+/// every event that has one, the first time that it matters.
+fn Book.has_value(b: Book, slot: u32, values: Vec<Key>, f: Filter, mut marks: Marks) -> bool {
+    if values.len() <= FEW {
+        let time = b.slots[slot.to_u64()].time
+        for i in 0..values.len() {
+            if b.tree.has(entry_of(values[i], time, slot), b.slots) { return true }
+        }
+        return false
+    }
+    if marks.is_none() {
+        marks = Marks.new(b.slots.len())
+        for i in 0..values.len() {
+            let r = b.tree.range(values[i], f.since, f.until)
+            while b.tree.next(mut r) is .Some(e) { marks.set(e.slot) }
+        }
+    }
+    marks.has(slot)
+}
+
+/// Appends what the filter asks for, the newest first. Events that `seen` has are left out, and
+/// the others added to it.
+fn Book.gather(b: Book, f: Filter, most: u64, mut seen: Marks, mut found: Vec<Found>) {
+    if most == 0 { return }
+    let plan = b.plan(f)
+    let heap: Vec<Walk> = Vec.with_capacity(plan.ranges.len())
+    for i in 0..plan.ranges.len() {
+        let r = plan.ranges[i]
+        if b.tree.next(mut r) is .Some(e) { heap.push(Walk { range: r, head: e }) }
+    }
+    for i in 0..heap.len() / 2 { sift_down(mut heap, heap.len() / 2 - 1 - i, b.slots) }
+    let marks: Vec<Marks> = []
+    for _ in 0..f.tags.len() { marks.push(Marks.none()) }
+    let n: u64 = 0
+    let last: Option<u32> = .None
+    while b.pull(mut heap) is .Some(e) {
+        // The same event under two values of a tag.
+        if last == .Some(e.slot) { continue }
+        last = .Some(e.slot)
+        let s = b.slots[e.slot.to_u64()]
+        if plan.driver != .Kinds && plan.driver != .Pairs && f.kinds is .Some(kinds) && !has_kind(kinds, s.kind.to_u64()) { continue }
+        if plan.driver != .Authors && plan.driver != .Pairs && f.authors is .Some(authors) && !has_author(authors, s.author) { continue }
+        if plan.driver != .Ids && f.ids is .Some(ids) && !has_key(ids, b.keys.id(s.id)) { continue }
+        let all = true
+        for i in 0..f.tags.len() {
+            if plan.driver == (Driver.Tag { n: i }) { continue }
+            if !b.has_value(e.slot, f.tags[i], f, mut marks[i]) {
+                all = false
+                break
+            }
+        }
+        if !all { continue }
+        let twice = false
+        if !seen.is_none() {
+            twice = seen.has(e.slot)
+            seen.set(e.slot)
+        }
+        if !twice { found.push(Found { at: s.at, len: s.len }) }
+        n = n + 1
+        if n == most { return }
+    }
+}
+
+/// The stored events that any of the filters asks for, each one once.
+pub fn Book.query(b: Book, filters: Vec<Filter>) -> Vec<Found> {
+    let found: Vec<Found> = []
+    let seen = if filters.len() > 1 { Marks.new(b.slots.len()) } else { Marks.none() }
+    for i in 0..filters.len() { b.gather(filters[i], filters[i].limit ?? MAX_NUMBER, mut seen, mut found) }
+    found
+}
+
+/// How many stored events the filters ask for, whatever their limits.
+pub fn Book.count(b: Book, filters: Vec<Filter>) -> u64 {
+    if filters.len() == 1 {
+        let f = filters[0]
+        // One list, and nothing else to check: its length is known.
+        let plan = b.plan(f)
+        let fields = f.tags.len()
+        if f.ids is .Some(_) { fields = fields + 1 }
+        if f.authors is .Some(_) { fields = fields + 1 }
+        if f.kinds is .Some(_) { fields = fields + 1 }
+        if plan.driver == .Pairs { fields = fields - 1 }
+        if plan.ranges.len() == 0 { return 0 }
+        if plan.ranges.len() == 1 && fields <= 1 && (fields == 0 || plan.driver != .All) { return b.tree.count(plan.ranges[0]) }
+    }
+    let found: Vec<Found> = []
+    let seen = if filters.len() > 1 { Marks.new(b.slots.len()) } else { Marks.none() }
+    for i in 0..filters.len() { b.gather(filters[i], MAX_NUMBER, mut seen, mut found) }
+    found.len()
+}

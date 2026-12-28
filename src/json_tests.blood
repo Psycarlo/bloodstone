@@ -1,0 +1,93 @@
+namespace bloodstone
+
+/// The canonical form of a string, or what is wrong with it.
+priv fn string_of(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    try {
+        take_string(raw, mut at, mut out)?
+        need_end(raw, mut at)?
+        out.to_str()?
+    } catch {
+        Bad { why } => why,
+        std.Malformed { .. } => "not UTF-8",
+    }
+}
+
+priv fn number_of(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let at: u64 = 0
+    try {
+        let n = take_number(raw, mut at)?
+        need_end(raw, mut at)?
+        "$n"
+    } catch { Bad { why } => why }
+}
+
+priv fn is_value(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    let at: u64 = 0
+    try {
+        skip_value(raw, mut at, 0)?
+        need_end(raw, mut at)?
+        true
+    } catch { Bad { .. } => false }
+}
+
+test "strings come out in one form" {
+    assert string_of(r#""""#) == r#""""#
+    assert string_of(r#" "plain" "#) == r#""plain""#
+    assert string_of(r#""a\/b""#) == r#""a/b""#
+    assert string_of(r#""\u0041\u00e9\u20ac\ud83e\ude78""#) == r#""Aé€🩸""#
+    assert string_of(r#""é€🩸""#) == r#""é€🩸""#
+    assert string_of(r#""\"\\\b\f\n\r\t""#) == r#""\"\\\b\f\n\r\t""#
+    assert string_of(r#""\u0022\u005C\u0008\u000C\u000a\u000D\u0009""#) == r#""\"\\\b\f\n\r\t""#
+    assert string_of(r#""\u0000\u001F\u007f""#) == "\"\\u0000\\u001f\u{7f}\""
+}
+
+test "broken strings are refused" {
+    let bad = [
+        "", "x", "\"", "\"abc", "\"a\nb\"", "\"a\tb\"", r#""\x""#, r#""\"#, r#""\u12"#, r#""\u12g4""#, r#""\ud800""#, r#""\ud800x""#,
+        r#""\ud800\n""#, r#""\ud800\u0041""#, r#""\udc00""#, r#""\ud800\ud800""#, r#""a" b"#,
+    ]
+    for i in 0..bad.len() { assert !string_of(bad[i]).starts_with("\"") }
+}
+
+test "numbers" {
+    assert number_of("0") == "0"
+    assert number_of(" 1700000000 ") == "1700000000"
+    assert number_of("9007199254740991") == "9007199254740991"
+    let bad = ["", "-1", "1.0", "1e3", "1E3", "01", "00", "9007199254740992", "99999999999999999999999999", "x", "\"1\"", "1 2"]
+    for i in 0..bad.len() { assert number_of(bad[i]).contains(" ") }
+}
+
+test "values to skip" {
+    let good = [
+        "null", "true", "false", "0", "-0", "-1.5e+10", "1E5", "\"a\"", "[]", "[ ]", "{}", "{ }", "[1,[2,{\"a\":[null]}]]",
+        "{\"a\":1,\"b\":{\"c\":\"}\"}}",
+    ]
+    for i in 0..good.len() { assert is_value(good[i]) }
+    let bad = [
+        "", "nul", "tru", "True", "-", "01", "1.", "1e", ".5", "+1", "[", "[1", "[1,]", "[,1]", "[1 2]", "{", "{\"a\"}", "{\"a\":}",
+        "{\"a\":1,}", "{a:1}", "{1:1}", "[1]]", "NaN",
+    ]
+    for i in 0..bad.len() { assert !is_value(bad[i]) }
+}
+
+test "nesting has an end" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..100000 { deep.push_byte('[') }
+    let at: u64 = 0
+    let why = try {
+        skip_value(deep.view_of(), mut at, 0)?
+        ""
+    } catch { Bad { why } => why }
+    assert why == "nested too deep"
+}
+
+test "quoting" {
+    let out = std.bytes.Bytes.new()
+    push_quoted(mut out, b"a\"b\\c\nd")
+    assert out.to_str()? == r#""a\"b\\c\nd""#
+}

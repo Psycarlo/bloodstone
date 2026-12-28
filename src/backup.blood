@@ -1,0 +1,175 @@
+// Backups: all events as lines of JSON, bare or in a zip file, the way Haven has them. What one
+// of the two wrote, the other can read.
+namespace bloodstone
+
+/// What the private relay's events are called in a zip file.
+const PRIVATE_FILE: str = "private.jsonl"
+
+/// More than any backup has, to have no limit but the memory.
+const ANY_SIZE: u64 = 1099511627776
+
+/// A way to tell the user that a command didn't work out.
+pub struct Refused { why: str }
+
+/// One event of a backup that is being written.
+@derive(Copy)
+struct Exported { time: u64, id: [u8; 32], at: u64, len: u32 }
+
+fn is_zip_name(path: str) -> bool { path.len() > 4 && path.ends_with(".zip") }
+
+/// Drops what expired from a book that nobody else has.
+fn Book.drop_expired(mut b: Book, file: std.os.Fd, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let slots = b.expired(now, 256)
+        if slots.len() == 0 { return }
+        for i in 0..slots.len() {
+            let slot = b.slots[slots[i].to_u64()]
+            let old = read_event(file, slot.at, slot.len.to_u64())?
+            b.expire(slots[i], old)
+        }
+    }
+}
+
+/// Appends every event in `file` to `out`, the newest first, and those of the same second by id.
+/// Relays with the same events give the same bytes. Gives how many there were, and how many lines
+/// of the file aren't events anymore.
+fn export_lines(file: std.os.Fd, keys: Keys, now: u64, mut out: std.bytes.Bytes) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = Book.new(keys)
+    let loaded = b.load(file)?
+    b.drop_expired(file, now)?
+    let all: Vec<Exported> = Vec.with_capacity(b.live)
+    for i in 0..b.slots.len() {
+        let slot = b.slots[i]
+        if slot.state == .Live { all.push(Exported { time: slot.time, id: slot.id, at: slot.at, len: slot.len }) }
+    }
+    all.sort_unstable_by { x, y => if x.time != y.time { y.time.cmp(x.time) } else { std.bytes.cmp(x.id[0..32], y.id[0..32]) } }
+    out.reserve(b.live_bytes)
+    for i in 0..all.len() {
+        // With its line break.
+        read_whole(file, all[i].at, all[i].len.to_u64() + 1, mut out)?
+    }
+    (all.len(), loaded.damaged.len())
+}
+
+/// Whether a file at `path` would be among the relay's own in `dir`, where it could replace the
+/// events.
+fn is_inside(path: str, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(if parent == "" { "." } else { parent }))?.file_id()
+    there is .Some(_) && there == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.file_id()
+}
+
+/// Writes all events of the relay in `dir` to a new file. The relay may be running.
+pub fn export_to(dir: str, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused, std.os.Errno } {
+    if !std.sys.Fs.exists(events_path(dir))? { fail Refused { why: "there are no events in $dir" } }
+    if is_inside(path, dir)? { fail Refused { why: "a backup can't be in $dir, next to the events themselves" } }
+    let keys = Keys.random()?
+    let lines = std.bytes.Bytes.new()
+    let file = std.sys.Fs.open(events_path(dir), .Read)?
+    defer { std.sys.Fs.close_quiet(move file) }
+    let (count, damaged) = export_lines(file, keys, seconds_now(), mut lines)?
+    if damaged > 0 { std.sys.Stdio.eprintln("bloodstone: left out $damaged damaged lines") }
+    if is_zip_name(path) {
+        let a = zip.Archive.new()
+        try { zip.Archive.put(mut a, PRIVATE_FILE, lines.view_of(), .Deflated)? } catch { _ => fail Refused { why: "can't put the events in a zip file" } }
+        std.sys.Fs.write_durable(path, zip.Archive.to_bytes(a), .Stable)?
+    } else {
+        std.sys.Fs.write_durable(path, lines.view_of(), .Stable)?
+    }
+    std.sys.Stdio.eprintln("exported ${counted(count, "event")} to $path")
+}
+
+/// What became of the lines of a backup.
+pub struct Imported { new: u64, skipped: u64, refused: u64 }
+
+/// Why an event from a backup isn't taken, if it isn't.
+fn import_problem(e: Event, secp: SecpContext) -> Option<str> needs { Secp } {
+    if !std.bytes.eq(e.true_id(), e.id) { return .Some("the id is wrong") }
+    if !secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) { return .Some("the signature is wrong") }
+    if is_ephemeral(e.kind) || e.kind == LOGIN { return .Some("this kind of event isn't kept") }
+    .None
+}
+
+/// Saves the events in the lines of `raw`. Those that can't be are reported, and the others
+/// imported all the same.
+fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, secp: SecpContext, now: u64) -> Imported needs { std.sys.Fs, std.sys.Stdio, Secp } fails { std.sys.IoError, Halt } {
+    let sum = Imported { new: 0, skipped: 0, refused: 0 }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < raw.len {
+        let end = raw.find_byte(at, raw.len, '\n')
+        let line = trimmed(raw[at..end])
+        at = end + 1
+        n = n + 1
+        if line.len == 0 || line.len == 1 && line[0] == '\r' { continue }
+        let problem: Option<str> = .None
+        let event: Option<Event> = try {
+            std.bytes.validate_utf8(line)?
+            .Some(parse_event(line)?)
+        } catch {
+            Bad { why } => {
+                problem = .Some(why)
+                .None
+            },
+            std.Malformed { .. } => {
+                problem = .Some("not UTF-8")
+                .None
+            },
+        }
+        if event is .Some(e) {
+            problem = import_problem(e, secp)
+            if (e.expires() ?? now + 1) <= now {
+                // Nothing is wrong with it, it was just in the backup for too long.
+                if problem is .None { sum.skipped = sum.skipped + 1 }
+            } else if problem is .None {
+                match w.save(state, e)? {
+                    .New { .. } => sum.new = sum.new + 1,
+                    _ => sum.skipped = sum.skipped + 1,
+                }
+            }
+        }
+        if problem is .Some(why) {
+            sum.refused = sum.refused + 1
+            if sum.refused <= 10 { std.sys.Stdio.eprintln("line $n: $why") }
+        }
+    }
+    w.sync()?
+    if sum.refused > 10 { std.sys.Stdio.eprintln("and ${sum.refused - 10} more") }
+    sum
+}
+
+/// The lines of the private relay in a zip file.
+fn lines_in_zip(raw: [u8], path: str) -> Vec<u8> needs { std.sys.Stdio } fails { Refused } {
+    let options = zip.Options { max_archive_bytes: ANY_SIZE, max_entry_bytes: ANY_SIZE, max_inflated_bytes: ANY_SIZE, max_inflate_bytes: ANY_SIZE, ..zip.Options.default() }
+    try {
+        let a = zip.Archive.from_bytes_with(raw, options)?
+        let entries = zip.Archive.entries(a)
+        for i in 0..entries.len {
+            if entries[i].path != PRIVATE_FILE { std.sys.Stdio.eprintln("skipping ${entries[i].path}: it isn't from a private relay") }
+        }
+        let i = zip.Archive.find(a, PRIVATE_FILE) ?? fail Refused { why: "$path has no $PRIVATE_FILE" }
+        zip.Archive.bytes_at(a, i, options)?
+    } catch {
+        Refused { why } => fail Refused { why: why },
+        _ => fail Refused { why: "$path is not a zip file that can be read" },
+    }
+}
+
+/// Adds the events in a backup to those in `dir`, whose relay must not be running. Gives whether
+/// there was nothing wrong with any of them.
+pub fn import_from(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Secp } fails { std.sys.IoError, Refused, Halt, NoSecp, std.os.Errno } {
+    let raw = std.sys.Fs.read(path)?
+    if raw.len() > 3 && raw[0] == 'P' && raw[1] == 'K' { raw = lines_in_zip(raw, path)? }
+    let lock = lock_dir(dir)?
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let secp = SecpContext.open()?
+    defer { SecpContext.close(move secp) }
+    let (shelf, w, loaded) = open_shelf(dir, Keys.random()?)?
+    let state = std.sync.Mutex.new(move shelf)
+    defer { Shelf.close(std.sync.Mutex.into_inner(move state)) }
+    defer { Writer.close(move w) }
+    report_loaded(dir, loaded)
+    let sum = import_lines(raw, state, mut w, secp, seconds_now())?
+    std.sys.Stdio.eprintln("imported ${sum.new} events, skipped ${sum.skipped} that are here already, were deleted or have expired, refused ${sum.refused}")
+    sum.refused == 0
+}

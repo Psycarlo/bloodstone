@@ -1,0 +1,68 @@
+// What the standard library doesn't have: the limit on open files, who may read new ones, and who
+// is at the other end of a connection.
+namespace bloodstone
+
+/// How many files and connections the process may have open.
+@repr(C)
+@derive(Copy)
+struct FileLimit {
+    now: u64,
+    /// `now` can be raised up to here.
+    most: u64,
+}
+
+// All of these may be called from several threads at once.
+shareable extern service System {
+    fn getrlimit(what: i32, mut limit: FileLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn getpeername(fd: i32, @ptr mut address: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getpeername"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+/// From now on, nobody but the user who runs this can read the files it makes.
+fn make_files_private() needs { System } {
+    let _ = System.umask(63)
+}
+
+/// Raises the limit on open files as far as is useful, and gives the limit that holds then.
+/// Many systems start programs with one of 256 or 1024.
+fn raise_open_files() -> u64 needs { System } {
+    // RLIMIT_NOFILE
+    let what: i32 = if std.os.macos() { 8 } else { 7 }
+    let limit = FileLimit { now: 0, most: 0 }
+    try { System.getrlimit(what, mut limit)? } catch { std.os.Errno { .. } => return 256 }
+    // macOS refuses more than 10240 in some cases, whatever `most` says.
+    for want in [65536u64, 10240] {
+        let next = min_u64(want, limit.most)
+        if next <= limit.now { break }
+        let raised = try {
+            System.setrlimit(what, FileLimit { now: next, most: limit.most })?
+            true
+        } catch { std.os.Errno { .. } => false }
+        if raised { return next }
+    }
+    limit.now
+}
+
+/// The address of the client of a connection, unless the client is gone.
+fn peer_of(fd: i32) -> Option<std.sys.IpAddr> needs { System } {
+    // A `sockaddr_storage`.
+    let raw: [u8; 128] = [0; 128]
+    let len: [u32; 1] = [128]
+    try { System.getpeername(fd, mut raw[0..128], mut len[0..1])? } catch { std.os.Errno { .. } => return .None }
+    // macOS has the length in the first byte. The family is a small number on both.
+    let family = if std.os.macos() { raw[1] } else { raw[0] }
+    if family == 2 { return .Some(.V4(std.sys.Ipv4Addr.from_octets([raw[4], raw[5], raw[6], raw[7]]))) }
+    if family != (if std.os.macos() { 30 } else { 10 }) { return .None }
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16 { ip[i] = raw[8 + i] }
+    .Some(.V6(std.sys.Ipv6Addr.from_octets(ip)))
+}
+
+/// Has the system send small messages at once, instead of waiting for more to go with them.
+fn send_at_once(fd: i32) needs { System } {
+    // TCP_NODELAY of IPPROTO_TCP. Without it everything still works.
+    let on: [i32; 1] = [1]
+    let _ = try { System.setsockopt(fd, 6, 1, on[0..1], 4)? } catch { std.os.Errno { .. } => 0i32 }
+}

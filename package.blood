@@ -1,0 +1,31 @@
+Package {
+    name: "bloodstone"
+    version: "0.1.0"
+    entry: "bloodstone.main"
+    deps: [Dep { name: "zip", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "secp256k1_context_create",
+            "secp256k1_context_destroy",
+            "secp256k1_xonly_pubkey_parse",
+            "secp256k1_schnorrsig_verify",
+            // For tests only: the relay signs nothing.
+            "secp256k1_keypair_create",
+            "secp256k1_keypair_xonly_pub",
+            "secp256k1_xonly_pubkey_serialize",
+            "secp256k1_schnorrsig_sign32",
+            "getrlimit",
+            "setrlimit",
+            "getpeername",
+            "setsockopt",
+            "umask",
+        ]
+        macos: Link {
+            libs: ["secp256k1"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+        linux: Link {
+            libs: ["secp256k1"]
+        }
+    }
+}

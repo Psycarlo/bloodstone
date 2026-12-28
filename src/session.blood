@@ -1,0 +1,448 @@
+// What one client says and gets to hear, once its websocket is open.
+namespace bloodstone
+
+pub const VERSION: str = "0.1.0"
+
+/// How long the name of a subscription may be, in characters.
+pub const MAX_SUB_ID: u64 = 64
+
+/// How many subscriptions a client may have.
+pub const MAX_SUBS: u64 = 256
+
+const MAX_FILTERS: u64 = 100
+
+/// How many events of a client may be on their way to the disk before it has to wait.
+const MAX_PENDING: u64 = 64
+
+/// How many answers a client may have on their way before it has to wait.
+const MAX_ANSWERS: u64 = 16
+
+/// How much of an answer is sent before others get their turn, in bytes.
+const PART: u64 = 262144
+
+/// What each server thread has for itself.
+pub linear struct Worker {
+    server: u64,
+    config: Config,
+    keys: Keys,
+    members: Members,
+    pins: Pins,
+    secp: SecpContext,
+}
+
+pub fn Worker.close(move w: Worker) needs { std.sys.Fs, Secp } {
+    let Worker { server: _, config: _, keys: _, members: _, pins, secp } = move w
+    Pins.close(move pins)
+    SecpContext.close(move secp)
+}
+
+struct Sub {
+    /// Its name as JSON, with the quotes.
+    id: std.bytes.Bytes,
+    filters: Vec<Filter>,
+    /// How much memory the filters take.
+    size: u64,
+    /// How many events were saved when it was answered: news up to there was in the answer.
+    saves: u64,
+    /// What is still to be sent of the stored events.
+    answer: Option<Answer>,
+    /// News that came in the meantime, for after the end of the answer.
+    later: std.bytes.Bytes,
+}
+
+pub struct Session {
+    challenge: str,
+    user: Option<[u8; 32]>,
+    /// The number that the client's address is counted by.
+    client: u64,
+    subs: Vec<Sub>,
+    /// The subscription whose answer goes on next.
+    turn: u64,
+    /// How many of its events the writer has.
+    pending: u64,
+    /// A question that has to wait for those events, so that it finds them.
+    held: Option<std.bytes.Bytes>,
+}
+
+pub fn Session.new(move challenge: str, client: u64) -> Session {
+    Session { challenge: challenge, user: .None, client: client, subs: [], turn: 0, pending: 0, held: .None }
+}
+
+/// How much memory the subscriptions take, with their answers and the news behind them, and the
+/// question that waits.
+fn Session.size(s: Session) -> u64 {
+    let n: u64 = 0
+    if s.held is .Some(raw) { n = raw.cap() }
+    for i in 0..s.subs.len() {
+        n = n + s.subs[i].size + s.subs[i].later.cap()
+        if s.subs[i].answer is .Some(a) { n = n + a.found.len() * 16 }
+    }
+    n
+}
+
+fn Session.answers(s: Session) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.subs.len() {
+        if s.subs[i].answer is .Some(_) { n = n + 1 }
+    }
+    n
+}
+
+/// The client has to wait before its next message is looked at.
+fn Session.is_busy(s: Session) -> bool { s.held is .Some(_) || s.pending >= MAX_PENDING || s.answers() >= MAX_ANSWERS }
+
+/// Appends a message for the client.
+fn push_text(mut out: std.bytes.Bytes, text: std.bytes.Bytes) {
+    push_frame(mut out, TEXT, text.len())
+    out.push_bytes(text.view_of())
+}
+
+fn push_notice(mut out: std.bytes.Bytes, why: str) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[\"NOTICE\",")
+    push_quoted(mut text, std.bytes.of_str(why))
+    text.push_byte(']')
+    push_text(mut out, text)
+}
+
+fn push_ok(mut out: std.bytes.Bytes, id: [u8; 32], accepted: bool, message: str) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[\"OK\",\"")
+    push_hex(mut text, id[0..32])
+    text.push_str(if accepted { "\",true," } else { "\",false," })
+    push_quoted(mut text, std.bytes.of_str(message))
+    text.push_byte(']')
+    push_text(mut out, text)
+}
+
+/// `id` is JSON already.
+fn push_closed(mut out: std.bytes.Bytes, id: [u8], why: str) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[\"CLOSED\",")
+    text.push_bytes(id)
+    text.push_byte(',')
+    push_quoted(mut text, std.bytes.of_str(why))
+    text.push_byte(']')
+    push_text(mut out, text)
+}
+
+/// Asks the client to log in.
+fn Session.push_challenge(s: Session, mut out: std.bytes.Bytes) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[\"AUTH\",")
+    push_quoted(mut text, std.bytes.of_str(s.challenge))
+    text.push_byte(']')
+    push_text(mut out, text)
+}
+
+/// Appends everything of an event's message but the end: the line, a bracket.
+fn push_event_head(mut out: std.bytes.Bytes, id: [u8], len: u64) {
+    push_frame(mut out, TEXT, 11 + id.len + len)
+    out.push_str("[\"EVENT\",")
+    out.push_bytes(id)
+    out.push_byte(',')
+}
+
+/// The name of a message or subscription is short, and most have nothing to escape.
+fn chars_in(quoted: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 1
+    while i + 1 < quoted.len {
+        if quoted[i] == '\\' { i = i + (if quoted[i + 1] == 'u' { 5 } else { 1 }) }
+        // Only the first byte of a character counts.
+        if quoted[i] & 0xc0 != 0x80 { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+/// Why this client may not read, if so.
+fn Session.reading_problem(s: Session, members: Members) -> Option<str> {
+    let .Some(user) = s.user else { return .Some("auth-required: you must be authenticated to query this relay") }
+    if !members.has(user) { return .Some("restricted: you must be whitelisted to query this relay") }
+    .None
+}
+
+/// A repost of an event that is only for the relays its author chose (NIP-70). The reposted event
+/// is JSON in the content, so its quotes are escaped there.
+fn embeds_protected(e: Event) -> bool {
+    if e.kind != 6 && e.kind != 16 { return false }
+    let raw = e.content_text()
+    let from = find_bytes(raw, b"\\\"tags\\\":[", 0) ?? return false
+    let to = find_bytes(raw, b"]]", 0) ?? return false
+    let at = find_bytes(raw, b"[\\\"-\\\"]", 0) ?? return false
+    at > from && at < to
+}
+
+/// Pictures and videos belong on a server for files.
+fn has_media(e: Event) -> bool {
+    let raw = e.content_text()
+    find_bytes(raw, b"data:image/", 0) is .Some(_) || find_bytes(raw, b"data:video/", 0) is .Some(_)
+}
+
+/// Why an event is refused, if it is.
+fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> Option<str> needs { std.sys.Clock, Secp } {
+    if !std.bytes.eq(e.true_id(), e.id) { return .Some("invalid: id is computed incorrectly") }
+    if !w.secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) { return .Some("invalid: signature is invalid") }
+    if e.kind == LOGIN { return .Some("invalid: login events belong in an AUTH message") }
+    let member = false
+    let own = false
+    if s.user is .Some(user) {
+        member = w.members.has(user)
+        own = user == e.author
+    }
+    if e.is_protected() && !own {
+        if s.user is .None { return .Some("auth-required: must be published by authenticated event author") }
+        return .Some("blocked: must be published by event author")
+    }
+    if embeds_protected(e) { return .Some("blocked: can't repost nip70 protected") }
+    if e.find_tag("d") is .Some(tag) {
+        if tag.items == 1 { return .Some("invalid: the \"d\" tag needs a value") }
+    }
+    if has_media(e) { return .Some("blocked: event with base64 media") }
+    if e.expires() is .Some(end) {
+        if end <= seconds_now() { return .Some("invalid: event has expired") }
+    }
+    let user = s.user ?? [0; 32]
+    let allowed = h.gate.with { mut g =>
+        if member { g.by_key.allows(std.crypto.SipKey.hash24(g.key, user[0..32]), now) } else { g.by_address.allows(s.client, now) }
+    }
+    if !allowed { return .Some("rate-limited: slow down, please") }
+    let others = false
+    if e.kind == DELETION {
+        let (mine, theirs) = h.shelf.with { x => x.book.targets_of(e) }
+        // Whoever wrote something here may take it back, member or not.
+        if mine && !theirs { return .None }
+        others = theirs
+    }
+    // A member may also bring what others wrote, such as a gift wrap or a saved note.
+    if !member && !w.members.has(e.author) {
+        return .Some(if s.user is .None { "auth-required: you must be authenticated to post to this relay" } else { "restricted: you must be whitelisted to post to this relay" })
+    }
+    if others { return .Some("blocked: you are not the author of this event") }
+    .None
+}
+
+fn Session.take_event(mut s: Session, seat: Seat, w: Worker, h: Hall, move e: Event, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Clock, Secp } {
+    let id = e.id
+    if s.event_problem(w, h, e, now) is .Some(why) {
+        // First, so that a client that logs in right away knows what for.
+        if why.starts_with("auth-required:") { s.push_challenge(mut out) }
+        push_ok(mut out, id, false, why)
+        return
+    }
+    let facts = Facts.of(e, w.keys)
+    if h.order(Order { seat: seat, event: move e, facts: move facts }) {
+        s.pending = s.pending + 1
+    } else {
+        push_ok(mut out, id, false, "error: the relay is busy")
+    }
+}
+
+fn Session.take_login(mut s: Session, w: Worker, h: Hall, e: Event, mut out: std.bytes.Bytes) needs { std.sys.Clock, Secp } {
+    let problem = login_problem(e, s.challenge, w.config.url, seconds_now())
+    if problem is .None {
+        if !std.bytes.eq(e.true_id(), e.id) || !w.secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) { problem = .Some("wrong signature") }
+    }
+    if problem is .Some(why) {
+        push_ok(mut out, e.id, false, "error: failed to authenticate: $why")
+        return
+    }
+    s.user = .Some(e.author)
+    push_ok(mut out, e.id, true, "")
+    s.check_access(w.members, h.inboxes[w.server], mut out)
+}
+
+/// Ends the subscriptions of a client that may not read anymore.
+fn Session.check_access(mut s: Session, members: Members, inbox: std.sync.Mutex<Inbox>, mut out: std.bytes.Bytes) {
+    if s.subs.len() == 0 { return }
+    let .Some(why) = s.reading_problem(members) else { return }
+    for i in 0..s.subs.len() { push_closed(mut out, s.subs[i].id.view_of(), why) }
+    s.leave(inbox)
+}
+
+/// Drops all subscriptions.
+fn Session.leave(mut s: Session, inbox: std.sync.Mutex<Inbox>) {
+    let n = s.subs.len()
+    s.subs.clear()
+    if n > 0 { inbox.with { mut b => b.listeners = b.listeners - n } }
+}
+
+fn Session.unsubscribe(mut s: Session, id: [u8], inbox: std.sync.Mutex<Inbox>) {
+    for i in 0..s.subs.len() {
+        if !std.bytes.eq(s.subs[i].id.view_of(), id) { continue }
+        let _ = s.subs.try_remove(i)
+        inbox.with { mut b => b.listeners = b.listeners - 1 }
+        return
+    }
+}
+
+/// The filters at the end of a message.
+fn take_filters(raw: [u8], mut at: u64, keys: Keys) -> Vec<Filter> fails { Bad } {
+    let all: Vec<Filter> = []
+    while take_mark(raw, mut at, ',') {
+        if all.len() == MAX_FILTERS { fail Bad { why: "more than $MAX_FILTERS filters" } }
+        all.push(take_filter(raw, mut at, keys)?)
+    }
+    need_mark(raw, mut at, ']', "a message is a JSON list")?
+    need_end(raw, mut at)?
+    if all.len() == 0 { fail Bad { why: "no filters" } }
+    all
+}
+
+/// Answers a REQ or COUNT, whose name is `id`. The filters start at `at`.
+fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes) {
+    // A name that is used again is a new subscription.
+    if !counts { s.unsubscribe(id.view_of(), h.inboxes[w.server]) }
+    if chars_in(id.view_of()) == 0 || chars_in(id.view_of()) > MAX_SUB_ID {
+        push_closed(mut out, id.view_of(), "invalid: a subscription's name has 1 to $MAX_SUB_ID characters")
+        return
+    }
+    if s.reading_problem(w.members) is .Some(why) {
+        if why.starts_with("auth-required:") { s.push_challenge(mut out) }
+        push_closed(mut out, id.view_of(), why)
+        return
+    }
+    let from = at
+    let filters = try { take_filters(raw, mut from, w.keys)? } catch {
+        Bad { why } => {
+            push_closed(mut out, id.view_of(), if why.starts_with("unsupported:") { why } else { "invalid: $why" })
+            return
+        }
+    }
+    if counts {
+        let n = h.shelf.with { x => x.book.count(filters) }
+        let text = std.bytes.Bytes.new()
+        text.push_str("[\"COUNT\",")
+        text.push_bytes(id.view_of())
+        text.push_str(",{\"count\":$n}]")
+        push_text(mut out, text)
+        return
+    }
+    if s.subs.len() == MAX_SUBS {
+        push_closed(mut out, id.view_of(), "blocked: more than $MAX_SUBS subscriptions")
+        return
+    }
+    // Before the search: what is saved after it has to come as news.
+    h.inboxes[w.server].with { mut b => b.listeners = b.listeners + 1 }
+    let (answer, saves) = ask(h.shelf, mut w.pins, filters)
+    let size: u64 = 0
+    for i in 0..filters.len() { size = size + filters[i].size() }
+    s.subs.push(Sub { id: id, filters: filters, size: size, saves: saves, answer: .Some(answer), later: std.bytes.Bytes.new() })
+}
+
+/// Deals with one message.
+fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw: [u8], mut out: std.bytes.Bytes, now: u64) needs { std.sys.Clock, Secp } {
+    try {
+        let at: u64 = 0
+        need_mark(raw, mut at, '[', "a message is a JSON list")?
+        let name = std.bytes.Bytes.new()
+        take_string(raw, mut at, mut name)?
+        let what = name.view_of()
+        if std.bytes.eq(what, b"\"EVENT\"") || std.bytes.eq(what, b"\"AUTH\"") {
+            need_mark(raw, mut at, ',', "the event is missing")?
+            let e = take_event(raw, mut at)?
+            need_mark(raw, mut at, ']', "a message is a JSON list")?
+            need_end(raw, mut at)?
+            if what[1] == 'E' { s.take_event(seat, w, h, move e, mut out, now) } else { s.take_login(w, h, e, mut out) }
+            return
+        }
+        let asks = std.bytes.eq(what, b"\"REQ\"")
+        let counts = std.bytes.eq(what, b"\"COUNT\"")
+        if !asks && !counts && !std.bytes.eq(what, b"\"CLOSE\"") { fail Bad { why: "unknown kind of message" } }
+        need_mark(raw, mut at, ',', "the subscription's name is missing")?
+        let id = std.bytes.Bytes.new()
+        take_string(raw, mut at, mut id)?
+        if !asks && !counts {
+            s.unsubscribe(id.view_of(), h.inboxes[w.server])
+        } else if s.pending > 0 {
+            let copy = std.bytes.Bytes.with_capacity(raw.len)
+            copy.push_bytes(raw)
+            s.held = .Some(copy)
+        } else {
+            s.take_question(mut w, h, counts, move id, raw, at, mut out)
+        }
+    } catch { Bad { why } => push_notice(mut out, "invalid: $why") }
+}
+
+/// Deals with the question that waited, if it is time.
+fn Session.take_held(mut s: Session, seat: Seat, mut w: Worker, h: Hall, mut out: std.bytes.Bytes, now: u64) -> bool needs { std.sys.Clock, Secp } {
+    if s.pending > 0 || s.answers() >= MAX_ANSWERS { return false }
+    let .Some(raw) = std.mem.replace(mut s.held, .None) else { return false }
+    s.take_message(seat, mut w, h, raw.view_of(), mut out, now)
+    true
+}
+
+/// Sends the next part of an answer. False when there is nothing to send.
+fn Session.go_on(mut s: Session, w: Worker, h: Hall, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..s.subs.len() {
+        let at = (s.turn + i) % s.subs.len()
+        let .Some(answer) = std.mem.replace(mut s.subs[at].answer, .None) else { continue }
+        s.turn = at + 1
+        let goal = out.len() + PART
+        while !answer.is_done() && out.len() < goal {
+            let before = out.len()
+            push_event_head(mut out, s.subs[at].id.view_of(), answer.next_len())
+            let failed = try {
+                answer.push_next(w.pins, mut out)?
+                false
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("can't read an event: ${kind.message()} ($path)")
+                    true
+                },
+            }
+            if failed {
+                out.truncate(before)
+                push_closed(mut out, s.subs[at].id.view_of(), "error: could not read the events")
+                let id = s.subs[at].id.clone()
+                s.unsubscribe(id.view_of(), h.inboxes[w.server])
+                return true
+            }
+            out.push_byte(']')
+        }
+        if !answer.is_done() {
+            s.subs[at].answer = .Some(answer)
+            return true
+        }
+        let text = std.bytes.Bytes.new()
+        text.push_str("[\"EOSE\",")
+        text.push_bytes(s.subs[at].id.view_of())
+        text.push_byte(']')
+        push_text(mut out, text)
+        let later = std.mem.replace(mut s.subs[at].later, std.bytes.Bytes.new())
+        out.push_bytes(later.view_of())
+        return true
+    }
+    false
+}
+
+/// Passes an event on to the subscriptions that want it. False when none does.
+fn Session.tell(mut s: Session, news: News, mut out: std.bytes.Bytes) -> bool {
+    let any = false
+    for i in 0..s.subs.len() {
+        if news.number is .Some(n) {
+            if n <= s.subs[i].saves { continue }
+        }
+        let wanted = false
+        for f in 0..s.subs[i].filters.len() {
+            if s.subs[i].filters[f].matches(news.facts) {
+                wanted = true
+                break
+            }
+        }
+        if !wanted { continue }
+        any = true
+        if s.subs[i].answer is .Some(_) {
+            let id = s.subs[i].id.clone()
+            push_event_head(mut s.subs[i].later, id.view_of(), news.line.len())
+            s.subs[i].later.push_bytes(news.line.view_of())
+            s.subs[i].later.push_byte(']')
+        } else {
+            push_event_head(mut out, s.subs[i].id.view_of(), news.line.len())
+            out.push_bytes(news.line.view_of())
+            out.push_byte(']')
+        }
+    }
+    any
+}

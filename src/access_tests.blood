@@ -1,0 +1,127 @@
+namespace bloodstone
+
+const NPUB: str = "npub1utx00neqgqln72j22kej3ux7803c2k986henvvha4thuwfkper4s7r50e8"
+
+test "npubs" {
+    let .Some(key) = npub_key(std.bytes.of_str(NPUB)) else { fail Bad { why: "refused" } }
+    assert hex_of(key) == "e2ccf7cf20403f3f2a4a55b328f0de3be38558a7d5f33632fdaaefc726c1c8eb"
+    // The example of NIP-19.
+    let .Some(other) = npub_key(b"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6") else { fail Bad { why: "refused" } }
+    assert hex_of(other) == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let raw: Vec<u8> = [NPUB.byte(i) for i in 0..NPUB.len()]
+    for i in 0..raw.len() {
+        let bad = raw.clone()
+        bad[i] = if bad[i] == 'q' { 'p' } else { 'q' }
+        assert npub_key(bad) is .None
+    }
+    assert npub_key(b"nsec180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6") is .None
+    assert npub_key(b"") is .None
+}
+
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = parse_members(std.bytes.of_str(text), [9; 32])?
+        "fine"
+    } catch { Bad { why } => why }
+}
+
+test "member lists" {
+    let m = parse_members(std.bytes.of_str(" [ \" $NPUB \", \"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6\",\"$NPUB\" ]\n"), [9; 32])?
+    assert m.keys.len() == 3
+    assert m.has([9; 32]) && !m.has([8; 32])
+    assert m.has(npub_key(std.bytes.of_str(NPUB)) ?? [0; 32])
+    assert parse_members(b"[]", [9; 32])?.keys.len() == 1
+    assert refusal("") == "not a JSON list of npubs"
+    assert refusal("{}") == "not a JSON list of npubs"
+    assert refusal("[\"$NPUB\"") == "not a JSON list of npubs"
+    assert refusal("[\"$NPUB\"] x") == "not a JSON list of npubs"
+    assert refusal("[1]") == "not a JSON list of npubs"
+    assert refusal("[\"npub1abc\"]") == "npub1abc is not an npub"
+    // Not a word of what could be a secret.
+    assert refusal("[\"nsec1abcdef\"]") == "an entry is not an npub"
+    let many: Vec<[u8; 32]> = [[(i * 7).to_u8(); 32] for i in 0u64..200]
+    let all = Members.of(many)
+    for i in 0u64..256 {
+        let there = false
+        for n in 0u64..200 {
+            if (n * 7) & 255 == i { there = true }
+        }
+        assert all.has([i.to_u8(); 32]) == there
+    }
+}
+
+test "limits" {
+    let l = Limiter.new(1, 3600, 2, 0)
+    assert l.allows(1, 0) && l.allows(1, 1) && !l.allows(1, 2)
+    // Someone else isn't concerned.
+    assert l.allows(2, 2)
+    // One comes back every interval, and never more than all.
+    assert !l.allows(1, 3599) && l.allows(1, 3600) && !l.allows(1, 3601)
+    assert l.allows(1, 10 * 3600) && l.allows(1, 10 * 3600) && !l.allows(1, 10 * 3600)
+    assert l.used.len() == 1
+    let none = Limiter.new(0, 10, 1, 0)
+    assert none.allows(1, 0) && !none.allows(1, 1000000)
+}
+
+priv fn seen_as(peer: str, forwarded: str, trusted: str) -> str fails { Bad, std.Malformed } {
+    std.sys.IpAddr.text(client_of(std.sys.IpAddr.parse(peer)?, forwarded, parse_networks(trusted)?))
+}
+
+test "addresses of clients" {
+    assert seen_as("203.0.113.7", "", PROXIES)? == "203.0.113.7"
+    // Whoever connects directly can write what they want.
+    assert seen_as("203.0.113.7", "198.51.100.1", PROXIES)? == "203.0.113.7"
+    assert seen_as("10.0.1.5", "203.0.113.7", PROXIES)? == "203.0.113.7"
+    assert seen_as("10.0.1.5", "198.51.100.1, 203.0.113.7", PROXIES)? == "203.0.113.7"
+    assert seen_as("10.0.1.5", "203.0.113.7, 172.18.0.3", PROXIES)? == "203.0.113.7"
+    assert seen_as("10.0.1.5", "garbage", PROXIES)? == "10.0.1.5"
+    assert seen_as("10.0.1.5", "203.0.113.7,garbage, 172.18.0.3", PROXIES)? == "172.18.0.3"
+    assert seen_as("10.0.1.5", "", PROXIES)? == "10.0.1.5"
+    assert seen_as("10.0.1.5", ",,", PROXIES)? == "10.0.1.5"
+    assert seen_as("10.0.1.5", "10.0.0.1, 10.0.0.2", PROXIES)? == "10.0.0.1"
+    assert seen_as("fd00::5", "2001:db8::7", PROXIES)? == "2001:db8::7"
+    assert seen_as("::1", "203.0.113.7", PROXIES)? == "203.0.113.7"
+    // The same proxy, when IPv4 comes through an IPv6 listener.
+    assert seen_as("::ffff:10.0.1.5", "203.0.113.7", PROXIES)? == "203.0.113.7"
+    assert seen_as("10.0.1.5", "203.0.113.7", "none")? == "10.0.1.5"
+    assert seen_as("10.0.1.5", "203.0.113.7", "10.0.1.5")? == "203.0.113.7"
+    assert seen_as("10.0.1.6", "203.0.113.7", "10.0.1.5")? == "10.0.1.6"
+    assert seen_as("8.8.8.8", "203.0.113.7", "0.0.0.0/0")? == "203.0.113.7"
+    for bad in ["10.0.0.0/33", "10.0.0/8", "::/129", "x", "10.0.0.1,", "10.0.0.1/", "10.0.0.1/-1"] {
+        let refused = try {
+            let _ = parse_networks(bad)?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+}
+
+test "clients are counted by address, or by their part of IPv6" {
+    let key = std.crypto.SipKey.from_bytes([3; 16])
+    let of = [number_of_client(std.sys.IpAddr.parse(a)?, key) for a in ["10.0.0.1", "10.0.0.2", "::ffff:10.0.0.1", "2001:db8::1", "2001:db8::ffff:2", "2001:db8:0:1::1", "::1"]]
+    assert of[0] != of[1] && of[0] == of[2]
+    assert of[3] == of[4] && of[3] != of[5] && of[3] != of[6] && of[0] != of[6]
+}
+
+priv fn login(kind: u64, time: u64, tags: str) -> str fails { Bad } {
+    login_problem(made(1, kind, time, tags, "")?, "abc", "wss://relay.example.com", 10000) ?? "fine"
+}
+
+test "logins" {
+    let tags = "[[\"relay\",\"wss://relay.example.com/private\"],[\"challenge\",\"abc\"]]"
+    assert login(22242, 10000, tags)? == "fine"
+    assert login(22242, 9400, tags)? == "fine"
+    assert login(22242, 10600, tags)? == "fine"
+    assert login(22242, 9399, tags)? != "fine"
+    assert login(22242, 10601, tags)? != "fine"
+    assert login(22243, 10000, tags)? != "fine"
+    assert login(22242, 10000, "[[\"relay\",\"wss://relay.example.com\"],[\"challenge\",\"abd\"]]")? == "wrong challenge"
+    assert login(22242, 10000, "[[\"relay\",\"wss://relay.example.com\"]]")? == "wrong challenge"
+    assert login(22242, 10000, "[[\"challenge\",\"abc\"]]")? == "for another relay"
+    for good in ["wss://Relay.Example.com", "WSS://relay.example.com:443/", "wss:\\/\\/relay.example.com\\/private", "wss://relay.example.com?x"] {
+        assert login(22242, 10000, "[[\"relay\",\"$good\"],[\"challenge\",\"abc\"]]")? == "fine"
+    }
+    for bad in ["ws://relay.example.com", "wss://relay.example.com.evil.com", "wss://relay.example.com:80", "wss://evil.com/relay.example.com", "wss://relay.example.co", "relay.example.com", "wss://", "", "wss://relay.example.com@evil.com"] {
+        assert login(22242, 10000, "[[\"relay\",\"$bad\"],[\"challenge\",\"abc\"]]")? == "for another relay"
+    }
+}

@@ -1,0 +1,263 @@
+namespace bloodstone
+
+/// The ids of all live events, sorted, a letter of each content with them.
+priv fn Book.names(b: Book) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..b.slots.len() {
+        if b.slots[i].state == .Live { all.push(hex_of(b.slots[i].id)) }
+    }
+    all.sort_by { a, b => a.cmp(b) }
+    all
+}
+
+/// What is in a directory, as a new start sees it, and what the start says about it.
+priv fn look(dir: str) -> (Vec<str>, Loaded) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (shelf, writer, loaded) = open_shelf(dir, test_keys())?
+    let names = shelf.book.names()
+    writer.close()
+    shelf.close()
+    (names, loaded)
+}
+
+/// Notes, a profile that changes, cards with versions, deletions of all kinds, and events that
+/// expire: some of everything, in an order in which most of it matters.
+priv fn story() -> Vec<Event> fails { Bad } {
+    let note = made(1, 1, 100, "[]", "note")?
+    let other = made(2, 1, 101, "[[\"t\",\"a\"]]", "other")?
+    let first = made(1, 30302, 100, "[[\"d\",\"x\"]]", "first")?
+    let second = made(1, 30302, 105, "[[\"d\",\"x\"]]", "second")?
+    let brief = made(1, 30023, 111, "[[\"d\",\"y\"],[\"expiration\",\"150\"]]", "brief")?
+    [
+        note.clone(),
+        made(1, 0, 100, "[]", "me")?,
+        first.clone(),
+        other.clone(),
+        made(1, 0, 104, "[]", "me again")?,
+        second.clone(),
+        made(1, 5, 106, "[[\"e\",\"${hex_of(note.id)}\"]]", "no note")?,
+        made(1, 30023, 107, "[[\"d\",\"y\"]]", "long")?,
+        move brief,
+        made(2, 1, 108, "[[\"expiration\",\"140\"]]", "short lived")?,
+        made(1, 5, 109, "[[\"a\",\"30302:${author(1)}:x\"]]", "no card")?,
+        // Comes late, and was deleted by then.
+        made(1, 30302, 108, "[[\"d\",\"x\"]]", "too late")?,
+        made(1, 30302, 112, "[[\"d\",\"x\"]]", "third")?,
+        move note,
+        made(2, 5, 113, "[[\"e\",\"${hex_of(other.id)}\"]]", "no other")?,
+        made(3, 1, 114, "[]", "last")?,
+    ]
+}
+
+/// What should be there after the first `n` events, expired ones left out from `swept` on.
+priv fn model(all: Vec<Event>, n: u64, swept: bool) -> Vec<str> fails { Bad } {
+    let p = Pile.new()
+    for i in 0..n { let _ = p.offer(all[i])? }
+    if swept {
+        let slots = p.book.expired(200, 100)
+        for i in 0..slots.len() { p.book.expire(slots[i], p.load(slots[i])?) }
+    }
+    p.book.names()
+}
+
+test "events are there after a restart, also after compaction" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let all = story()?
+        let (shelf, writer, loaded) = open_shelf("/d", test_keys())?
+        assert loaded.size == 0 && loaded.torn == 0 && loaded.damaged.len() == 0
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..all.len() {
+            let _ = writer.save(state, all[i])?
+            assert state.with { s => s.book.names() } == model(all, i + 1, false)?
+        }
+        writer.sync()?
+        assert look("/d")?.0 == model(all, all.len(), false)?
+        assert writer.sweep(state, 139)? == 0
+        assert writer.sweep(state, 200)? == 2
+        assert state.with { s => s.book.names() } == model(all, all.len(), true)?
+        // An answer goes on with the file that it was found in.
+        let pins = Pins.new()
+        defer { pins.close() }
+        let (answer, saves) = ask(state, mut pins, filters_of("{\"kinds\":[1,5]}")?)
+        assert saves == 14
+        assert writer.waste(state) > 0
+        writer.compact(state)?
+        assert writer.waste(state) == 0
+        let text = std.bytes.Bytes.new()
+        while !answer.is_done() {
+            let before = text.len()
+            let len = answer.next_len()
+            answer.push_next(pins, mut text)?
+            assert text.len() == before + len
+        }
+        let (later, _) = ask(state, mut pins, filters_of("{\"kinds\":[1,5]}")?)
+        assert later.found.len() == answer.found.len() && pins.all.len() == 2
+        pins.keep([later.log])
+        assert pins.all.len() == 1 && pins.has(later.log)
+        later.push_next(pins, mut std.bytes.Bytes.new())?
+        assert text.to_str()?.contains("no other") && text.to_str()?.contains("\"last\"")
+        assert state.with { s => s.book.names() } == model(all, all.len(), true)?
+        let (names, again) = look("/d")?
+        assert names == model(all, all.len(), true)? && again.torn == 0 && again.damaged.len() == 0
+        // And everything goes on in the new file.
+        assert writer.save(state, all[0])? == .Deleted
+        assert writer.save(state, all[1])? == .Older
+        assert writer.save(state, all[15])? == .Known
+        assert writer.save(state, made(4, 1, 1, "[]", "more")?)? is .New { .. }
+        writer.sync()?
+        assert look("/d")?.0 == state.with { s => s.book.names() }
+    }
+}
+
+test "damaged files" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let all = story()?
+        let text = std.bytes.Bytes.new()
+        for i in 0..3 {
+            text.push_bytes(all[i].line.view_of())
+            text.push_byte('\n')
+        }
+        let whole = text.len()
+        // A wrong letter in the second line, a line of zeros, and half a line at the end.
+        text.set(all[0].line.len() + 90, 'f')
+        text.set(all[0].line.len() + 91, 'e')
+        text.push_bytes([0u8; 40])
+        text.push_byte('\n')
+        text.push_bytes(all[3].line.view_of())
+        text.push_byte('\n')
+        let good = text.len()
+        text.push_bytes(all[4].line.view_range(0, 200))
+        std.sys.Fs.write("/d/events.jsonl", text.clone().into_vec())?
+        std.sys.Fs.write("/d/events.jsonl.new", [1, 2, 3])?
+        let (names, loaded) = look("/d")?
+        assert names.len() == 3
+        assert loaded.torn == 200 && loaded.size == good && loaded.damaged.len() == 2
+        assert !std.sys.Fs.exists("/d/events.jsonl.new")?
+        assert std.sys.Fs.stat("/d/events.jsonl")?.len == good
+        let aside = std.sys.Fs.read("/d/events.damaged")?
+        assert aside.len() == all[1].line.len() + 1 + 41
+        let (shelf, writer, _) = open_shelf("/d", test_keys())?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        writer.compact(state)?
+        assert look("/d")?.1.damaged.len() == 0
+        assert look("/d")?.0 == names
+        assert whole < good
+    }
+}
+
+/// Saves `all` two by two, compacting twice on the way. `safe` is how many are promised to stay.
+priv fn tell(all: Vec<Event>, mut safe: u64) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let (shelf, writer, _) = open_shelf("/d", test_keys())?
+    let state = std.sync.Mutex.new(move shelf)
+    defer { std.sync.Mutex.into_inner(move state).close() }
+    defer { writer.close() }
+    let i: u64 = 0
+    while i < all.len() {
+        let _ = writer.save(state, all[i])?
+        let _ = writer.save(state, all[i + 1])?
+        writer.sync()?
+        i = i + 2
+        safe = max_u64(safe, i)
+        if i == 6 { writer.compact(state)? }
+        if i == 12 {
+            let _ = writer.sweep(state, 200)?
+            writer.compact(state)?
+        }
+    }
+}
+
+priv fn cut_at(at: u64, before: bool, power: bool, all: Vec<Event>) -> bool needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError, Halt, Bad } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sys.Fs.make_dir_all("/d")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+    let _ = std.sim.Disk.run(.Cut { at: at, before: before })?
+    let safe: u64 = 0
+    try { tell(all, mut safe)? } catch { _ => () }
+    let hit = match std.sim.Disk.run(.CutState)? { .Cut { edges: _, hit } => hit, _ => false }
+    if power { let _ = std.sim.Disk.run(.CutCrash { seed: at * 13 + 5 })? } else {
+        let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+    }
+    let (names, loaded) = look("/d")?
+    // Some moment since the last promise.
+    let fits = false
+    for n in safe..all.len() + 1 {
+        if names == model(all, n, false)? || names == model(all, n, true)? { fits = true }
+    }
+    // Of two events that nothing was promised for yet, the disk may have only the second.
+    if safe < all.len() {
+        let some = [all[i].clone() for i in 0..safe + 2 if i != safe]
+        if names == model(some, some.len(), false)? || names == model(some, some.len(), true)? { fits = true }
+    }
+    if !fits { fail Bad { why: "at $at, before $before, power $power: ${names.len()} events, $safe were safe, torn ${loaded.torn}, damaged ${loaded.damaged.len()}" } }
+    // Sending everything again leads to where it would have led without the crash.
+    let again: u64 = 0
+    tell(all, mut again)?
+    let (end, clean) = look("/d")?
+    if end != model(all, all.len(), true)? || clean.torn != 0 { fail Bad { why: "at $at, before $before, power $power: wrong after going on" } }
+    hit
+}
+
+test "no event is lost, wherever it is stopped" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let all = story()?
+        let steps: u64 = 0
+        let wrong: Vec<str> = []
+        for way in 0u64..4 {
+            let at: u64 = 1
+            loop {
+                let hit = try { cut_at(at, way & 1 == 0, way & 2 == 0, all)? } catch {
+                    Bad { why } => {
+                        wrong.push(why)
+                        true
+                    },
+                    _ => ?,
+                }
+                if !hit { break }
+                at = at + 1
+            }
+            steps = steps + at - 1
+        }
+        let first = wrong.get(0) ?? ""
+        assert first == ""
+        assert wrong.len() == 0
+        assert steps > 100
+    }
+}
+
+test "a full disk" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, Secp, Signing } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_shelf("/d", test_keys())?
+        let h = Hall.new(move shelf, move writer, Gate.new(test_config()?, std.crypto.SipKey.from_bytes([5; 16]), 0), 1)
+        defer { Hall.close(move h) }
+        let last = Tidied { at: 0, failed: false }
+        let all = story()?
+        let size = h.writer.with { mut w =>
+            for i in 0..all.len() { let _ = w.save(h.shelf, all[i])? }
+            w.sync()?
+            // Room for one more event, but not for a second file.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: w.size + 500 })
+            tidy(h, mut w, mut last, TIDY_TIME * NS)?
+            w.size
+        }
+        assert last.failed && last.at == TIDY_TIME * NS
+        // Nothing is left of the try, and what there was is still in use.
+        assert !std.sys.Fs.exists("/d/events.jsonl.new")? && std.sys.Fs.stat("/d/events.jsonl")?.len == size
+        assert h.writer.with { mut w => w.save(h.shelf, made(4, 1, 200, "[]", "fits")?)? } is .New { .. }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        // It isn't tried again right away, however much there is to gain.
+        h.writer.with { mut w =>
+            tidy(h, mut w, mut last, (TIDY_TIME + RETRY_TIME - 1) * NS)?
+            assert last.failed
+            tidy(h, mut w, mut last, (TIDY_TIME + RETRY_TIME) * NS)?
+            assert !last.failed && w.waste(h.shelf) == 0 && w.size < size
+            w.sync()?
+        }
+        assert look("/d")?.0 == h.shelf.with { s => s.book.names() }
+    }
+}

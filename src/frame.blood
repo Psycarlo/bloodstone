@@ -1,0 +1,122 @@
+// The frames of a websocket (RFC 6455), as a server sees them. No extensions.
+namespace bloodstone
+
+/// The longest message that is accepted, in bytes.
+pub const MAX_MESSAGE: u64 = 512000
+
+/// The pieces of a message that came in several frames.
+pub struct Pieces { text: std.bytes.Bytes, open: bool }
+
+pub fn Pieces.new() -> Pieces { Pieces { text: std.bytes.Bytes.new(), open: false } }
+
+/// What comes next in the bytes that were received.
+@derive(Copy, Eq)
+pub enum Got {
+    /// Not enough bytes yet.
+    Partial
+    /// Something without a meaning of its own.
+    Nothing
+    /// A message, between these places in the bytes.
+    Message { from: u64, to: u64 }
+    /// A message in the `Pieces`, where it stays until they are cleared.
+    Joined
+    Ping { from: u64, to: u64 }
+    /// The other side wants to stop, for the reason in `code`.
+    Close { code: u64 }
+    /// The other side did something that isn't allowed.
+    Broken { code: u64 }
+}
+
+const PROTOCOL_ERROR: u64 = 1002
+const NOT_TEXT: u64 = 1007
+const TOO_LONG: u64 = 1009
+
+fn is_close_code(code: u64) -> bool { code >= 1000 && code <= 1003 || code >= 1007 && code <= 1014 || code >= 3000 && code < 5000 }
+
+fn is_text(data: [u8]) -> bool {
+    try { std.bytes.validate_utf8(data)? } catch { std.Malformed { .. } => return false }
+    true
+}
+
+/// Reads the frame at `at`, and moves past it when it is all there.
+pub fn take_frame(mut raw: std.bytes.Bytes, mut at: u64, mut pieces: Pieces) -> Got {
+    let left = raw.len() - at
+    if left < 2 { return .Partial }
+    let first = raw.byte(at)
+    let second = raw.byte(at + 1)
+    let final = first & 128 != 0
+    let what = first & 15
+    // Bits for extensions, and frames without a mask, which only a server may send.
+    if first & 112 != 0 || second & 128 == 0 { return .Broken { code: PROTOCOL_ERROR } }
+    let len = (second & 127).to_u64()
+    let head: u64 = 6
+    let is_control = what >= 8
+    if is_control {
+        if !final || len > 125 || what > 10 { return .Broken { code: PROTOCOL_ERROR } }
+    } else {
+        // Text and binary start a message, 0 goes on with one.
+        if what > 2 || (what == 0) != pieces.open { return .Broken { code: PROTOCOL_ERROR } }
+        let wide: u64 = if len == 126 { 2 } else if len == 127 { 8 } else { 0 }
+        if left < 2 + wide { return .Partial }
+        if wide > 0 {
+            len = 0
+            for i in 0..wide {
+                if len > MAX_MESSAGE { return .Broken { code: TOO_LONG } }
+                len = len * 256 + raw.byte(at + 2 + i).to_u64()
+            }
+        }
+        if len + pieces.text.len() > MAX_MESSAGE { return .Broken { code: TOO_LONG } }
+        head = head + wide
+    }
+    if left < head + len { return .Partial }
+    let from = at + head
+    let to = from + len
+    let mask = [raw.byte(from - 4), raw.byte(from - 3), raw.byte(from - 2), raw.byte(from - 1)]
+    let body = raw.slice_mut(from, to)
+    for i in 0..len { body[i] = body[i] ^ mask[i & 3] }
+    at = to
+    if what == 9 { return .Ping { from: from, to: to } }
+    if what == 10 { return .Nothing }
+    if what == 8 {
+        if len == 0 { return .Close { code: 1000 } }
+        if len == 1 { return .Broken { code: PROTOCOL_ERROR } }
+        let code = raw.byte(from).to_u64() * 256 + raw.byte(from + 1).to_u64()
+        if !is_close_code(code) { return .Broken { code: PROTOCOL_ERROR } }
+        if !is_text(raw.view_range(from + 2, to)) { return .Broken { code: NOT_TEXT } }
+        return .Close { code: code }
+    }
+    // Binary messages are read as text too: some clients send them.
+    if final && what != 0 {
+        if !is_text(raw.view_range(from, to)) { return .Broken { code: NOT_TEXT } }
+        return .Message { from: from, to: to }
+    }
+    pieces.text.push_bytes(raw.view_range(from, to))
+    pieces.open = !final
+    if !final { return .Nothing }
+    if !is_text(pieces.text.view_of()) { return .Broken { code: NOT_TEXT } }
+    .Joined
+}
+
+const TEXT: u8 = 1
+const CLOSE: u8 = 8
+const PING: u8 = 9
+const PONG: u8 = 10
+
+/// Appends the start of a frame that `len` bytes follow.
+pub fn push_frame(mut out: std.bytes.Bytes, what: u8, len: u64) {
+    out.push_byte(128 | what)
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+}
+
+pub fn push_close(mut out: std.bytes.Bytes, code: u64) {
+    push_frame(mut out, CLOSE, 2)
+    out.push_u16_be(code.to_u16())
+}

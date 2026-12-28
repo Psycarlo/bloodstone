@@ -1,0 +1,597 @@
+// The connections: a few threads, each with an event queue. A connection starts with one request
+// over HTTP. Most of them turn into a websocket.
+namespace bloodstone
+
+const LISTENER: u64 = 9223372036854775808
+const EAR: u64 = 9223372036854775809
+
+/// How much is read at once.
+const READ_BYTES: u64 = 65536
+
+/// How much a client may send ahead: room for the longest message and more, so that there is always
+/// a whole one in it.
+const MAX_AHEAD: u64 = MAX_MESSAGE + READ_BYTES
+
+/// Small answers go out together, until they are this long.
+const FLUSH: u64 = 65536
+
+/// How much a connection may do before others get their turn.
+const TURN: u64 = 64
+const TURN_NS: u64 = 2000000
+
+/// How much memory all connections may take, in bytes.
+const MAX_HELD: u64 = 536870912
+
+/// In seconds: for the request, for the client to hang up after the last answer, for a client that
+/// doesn't read, between two pings, and for the answer to one.
+const REQUEST_TIME: u64 = 10
+const GOODBYE_TIME: u64 = 5
+const STUCK_TIME: u64 = 10
+const PING_TIME: u64 = 30
+const QUIET_TIME: u64 = 60
+
+/// What the queue looks out for on a connection.
+@derive(Copy, Eq)
+enum Watch { Nothing, Input, Room }
+
+struct Conn {
+    /// Tells this connection from others that had the same descriptor.
+    serial: u64,
+    inbox: std.bytes.Bytes,
+    /// How much of `inbox` is dealt with.
+    taken: u64,
+    outbox: std.bytes.Bytes,
+    /// How much of `outbox` is written.
+    sent: u64,
+    /// When the connection got into its state, in nanoseconds. So are the others.
+    since: u64,
+    /// Since when `outbox` has been waiting for room, without any progress. 0 when it isn't.
+    stuck: u64,
+    pinged: u64,
+    /// Since when nothing has come in although there was a ping. 0 when there wasn't one.
+    asked: u64,
+    /// It is a websocket by now.
+    web: bool,
+    pieces: Pieces,
+    session: Session,
+    /// There may be more to do, when it is this connection's turn again.
+    more: bool,
+    /// `again` has it.
+    queued: bool,
+    /// Closes after `outbox` is written.
+    last: bool,
+    /// Everything is written; what still arrives is thrown away, so that the client gets to read
+    /// the answer before the connection breaks.
+    drained: bool,
+    /// The client sends nothing more.
+    ended: bool,
+    watch: Watch,
+}
+
+fn Conn.new(serial: u64, now: u64) -> Conn {
+    Conn {
+        serial: serial,
+        inbox: std.bytes.Bytes.new(),
+        taken: 0,
+        outbox: std.bytes.Bytes.new(),
+        sent: 0,
+        since: now,
+        stuck: 0,
+        pinged: now,
+        asked: 0,
+        web: false,
+        pieces: Pieces.new(),
+        session: Session.new("", 0),
+        more: false,
+        queued: false,
+        last: false,
+        drained: false,
+        ended: false,
+        watch: .Nothing,
+    }
+}
+
+/// The connection has to go, for how it behaves.
+fn Conn.is_late(c: Conn, now: u64) -> bool {
+    if c.stuck > 0 && now > c.stuck + STUCK_TIME * NS { return true }
+    if c.drained { return now > c.since + GOODBYE_TIME * NS }
+    if !c.web { return now > c.since + REQUEST_TIME * NS && c.stuck == 0 }
+    c.asked > 0 && now > c.asked + QUIET_TIME * NS
+}
+
+/// How much memory the connection takes, besides a few hundred bytes.
+fn Conn.size(c: Conn) -> u64 { c.inbox.cap() + c.outbox.cap() + c.pieces.text.cap() + c.session.size() }
+
+@derive(Copy)
+enum Step { Some { n: u64 }, Later, Failed }
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Later,
+        .Other(code) => if code == std.os.EINTR { .Later } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn close_raw(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Reads once. `Some` with 0 when the client sends nothing more.
+fn read_once(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try { .Some(std.sys.Net.recv_upto(f, mut into, READ_BYTES)?) } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Writes all of `outbox`. `Later` when the socket is full before the end.
+fn Conn.write_out(mut c: Conn, fd: i32, now: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let done: Step = loop {
+        if c.sent == c.outbox.len() { break .Some(c.sent) }
+        let put: Step = try { .Some(std.sys.Net.send_from(f, c.outbox, c.sent)?) } catch { err => step_of(err) }
+        match put {
+            .Some(n) => {
+                c.sent = c.sent + n
+                c.stuck = 0
+            },
+            .Later => break .Later,
+            .Failed => break .Failed,
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    match done {
+        .Some(_) => {
+            // A big answer doesn't keep its memory.
+            if c.outbox.cap() > 4 * FLUSH { c.outbox = std.bytes.Bytes.new() } else { c.outbox.clear() }
+            c.sent = 0
+            c.stuck = 0
+        },
+        .Later => {
+            if c.stuck == 0 { c.stuck = now }
+            if c.sent > 4 * FLUSH && c.sent > c.outbox.len() / 2 {
+                c.outbox.consume(c.sent)
+                c.sent = 0
+            }
+        },
+        .Failed => (),
+    }
+    done
+}
+
+/// What a page or the description says, for those who don't come for a websocket.
+fn Worker.reply_to(w: Worker, r: Request) -> Reply {
+    if r.method == "OPTIONS" { return Reply { status: 204, kind: "text/plain; charset=utf-8", body: "" } }
+    if r.method != "GET" && r.method != "HEAD" { return plain(405, "Only GET, HEAD and OPTIONS work here") }
+    if r.path == "/health" { return plain(200, "ok") }
+    if r.path != "/" && r.path != "/private" { return plain(404, "There is nothing here") }
+    if r.wants_info { return Reply { status: 200, kind: "application/nostr+json", body: w.config.info() } }
+    let path = if r.path == "/" { "" } else { r.path }
+    plain(200, "${w.config.name}\n\nThis is a private nostr relay. Its address is ${w.config.url}$path")
+}
+
+/// Deals with the request. False when it isn't all there.
+fn Conn.take_request(mut c: Conn, fd: i32, w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Random, System } {
+    match parse_request(c.inbox.view_range(c.taken, c.inbox.len())) {
+        .Partial => return false,
+        .Broken { status, message } => {
+            c.last = true
+            push_reply(mut c.outbox, plain(status, message), false)
+        },
+        .Whole { request, used } => {
+            c.taken = c.taken + used
+            if request.upgrade {
+                let refusal = c.open_websocket(fd, w, h, request, now)
+                if refusal is .Some(r) {
+                    c.last = true
+                    push_reply(mut c.outbox, r, false)
+                }
+            } else {
+                c.last = true
+                push_reply(mut c.outbox, w.reply_to(request), request.method == "HEAD")
+            }
+        },
+    }
+    true
+}
+
+fn Conn.open_websocket(mut c: Conn, fd: i32, w: Worker, h: Hall, r: Request, now: u64) -> Option<Reply> needs { std.sys.Random, System } {
+    if r.path != "/" && r.path != "/private" { return .Some(plain(404, "There is no relay here")) }
+    let .Some(key) = r.key else {
+        return .Some(if r.other_version { plain(426, "Only version 13 of websockets works here") } else { plain(400, "Not a proper websocket request") })
+    }
+    let .Some(peer) = peer_of(fd) else { return .Some(plain(400, "Who are you?")) }
+    let ip = client_of(peer, r.forwarded, w.config.trusted)
+    let (client, allowed) = h.gate.with { mut g =>
+        let number = number_of_client(ip, g.key)
+        (number, g.connections.allows(number, now))
+    }
+    if !allowed { return .Some(plain(429, "Too many connections, try again later")) }
+    let seed = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { .. } => return .Some(plain(503, "The system gives no random numbers")) }
+    let challenge = std.bytes.Bytes.new()
+    push_hex(mut challenge, seed[0..8])
+    c.session = Session.new(std.text.from_utf8_lossy(challenge.view_of()), client)
+    c.web = true
+    push_handshake(mut c.outbox, key)
+    c.session.push_challenge(mut c.outbox)
+    .None
+}
+
+/// Says goodbye. Nothing may follow that.
+fn Conn.hang_up(mut c: Conn, code: u64, inbox: std.sync.Mutex<Inbox>) {
+    push_close(mut c.outbox, code)
+    c.session.leave(inbox)
+    c.last = true
+}
+
+/// Deals with the next frame, and sends the next part of an answer. False when there is neither.
+fn Conn.converse(mut c: Conn, seat: Seat, mut w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } {
+    let did = c.session.take_held(seat, mut w, h, mut c.outbox, now)
+    if !did && !c.session.is_busy() {
+        did = true
+        match take_frame(mut c.inbox, mut c.taken, mut c.pieces) {
+            .Partial => did = false,
+            .Nothing => (),
+            .Message { from, to } => c.session.take_message(seat, mut w, h, c.inbox.view_range(from, to), mut c.outbox, now),
+            .Joined => {
+                let text = std.mem.replace(mut c.pieces.text, std.bytes.Bytes.new())
+                c.session.take_message(seat, mut w, h, text.view_of(), mut c.outbox, now)
+            },
+            .Ping { from, to } => {
+                push_frame(mut c.outbox, PONG, to - from)
+                c.outbox.push_bytes(c.inbox.view_range(from, to))
+            },
+            .Close { code } => {
+                c.hang_up(code, h.inboxes[w.server])
+                return true
+            },
+            .Broken { code } => {
+                c.hang_up(code, h.inboxes[w.server])
+                return true
+            },
+        }
+    }
+    c.session.go_on(w, h, mut c.outbox) || did
+}
+
+/// Writes and answers until the connection has to wait, or its turn is over. False when the
+/// connection is.
+fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } {
+    c.more = false
+    // While a client doesn't read, nothing it says is looked at.
+    match c.write_out(fd, now) {
+        .Some(_) => (),
+        .Later => return true,
+        .Failed => return false,
+    }
+    let seat = Seat { server: w.server, fd: fd, serial: c.serial }
+    let start = std.sys.Clock.now()
+    let steps: u64 = 0
+    while true {
+        let over = steps == TURN || steps > 0 && std.sys.Clock.now() > start + TURN_NS
+        let did = false
+        if !c.last && !over {
+            did = if c.web { c.converse(seat, mut w, h, now) } else { c.take_request(fd, w, h, now) }
+            steps = steps + 1
+            if did && !c.last && c.outbox.len() < FLUSH { continue }
+        }
+        match c.write_out(fd, now) {
+            .Some(_) => (),
+            .Later => return true,
+            .Failed => return false,
+        }
+        if c.last {
+            if c.ended { return false }
+            let f = std.os.from_raw(fd)
+            std.sys.Net.shutdown_write(f) ?? ()
+            let _ = std.os.into_raw(move f)
+            c.inbox.clear()
+            c.taken = 0
+            c.drained = true
+            c.since = now
+            return true
+        }
+        if over {
+            c.more = true
+            return true
+        }
+        // A client that has sent its last gets what it asked for.
+        if !did { return !c.ended || c.session.is_busy() }
+    }
+    true
+}
+
+/// Reads what the client sent, if there is room for it, and goes on from there. False when the
+/// connection is over.
+fn Conn.take_turn(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } {
+    if !c.ended && c.inbox.len() < MAX_AHEAD {
+        match read_once(fd, mut c.inbox) {
+            .Some(n) => {
+                if n == 0 { c.ended = true }
+                c.asked = 0
+            },
+            .Later => (),
+            .Failed => return false,
+        }
+    }
+    if c.drained {
+        c.inbox.clear()
+        return !c.ended
+    }
+    c.drive(fd, mut w, h, now)
+}
+
+/// The connections of one server thread.
+struct Lounge {
+    conns: Map<i32, Conn>,
+    /// Those that have `more`.
+    again: Vec<i32>,
+    /// How many there were so far.
+    count: u64,
+    /// The sum of the connections' sizes, and how much that may be.
+    held: u64,
+    most_held: u64,
+    /// How many connections it may hold.
+    most: u64,
+    /// No more connections are accepted for now.
+    full: bool,
+    /// A buffer for the next connection that needs one. Idle ones have none.
+    spare: std.bytes.Bytes,
+}
+
+fn Lounge.new(most: u64, most_held: u64) -> Lounge {
+    Lounge { conns: Map.new(), again: [], count: 0, held: 0, most_held: most_held, most: most, full: false, spare: std.bytes.Bytes.new() }
+}
+
+/// Has the queue look out for `want`. False when it can't.
+fn Conn.watch_for(mut c: Conn, fd: i32, mut poll: std.sys.Poller, want: Watch) -> bool needs { std.sys.Poll } {
+    if c.watch == want { return true }
+    let token = std.sys.Token { raw: fd.to_u64() }
+    let interest = std.sys.Interest.of(if want == .Room { .Writable } else { .Readable })
+    try {
+        if want == .Nothing {
+            std.sys.Poll.deregister(mut poll, fd)?
+        } else if c.watch == .Nothing {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+        }
+        c.watch = want
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn Lounge.take(mut g: Lounge, fd: i32) -> Option<Conn> {
+    let .Some(c) = g.conns.remove(fd) else { return .None }
+    g.held = g.held - c.size()
+    if c.inbox.cap() == 0 { std.mem.swap(mut c.inbox, mut g.spare) }
+    .Some(c)
+}
+
+/// Gives a connection back, to wait for what comes next, or closes it when it isn't `open`.
+fn Lounge.put(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inbox>, fd: i32, move c: Conn, open: bool) needs { std.sys.Net, std.sys.Poll } {
+    if c.taken > 0 {
+        c.inbox.consume(c.taken)
+        c.taken = 0
+    }
+    if c.inbox.len() == 0 {
+        // The buffer goes on to the next one, unless it has grown.
+        let buffer = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+        if buffer.cap() <= 2 * READ_BYTES { g.spare = buffer }
+    }
+    if c.outbox.len() == 0 { c.outbox = std.bytes.Bytes.new() }
+    let want: Watch = if c.outbox.len() > 0 { .Room } else if c.ended || c.inbox.len() >= MAX_AHEAD { .Nothing } else { .Input }
+    if !open || !c.watch_for(fd, mut poll, want) {
+        c.watch_for(fd, mut poll, .Nothing)
+        c.session.leave(inbox)
+        close_raw(fd)
+        return
+    }
+    if c.more && !c.queued {
+        c.queued = true
+        g.again.push(fd)
+    }
+    g.held = g.held + c.size()
+    g.conns.insert(fd, move c)
+}
+
+/// Accepts every waiting connection there is room for.
+fn Lounge.accept_all(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inbox>, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll, System } {
+    let l = std.os.from_raw(listener)
+    loop {
+        if g.conns.len() >= g.most {
+            g.full = true
+            break
+        }
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch {
+            err => {
+                match err.kind {
+                    .WouldBlock => (),
+                    // The client is gone already, or a signal came.
+                    .Other(code) => if code == std.os.ECONNABORTED || code == std.os.EINTR { continue } else { g.full = true },
+                    // Out of descriptors, for example.
+                    _ => g.full = true,
+                }
+                .None
+            },
+        }
+        let .Some(client) = move next else { break }
+        let fd = std.os.into_raw(move client)
+        send_at_once(fd)
+        g.count = g.count + 1
+        g.put(mut poll, inbox, fd, Conn.new(g.count, now), true)
+    }
+    let _ = std.os.into_raw(move l)
+    if g.full { std.sys.Poll.deregister(mut poll, listener) ?? () }
+}
+
+/// Closes the connections that ran out of time, and sees whether the quiet ones are still there.
+fn Lounge.sweep(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inbox>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let due: Vec<i32> = []
+    for fd in g.conns.keys_view() {
+        if g.conns.get_view(fd) is .Some(c) {
+            if c.is_late(now) || c.web && !c.last && now > c.pinged + PING_TIME * NS { due.push(fd) }
+        }
+    }
+    for fd in due {
+        let .Some(c) = g.take(fd) else { continue }
+        let open = !c.is_late(now)
+        if open {
+            c.pinged = now
+            if c.outbox.len() == 0 {
+                push_frame(mut c.outbox, PING, 0)
+                // While there is no room for what comes in, no answer can arrive.
+                if c.asked == 0 && c.inbox.len() < MAX_AHEAD { c.asked = now }
+                open = !(c.write_out(fd, now) is .Failed)
+            }
+        } else if !c.web && !c.last && c.inbox.len() > 0 {
+            push_reply(mut c.outbox, plain(408, "That took too long"), false)
+            c.write_out(fd, now)
+        }
+        g.put(mut poll, inbox, fd, move c, open)
+    }
+}
+
+/// Closes connections until the others take no more memory than they may. Strangers go before
+/// members, and those first that take the most.
+fn Lounge.make_room(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inbox>, members: Members) needs { std.sys.Net, std.sys.Poll } {
+    while g.held > g.most_held {
+        let worst: Option<(bool, u64, i32)> = .None
+        for fd in g.conns.keys_view() {
+            if g.conns.get_view(fd) is .Some(c) {
+                let size = c.size()
+                if size == 0 { continue }
+                let stranger = c.session.reading_problem(members) is .Some(_)
+                if worst is .Some((strange, most, _)) {
+                    if strange && !stranger || strange == stranger && size <= most { continue }
+                }
+                worst = .Some((stranger, size, fd))
+            }
+        }
+        let .Some((_, _, fd)) = worst else { return }
+        let .Some(c) = g.take(fd) else { return }
+        g.put(mut poll, inbox, fd, move c, false)
+    }
+}
+
+/// Deals with what the writer and others left for this thread. What the clients get to hear of it
+/// goes out in the next round.
+fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: Hall) needs { std.sys.Net, std.sys.Poll } {
+    let (done, news, members) = h.inboxes[w.server].with { mut b =>
+        (std.mem.replace(mut b.done, []), std.mem.replace(mut b.news, []), std.mem.replace(mut b.members, .None))
+    }
+    for d in done {
+        let .Some(c) = g.take(d.seat.fd) else { continue }
+        // The descriptor can be another connection's by now.
+        if c.serial == d.seat.serial {
+            c.session.pending = c.session.pending - 1
+            if !c.last { push_ok(mut c.outbox, d.id, d.accepted, d.message) }
+            c.more = true
+        }
+        g.put(mut poll, h.inboxes[w.server], d.seat.fd, move c, true)
+    }
+    if members is .Some(m) { w.members = m.clone() }
+    if news.len() == 0 && members is .None { return }
+    let listening: Vec<i32> = []
+    for fd in g.conns.keys_view() {
+        if g.conns.get_view(fd) is .Some(c) {
+            if c.session.subs.len() > 0 { listening.push(fd) }
+        }
+    }
+    for fd in listening {
+        let .Some(c) = g.take(fd) else { continue }
+        if members is .Some(m) { c.session.check_access(m, h.inboxes[w.server], mut c.outbox) }
+        for i in 0..news.len() { c.session.tell(news[i], mut c.outbox) }
+        if c.outbox.len() > 0 { c.more = true }
+        g.put(mut poll, h.inboxes[w.server], fd, move c, true)
+    }
+}
+
+/// Lets go of the files that no answer needs anymore.
+fn Lounge.unpin(g: Lounge, mut w: Worker) needs { std.sys.Fs } {
+    let used: Vec<u64> = []
+    for c in g.conns.values_view() {
+        for i in 0..c.session.subs.len() {
+            if c.session.subs[i].answer is .Some(a) {
+                if !used.contains(a.log) { used.push(a.log) }
+            }
+        }
+    }
+    w.pins.keep(used)
+}
+
+/// The event queue of a server thread, with the listener and the ear in it.
+linear struct Desk { poll: std.sys.Poller, listener: i32, ready: Vec<std.sys.PollEvent>, swept: u64 }
+
+/// `listener` is a nonblocking socket, which several threads may share.
+fn Desk.open(listener: i32, server: u64, h: Hall) -> Desk needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: EAR })?
+    h.ears.with { mut all => all.push(Ear { server: server, waker: move waker }) }
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Desk { poll: move poll, listener: listener, ready: Vec.with_capacity(std.sys.POLL_BATCH), swept: std.sys.Clock.now() }
+}
+
+fn Desk.close(move d: Desk) needs { std.sys.Poll } {
+    let Desk { poll, listener: _, ready: _, swept: _ } = move d
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Waits until there is something to do, for up to `wait` nanoseconds, and does it.
+fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError } {
+    d.ready.clear()
+    try { std.sys.Poll.wait(mut d.poll, mut d.ready, .Some((if g.again.len() > 0 { 0 } else { wait })))? } catch {
+        err => {
+            if step_of(err) is .Failed { fail err }
+            0u64
+        },
+    }
+    let now = std.sys.Clock.now()
+    for fd in move std.mem.replace(mut g.again, []) {
+        let .Some(c) = g.take(fd) else { continue }
+        c.queued = false
+        // The descriptor can be another connection's by now.
+        let open = !c.more || c.take_turn(fd, mut w, h, now)
+        g.put(mut d.poll, h.inboxes[w.server], fd, move c, open)
+    }
+    for i in 0..d.ready.len() {
+        let token = d.ready[i].token.raw
+        if token == LISTENER {
+            g.accept_all(mut d.poll, h.inboxes[w.server], d.listener, now)
+        } else if token == EAR {
+            g.read_inbox(mut d.poll, mut w, h)
+        } else {
+            let fd = token.to_i32()
+            if g.conns.get_view(fd) is .Some(c) {
+                // It has its turn in the next round.
+                if c.more { continue }
+            }
+            let .Some(c) = g.take(fd) else { continue }
+            let open = c.take_turn(fd, mut w, h, now)
+            g.put(mut d.poll, h.inboxes[w.server], fd, move c, open)
+        }
+    }
+    g.make_room(mut d.poll, h.inboxes[w.server], w.members)
+    if now <= d.swept + NS { return }
+    d.swept = now
+    // The first time round, there may be something from before the ear was there.
+    g.read_inbox(mut d.poll, mut w, h)
+    g.sweep(mut d.poll, h.inboxes[w.server], now)
+    g.unpin(mut w)
+    if g.full && g.conns.len() < g.most {
+        std.sys.Poll.register(mut d.poll, d.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        g.full = false
+    }
+}
+
+/// Accepts from `listener` and serves the clients until waiting fails. Holds `most` connections at
+/// a time.
+pub fn serve(listener: i32, most: u64, mut w: Worker, h: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError } {
+    let d = Desk.open(listener, w.server, h)?
+    defer { Desk.close(move d) }
+    let g = Lounge.new(most, MAX_HELD / h.inboxes.len())
+    while true { g.go_round(mut d, mut w, h, NS)? }
+}

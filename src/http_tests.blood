@@ -1,0 +1,70 @@
+namespace bloodstone
+
+priv fn request_of(text: str) -> Request fails { Bad } {
+    match parse_request(std.bytes.of_str(text)) {
+        .Whole { request, used } => {
+            if used != text.len() { fail Bad { why: "used $used" } }
+            request
+        }
+        .Partial => fail Bad { why: "partial" },
+        .Broken { status, message } => fail Bad { why: "$status $message" },
+    }
+}
+
+priv fn why_not(text: str) -> str {
+    try {
+        let _ = request_of(text)?
+        "fine"
+    } catch { Bad { why } => why }
+}
+
+const SHAKE: str = "GET /private?x=1 HTTP/1.1\r\nHost: relay\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+
+test "a handshake" {
+    let r = request_of("${SHAKE}X-Forwarded-For: 198.51.100.1, 203.0.113.7\r\nx-forwarded-for:\t172.18.0.3 \r\n\r\n")?
+    assert r.path == "/private" && r.method == "GET" && r.upgrade && !r.other_version && !r.wants_info
+    assert r.forwarded == "198.51.100.1, 203.0.113.7,172.18.0.3"
+    let .Some(key) = r.key else { fail Bad { why: "no key" } }
+    let out = std.bytes.Bytes.new()
+    push_handshake(mut out, key)
+    // The example of RFC 6455.
+    assert out.to_str()?.contains("\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    assert request_of("$SHAKE\r\n".replace("Key: d", "Key: "))?.key is .None
+    assert request_of("$SHAKE\r\n".replace("GET", "POST"))?.key is .None
+    assert request_of("$SHAKE\r\n".replace(", Upgrade", ""))?.key is .None
+    let old = request_of("$SHAKE\r\n".replace("n: 13", "n: 8"))?
+    assert old.other_version && old.key is .None
+    assert request_of("${SHAKE}Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?.key is .None
+}
+
+test "other requests" {
+    assert request_of("GET / HTTP/1.0\r\n\r\n")?.path == "/"
+    assert request_of("HEAD /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")?.method == "HEAD"
+    let info = request_of("GET / HTTP/1.1\r\nAccept: text/html;q=0.5, application/nostr+json;q=1\r\n\r\n")?
+    assert info.wants_info && !info.upgrade
+}
+
+test "requests that aren't" {
+    let good = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    for i in 0..good.len() { assert why_not(good[0..i].clone()) == "partial" }
+    for bad in ["GET  / HTTP/1.1\r\n\r\n", "GET / HTTP/2\r\n\r\n", "GET /\r\n\r\n", " / HTTP/1.1\r\n\r\n", "GET x HTTP/1.1\r\n\r\n",
+        "GET /\u{7f} HTTP/1.1\r\n\r\n", "GET /é HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nno colon\r\n\r\n", "GET / HTTP/1.1\r\nHost : x\r\n\r\n",
+        "GET / HTTP/1.1\r\n: x\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\nb: c\r\n\r\n", "\r\n\r\n", "GET / HTTP/1.1\r\n folded: x\r\n\r\n"] {
+        assert why_not(bad.clone()) == "400 Bad request"
+    }
+    assert why_not("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").starts_with("413")
+    assert why_not("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").starts_with("413")
+    assert why_not("GET / HTTP/1.1\r\nA: ${"x".repeat(MAX_HEAD)}").starts_with("431")
+}
+
+test "requests of random bytes" (seed: u64) {
+    let state = seed
+    let parts = ["GET ", "/", " HTTP/1.1", "\r\n", "\r\n\r\n", ":", " ", "a", "\u{0}", "é", "Upgrade: websocket", "Accept: ", ",", ";", "Sec-WebSocket-Key: ", "?"]
+    for _ in 0..2000 {
+        let text = "GET / HTTP/1.1\r\n"
+        for _ in 0..roll(mut state, 12) { text.push(parts[roll(mut state, parts.len())]) }
+        // Whatever it is, it must not stop the program.
+        let _ = parse_request(std.bytes.of_str(text))
+        let _ = parse_request(std.bytes.of_str(text)[roll(mut state, 16)..text.len()])
+    }
+}

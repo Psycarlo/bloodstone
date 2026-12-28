@@ -1,0 +1,167 @@
+// The index: one long sorted list, cut into chunks that are cheap to insert into. Every way to
+// find an event (by author, by tag, by time...) is a key, and the entries of a key stand
+// together, newest first, so reading a list of events is walking along this one.
+namespace bloodstone
+
+/// The keyed hash of what is looked for. Nobody can choose values that collide without knowing
+/// the secret, which is new at every start.
+@derive(Copy, Eq)
+pub struct Key { hi: u64, lo: u32 }
+
+@derive(Copy)
+pub struct Keys { priv first: std.crypto.SipKey, priv second: std.crypto.SipKey }
+
+pub fn Keys.random() -> Keys needs { std.sys.Random } fails { std.os.Errno } {
+    Keys { first: std.crypto.SipKey.random()?, second: std.crypto.SipKey.random()? }
+}
+
+pub fn Keys.of(k: Keys, data: [u8]) -> Key {
+    Key { hi: k.first.hash24(data), lo: k.second.hash24(data).to_u32() }
+}
+
+/// An event under a key. `back` is the time counted from the end of time, so that the newest
+/// comes first; events of the same second stand in the order of their ids.
+@derive(Copy)
+pub struct Entry { hi: u64, back: u64, lo: u32, slot: u32 }
+
+fn back_of(time: u64) -> u64 { MAX_NUMBER - time }
+
+fn entry_of(key: Key, time: u64, slot: u32) -> Entry { Entry { hi: key.hi, back: back_of(time), lo: key.lo, slot: slot } }
+
+/// Where an entry is, or would be.
+@derive(Copy, Eq, Show)
+pub struct Place { chunk: u64, at: u64 }
+
+/// From one place up to another.
+@derive(Copy)
+pub struct Range { from: Place, to: Place }
+
+pub struct Tree { chunks: Vec<Vec<Entry>> }
+
+const CHUNK: u64 = 1024
+
+pub fn Tree.new() -> Tree { Tree { chunks: [] } }
+
+/// Whether `a` stands before the place where the entries of a key and time begin.
+fn is_below(a: Entry, key: Key, back: u64) -> bool {
+    if a.hi != key.hi { return a.hi < key.hi }
+    if a.lo != key.lo { return a.lo < key.lo }
+    a.back < back
+}
+
+/// Whether the event of slot `a` comes before the one of slot `b` in the same second.
+fn is_first(a: u32, b: u32, slots: Vec<Slot>) -> bool {
+    a != b && std.bytes.cmp(slots[a.to_u64()].id, slots[b.to_u64()].id) == .Less
+}
+
+fn is_before(a: Entry, b: Entry, slots: Vec<Slot>) -> bool {
+    if a.hi != b.hi { return a.hi < b.hi }
+    if a.lo != b.lo { return a.lo < b.lo }
+    if a.back != b.back { return a.back < b.back }
+    is_first(a.slot, b.slot, slots)
+}
+
+/// The first place at or after the start of a key and time.
+fn Tree.seek(t: Tree, key: Key, back: u64) -> Place {
+    let low: u64 = 0
+    let high = t.chunks.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if is_below(t.chunks[mid][t.chunks[mid].len() - 1], key, back) { low = mid + 1 } else { high = mid }
+    }
+    if low == t.chunks.len() { return Place { chunk: low, at: 0 } }
+    let first: u64 = 0
+    let last = t.chunks[low].len()
+    while first < last {
+        let mid = (first + last) / 2
+        if is_below(t.chunks[low][mid], key, back) { first = mid + 1 } else { last = mid }
+    }
+    Place { chunk: low, at: first }
+}
+
+/// Where an entry stands or belongs.
+fn Tree.place_of(t: Tree, e: Entry, slots: Vec<Slot>) -> Place {
+    let low: u64 = 0
+    let high = t.chunks.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if is_before(t.chunks[mid][t.chunks[mid].len() - 1], e, slots) { low = mid + 1 } else { high = mid }
+    }
+    if low == t.chunks.len() { return Place { chunk: low, at: 0 } }
+    let first: u64 = 0
+    let last = t.chunks[low].len()
+    while first < last {
+        let mid = (first + last) / 2
+        if is_before(t.chunks[low][mid], e, slots) { first = mid + 1 } else { last = mid }
+    }
+    Place { chunk: low, at: first }
+}
+
+pub fn Tree.has(t: Tree, e: Entry, slots: Vec<Slot>) -> bool {
+    let p = t.place_of(e, slots)
+    if p.chunk == t.chunks.len() { return false }
+    let found = t.chunks[p.chunk][p.at]
+    found.hi == e.hi && found.lo == e.lo && found.back == e.back && found.slot == e.slot
+}
+
+/// Adds an entry that isn't there yet.
+pub fn Tree.add(mut t: Tree, e: Entry, slots: Vec<Slot>) {
+    let p = t.place_of(e, slots)
+    if p.chunk == t.chunks.len() {
+        // Behind everything: into the last chunk, or the first one ever.
+        if p.chunk == 0 {
+            t.chunks.push(Vec.with_capacity(CHUNK))
+        } else {
+            p.chunk = p.chunk - 1
+        }
+        p.at = t.chunks[p.chunk].len()
+    }
+    if t.chunks[p.chunk].len() == CHUNK {
+        let half = CHUNK / 2
+        let upper: Vec<Entry> = Vec.with_capacity(CHUNK)
+        for i in half..CHUNK { upper.push(t.chunks[p.chunk][i]) }
+        t.chunks[p.chunk].truncate(half)
+        t.chunks.insert(p.chunk + 1, move upper) ?? ()
+        if p.at > half { p = Place { chunk: p.chunk + 1, at: p.at - half } }
+    }
+    t.chunks[p.chunk].insert_copy(p.at, e) ?? ()
+}
+
+/// Removes an entry, if it is there.
+pub fn Tree.drop(mut t: Tree, e: Entry, slots: Vec<Slot>) {
+    if !t.has(e, slots) { return }
+    let p = t.place_of(e, slots)
+    let _ = t.chunks[p.chunk].remove_copy(p.at) ?? return
+    let left = t.chunks[p.chunk].len()
+    if left == 0 {
+        let _ = t.chunks.remove(p.chunk) ?? return
+    } else if left < CHUNK / 4 && p.chunk + 1 < t.chunks.len() && left + t.chunks[p.chunk + 1].len() <= CHUNK / 2 {
+        let next = t.chunks.remove(p.chunk + 1) ?? return
+        for i in 0..next.len() { t.chunks[p.chunk].push(next[i]) }
+    }
+}
+
+/// The entries of a key from one time to another, both included.
+pub fn Tree.range(t: Tree, key: Key, since: u64, until: u64) -> Range {
+    if since > until {
+        let p = t.seek(key, 0)
+        return Range { from: p, to: p }
+    }
+    Range { from: t.seek(key, back_of(until)), to: t.seek(key, back_of(since) + 1) }
+}
+
+pub fn Tree.count(t: Tree, r: Range) -> u64 {
+    if r.from.chunk == r.to.chunk { return r.to.at - r.from.at }
+    let n = t.chunks[r.from.chunk].len() - r.from.at + r.to.at
+    for c in r.from.chunk + 1..r.to.chunk { n = n + t.chunks[c].len() }
+    n
+}
+
+/// Takes the first entry of a range off it.
+pub fn Tree.next(t: Tree, mut r: Range) -> Option<Entry> {
+    if r.from == r.to { return .None }
+    let e = t.chunks[r.from.chunk][r.from.at]
+    r.from.at = r.from.at + 1
+    if r.from.at == t.chunks[r.from.chunk].len() { r.from = Place { chunk: r.from.chunk + 1, at: 0 } }
+    .Some(e)
+}

@@ -1,0 +1,241 @@
+// What the server threads share, and the thread that writes. An event travels from a server
+// thread, which has checked it, to the writer, and comes back as an answer for whoever sent it and
+// as news for everybody else. Both only leave when the event is safe on the disk.
+namespace bloodstone
+
+/// How many events are brought to the disk together, at most.
+const BATCH: u64 = 256
+
+/// How much the events may take that wait for the writer, in bytes.
+const MAX_WAITING: u64 = 268435456
+
+/// A connection. The serial number tells it from others that had the same descriptor.
+@derive(Copy)
+pub struct Seat { server: u64, fd: i32, serial: u64 }
+
+/// An event for the writer.
+pub struct Order { seat: Seat, event: Event, facts: Facts }
+
+/// What the sender of an event gets to hear.
+pub struct Done { seat: Seat, id: [u8; 32], accepted: bool, message: str }
+
+/// An event that is new. Ephemeral ones aren't saved and have no number.
+pub struct News { number: Option<u64>, line: std.bytes.Bytes, facts: Facts }
+
+/// What others leave for one server thread.
+pub struct Inbox {
+    done: Vec<Done>,
+    news: Vec<News>,
+    /// How many subscriptions the thread has. Without any it gets no news.
+    listeners: u64,
+    /// Who the members are from now on, if that has changed.
+    members: Option<Members>,
+}
+
+/// Wakes a server thread that waits for its connections.
+linear struct Ear { server: u64, waker: std.sys.Waker }
+
+/// How often clients may do things.
+pub struct Gate { connections: Limiter, by_address: Limiter, by_key: Limiter, key: std.crypto.SipKey }
+
+pub fn Gate.new(c: Config, key: std.crypto.SipKey, now: u64) -> Gate {
+    Gate {
+        connections: Limiter.new(c.connections.back, c.connections.every, c.connections.most, now),
+        by_address: Limiter.new(c.by_address.back, c.by_address.every, c.by_address.most, now),
+        by_key: Limiter.new(c.by_key.back, c.by_key.every, c.by_key.most, now),
+        key: key,
+    }
+}
+
+/// Not marked `linear`, though its parts are: a struct with that mark can't be shared by threads.
+pub struct Hall {
+    shelf: std.sync.Mutex<Shelf>,
+    /// Only for the thread that writes.
+    writer: std.sync.Mutex<Writer>,
+    gate: std.sync.Mutex<Gate>,
+    orders: std.sync.Channel<Order>,
+    /// How many bytes of events are in `orders`.
+    waiting: std.sync.Atomic<u64>,
+    /// One for each server thread.
+    inboxes: Vec<std.sync.Mutex<Inbox>>,
+    ears: std.sync.Mutex<Vec<Ear>>,
+}
+
+pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, servers: u64) -> Hall {
+    let inboxes: Vec<std.sync.Mutex<Inbox>> = []
+    for _i in 0..servers { inboxes.push(std.sync.Mutex.new(Inbox { done: [], news: [], listeners: 0, members: .None })) }
+    Hall {
+        shelf: std.sync.Mutex.new(move shelf),
+        writer: std.sync.Mutex.new(move writer),
+        gate: std.sync.Mutex.new(move gate),
+        orders: std.sync.Channel.new(0),
+        waiting: std.sync.Atomic.new(0),
+        inboxes: move inboxes,
+        ears: std.sync.Mutex.new([]),
+    }
+}
+
+pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
+    let Hall { shelf, writer, gate, orders, waiting, inboxes, ears } = move h
+    Shelf.close(std.sync.Mutex.into_inner(move shelf))
+    Writer.close(std.sync.Mutex.into_inner(move writer))
+    let _ = std.sync.Mutex.into_inner(move gate)
+    std.sync.Channel.close_drain(move orders) { move _o => () }
+    let _ = std.sync.Atomic.into_inner(move waiting)
+    for inbox in move inboxes { let _ = std.sync.Mutex.into_inner(move inbox) }
+    for ear in move std.sync.Mutex.into_inner(move ears) {
+        let Ear { server: _, waker } = move ear
+        std.sys.Waker.release(move waker)
+    }
+}
+
+/// Has `server` look into its inbox.
+fn Hall.wake(h: Hall, server: u64) {
+    h.ears.with { all =>
+        for i in 0..all.len() {
+            if all[i].server == server { std.sys.Waker.wake(all[i].waker) }
+        }
+    }
+}
+
+/// Tells every server thread who the members are.
+pub fn Hall.announce(h: Hall, members: Members) {
+    for i in 0..h.inboxes.len() {
+        h.inboxes[i].with { mut b => b.members = .Some(members.clone()) }
+        h.wake(i)
+    }
+}
+
+/// Hands an event to the writer. False when too many are waiting already.
+fn Hall.order(h: Hall, move o: Order) -> bool {
+    let size = o.event.line.len()
+    if h.waiting.fetch_add(size, .Relaxed) + size > MAX_WAITING {
+        h.waiting.fetch_sub(size, .Relaxed)
+        return false
+    }
+    match std.sync.Channel.try_send(h.orders, move o) {
+        .Ok(_) => true,
+        .Err(_) => {
+            h.waiting.fetch_sub(size, .Relaxed)
+            false
+        },
+    }
+}
+
+/// Saves some events and tells everybody who should know, once they are safe.
+fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let news: Vec<News> = []
+    let done: Vec<Vec<Done>> = [[] for _i in 0..h.inboxes.len()]
+    for o in move orders {
+        let Order { seat, event, facts } = move o
+        h.waiting.fetch_sub(event.line.len(), .Relaxed)
+        let accepted = true
+        let message = ""
+        if is_ephemeral(event.kind) {
+            news.push(News { number: .None, line: event.line.clone(), facts: facts })
+        } else {
+            try {
+                match w.save(h.shelf, event)? {
+                    .New { number } => news.push(News { number: .Some(number), line: event.line.clone(), facts: facts }),
+                    .Known => message = "duplicate: already have this event",
+                    .Older => message = "duplicate: already have a newer version of this event",
+                    .Deleted => {
+                        accepted = false
+                        message = "blocked: this event has been deleted"
+                    },
+                }
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("can't save an event: ${kind.message()} ($path)")
+                    accepted = false
+                    message = "error: could not save the event"
+                },
+                _ => ?,
+            }
+        }
+        done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message })
+    }
+    w.sync()?
+    for i in 0..h.inboxes.len() {
+        let mine = std.mem.replace(mut done[i], [])
+        let any = h.inboxes[i].with { mut b =>
+            if b.listeners > 0 {
+                for n in 0..news.len() { b.news.push(news[n].clone()) }
+            }
+            for d in move mine { b.done.push(move d) }
+            b.news.len() + b.done.len() > 0
+        }
+        if any { h.wake(i) }
+    }
+}
+
+/// How much of the file may be of no use before it is written anew, in bytes, besides half of what
+/// is of use.
+const WASTE: u64 = 67108864
+
+/// How long after writing the file anew it is done again for little, and when it went wrong. In
+/// seconds.
+const TIDY_TIME: u64 = 86400
+const RETRY_TIME: u64 = 3600
+
+/// When the file was last written anew, in nanoseconds, and whether that went wrong.
+struct Tidied { at: u64, failed: bool }
+
+/// Writes the file anew when that is worth it, or when it has been a day and there is anything to
+/// leave out: what was deleted shouldn't stay on the disk for long.
+fn tidy(h: Hall, mut w: Writer, mut last: Tidied, now: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let waste = w.waste(h.shelf)
+    let live = h.shelf.with { s => s.book.live_bytes }
+    let wait = if last.failed { RETRY_TIME } else if waste > live / 2 + WASTE { 0 } else { TIDY_TIME }
+    if waste == 0 || now < last.at + wait * NS { return }
+    last.at = now
+    last.failed = try {
+        w.compact(h.shelf)?
+        false
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("can't write the events anew: ${kind.message()} ($path)")
+            true
+        },
+        _ => ?,
+    }
+}
+
+/// Waits up to `wait` nanoseconds for orders, and carries out those that are there. False when the
+/// channel is closed.
+fn take_orders(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let batch: Vec<Order> = []
+    let first = std.sync.Channel.recv_timeout(h.orders, wait)
+    if first is .Err(.Closed) { return false }
+    if move first is .Ok(o) { batch.push(move o) }
+    while batch.len() > 0 && batch.len() < BATCH {
+        let .Ok(o) = std.sync.Channel.try_recv(h.orders) else { break }
+        batch.push(move o)
+    }
+    if batch.len() > 0 { save_all(h, mut w, move batch)? }
+    true
+}
+
+/// The writer: takes orders until the channel is closed.
+pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Halt } {
+    let looked = std.sys.Clock.now()
+    let tidied = Tidied { at: looked, failed: false }
+    while take_orders(h, mut w, NS)? {
+        let now = std.sys.Clock.now()
+        if now < looked + NS { continue }
+        looked = now
+        try { w.sweep(h.shelf, seconds_now())? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("can't look for expired events: ${kind.message()} ($path)")
+                0u64
+            },
+        }
+        tidy(h, mut w, mut tidied, now)?
+    }
+}
+
+/// The time as nostr has it, in seconds since 1970.
+fn seconds_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / NS }
+}

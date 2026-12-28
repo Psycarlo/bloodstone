@@ -1,0 +1,89 @@
+namespace bloodstone
+
+/// Two events made and signed with go-nostr, by throwaway keys.
+priv fn signed() -> Vec<str> {
+    [
+        r##"{"kind":30023,"id":"6609805ec74b21a0e3bc7eb9c3af9f5ee32017618d17bf2d730a229444e36b65","pubkey":"f6798c4e79df199436f249b5f4a46eae410446d658ec6ee8bc5ef97ee34fc8e3","created_at":1700000000,"tags":[["d","doc-14033"],["e","9537f32ec7599e1ae953af6c9f929fe747ff9dadf79a9beff1f304c550173011"],["e","524148f24802f8c68974c2e1ecc8b8f47d0d60b7a0d1948951c050a25b5a8e59"],["e","6c658ee83fb7e812482494f3e416a876f63f418a0b8a1f5e76d47ee4177035cb"],["t","topic-48"]],"content":"back\\slash bitcoin note plan 🩸 note team plan é line\nbreak \"quoted\" team review 🩸 bitcoin tab\t relay relay é plan /path ship team tab\t team relay ","sig":"47c91fdb99a276c20592235065d537163cfbf8e3cab1f5ce54a47f9c060d9949550750e431dda1bcdd14623bfafb7c89c3b63995a095c51c35ab76953ba0b4c7"}"##,
+        r##"{"kind":1010,"id":"0cb2241005b2179a6d064e52d0c58b40cc6f37a10753eb6cdd5e0cd69dbd4c38","pubkey":"10d3df8bb0f0dbf07ee56b00ea18811782ed539c34a1b91858cfd48d7233c7ef","created_at":1700000000,"tags":[["e","74e9f3d8efbda803994e08efba32440782235900ee20c261ff17b60e69a3d347"],["e","4fc82b26aecb47d2868c4efbe3581732a3e7cbcc6c2efb32062c08170a05eeb8"],["t","topic-1"]],"content":"plan back\\slash bitcoin note today note tab\t relay relay bitcoin plan plan \"quoted\" back\\slash bitcoin today line\nbreak note é today \"quoted\" 🩸 /path review note team back\\slash tab\t bitcoin \"quoted\" back\\slash ship 🩸 /path é bitcoin today note \"quoted\" é team ship team back\\slash today team \"quoted\" relay today 🩸 line\nbreak relay ship relay note line\nbreak line\nbreak note review today note 🩸 today tab\t ","sig":"6936ef910f7d2f402826dbc74cc0bba9b16fca04948a7bcf4e157fc97f3b0de7fe76967b75ffc26cc8bca79abdede1c525f991d15b8652262cd6dc25d54880d2"}"##,
+    ]
+}
+
+priv fn why(text: str) -> str {
+    try {
+        let _ = parse_event(std.bytes.of_str(text))?
+        "fine"
+    } catch { Bad { why } => why }
+}
+
+/// An event with these fields and nothing else.
+priv fn with_fields(fields: str) -> str { "{$fields}" }
+
+priv const GOOD: str = "\"id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"pubkey\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"sig\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\""
+
+test "signed events come out the same, with their id and signature" {
+    provide { Secp } {
+        let ctx = SecpContext.open()?
+        defer SecpContext.close(move ctx)
+        let all = signed()
+        for i in 0..all.len() {
+            let e = parse_event(std.bytes.of_str(all[i]))?
+            assert std.bytes.eq(e.true_id(), e.id)
+            assert ctx.verifies(e.author, e.id, e.sig)
+            // The canonical form reads as the same event, and stays as it is.
+            let again = parse_event(e.line.view_of())?
+            assert std.bytes.eq(again.line.view_of(), e.line.view_of())
+            e.id[0] = e.id[0] ^ 1
+            assert !ctx.verifies(e.author, e.id, e.sig)
+        }
+    }
+}
+
+test "fields in any order, with space and unknown ones" {
+    let text = with_fields(" \"x\" : [1, {\"id\":2}] , \"content\" : \"a\\u000ab\\/\", \"kind\":1 , \"tags\" : [ [ \"e\" , \"f\" ] , [ ] ],\"created_at\":5, $GOOD ")
+    let e = parse_event(std.bytes.of_str(text))?
+    assert e.line.to_str()?.contains("\"created_at\":5,\"kind\":1,\"tags\":[[\"e\",\"f\"],[]],\"content\":\"a\\nb/\",\"sig\":\"22")
+}
+
+test "what isn't an event" {
+    let rest = "\"created_at\":5,\"kind\":1,\"tags\":[],\"content\":\"\""
+    assert why(with_fields("$GOOD,$rest")) == "fine"
+    assert why(with_fields("$GOOD,$rest,")) != "fine"
+    assert why(with_fields("$GOOD,$rest,\"kind\":2")).contains("twice")
+    assert why(with_fields("$GOOD,\"kind\":1,\"tags\":[],\"content\":\"\"")).contains("needs id")
+    let bad = [
+        "\"created_at\":-5,\"kind\":1,\"tags\":[],\"content\":\"\"",
+        "\"created_at\":5.5,\"kind\":1,\"tags\":[],\"content\":\"\"",
+        "\"created_at\":\"5\",\"kind\":1,\"tags\":[],\"content\":\"\"",
+        "\"created_at\":5,\"kind\":65536,\"tags\":[],\"content\":\"\"",
+        "\"created_at\":5,\"kind\":1,\"tags\":{},\"content\":\"\"",
+        "\"created_at\":5,\"kind\":1,\"tags\":[\"e\"],\"content\":\"\"",
+        "\"created_at\":5,\"kind\":1,\"tags\":[[1]],\"content\":\"\"",
+        "\"created_at\":5,\"kind\":1,\"tags\":[[null]],\"content\":\"\"",
+        "\"created_at\":5,\"kind\":1,\"tags\":[[\"e\",]],\"content\":\"\"",
+        "\"created_at\":5,\"kind\":1,\"tags\":[],\"content\":null",
+    ]
+    for i in 0..bad.len() { assert why(with_fields("$GOOD,${bad[i]}")) != "fine" }
+    let more = ["", "[]", "{}", "{", "null", "{} {}"]
+    for i in 0..more.len() { assert why(more[i]) != "fine" }
+    // Ids are lowercase.
+    assert why(with_fields("$GOOD,$rest").replace("2222222222", "AAAAAAAAAA")) != "fine"
+}
+
+priv fn tags_of(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = ""
+    let at: u64 = 0
+    while next_tag(raw, mut at) is .Some(tag) {
+        out.push("(${std.text.from_utf8_lossy(cut(raw, tag.name))}|${std.text.from_utf8_lossy(cut(raw, tag.value))}|${tag.items})")
+    }
+    out
+}
+
+test "tags" {
+    assert tags_of("[]") == ""
+    assert tags_of("[[]]") == "(||0)"
+    assert tags_of(r#"[["-"],["e","x","y"],[],["a",""]]"#) == "(-||1)(e|x|3)(||0)(a||2)"
+    assert tags_of(r#"[["t","a\\\"]b"],["\\","\\\\"],["u","\u0001"]]"#) == r#"(t|a\\\"]b|2)(\\|\\\\|2)(u|\u0001|2)"#
+    // Such text never gets this far, but must not hold a thread forever either.
+    assert tags_of("[[\"u\",\"\u{1}\"]]") == "(u|\u{1}|2)"
+}
