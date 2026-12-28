@@ -340,6 +340,38 @@ test "guests get less than members" {
     }
 }
 
+test "strangers can't ask for too much work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        c.by_key = Rate { back: 1, every: NS, most: 5000 }
+        c.requests = Rate { back: 1, every: NS, most: 500 }
+        let r = Room.open(c, 2)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        let letters = "abcdefghijklmnopqrstuvwxyz"
+        let tags = joined(["[\"${letters[i..i + 1]}\",\"v\"]" for i in 0..26u64], ",")
+        for i in 0..400u64 { assert r.publish(0, signed_by(OWNER, 1, i, "[$tags]", "")?)? == "true" }
+        let few = joined(["\"#${letters[i..i + 1]}\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"v\"]" for i in 0..26u64], ",")
+        let ten = joined(["{$few}" for _i in 0..GUEST_FILTERS], ",")
+        assert r.say(0, "[\"COUNT\",\"a\",$ten]")? == "COUNT a {count:400}"
+        assert r.say(1, "[\"COUNT\",\"a\",{$few}]")? == "COUNT a {count:400}"
+        assert r.say(1, "[\"COUNT\",\"a\",$ten]")? == "CLOSED a $TOO_MUCH"
+        // It leaves no subscription behind.
+        assert r.say(1, "[\"REQ\",\"a\",$ten]")? == "CLOSED a $TOO_MUCH"
+        let heard = r.h.inboxes[0].with { b => b.listeners }
+        assert heard == 0
+        // And uses up more than an ordinary question.
+        let n: u64 = 0
+        while r.say(1, r#"["COUNT","a",{"kinds":[7]}]"#)? == "COUNT a {count:0}" { n = n + 1 }
+        assert n < 300
+        let long = joined(["\"x$i\"" for i in 0..GUEST_VALUES + 1], ",")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000000000 })
+        assert r.say(1, "[\"REQ\",\"a\",{\"#t\":[$long]}]")? == "CLOSED a invalid: more than 2000 values of tags"
+        assert r.say(0, "[\"REQ\",\"a\",{\"#t\":[$long]}]")? == "EOSE a"
+    }
+}
+
 test "anyone may write to members" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 500 * 1000000000 })

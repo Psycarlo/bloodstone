@@ -16,6 +16,9 @@ const GUEST_SUBS: u64 = 32
 const GUEST_FILTERS: u64 = 10
 const GUEST_LIMIT: u64 = 1000
 
+/// How many values of tags their filters may name together: each new event is compared with all.
+const GUEST_VALUES: u64 = 2000
+
 /// How long an event of theirs may be, in bytes, and how far in the future, in seconds.
 const GUEST_EVENT: u64 = 131072
 const GUEST_AHEAD: u64 = 900
@@ -23,6 +26,9 @@ const GUEST_AHEAD: u64 = 900
 /// A question of theirs counts once more for every so many entries of the index it goes through.
 /// That takes about as long as an ordinary question.
 const ENTRIES_PER_REQUEST: u64 = 10000
+
+/// A question of theirs that goes through more than this isn't answered.
+const GUEST_EFFORT: u64 = 1000000
 
 /// How many events of a client may be on their way to the file before it has to wait.
 const MAX_PENDING: u64 = 64
@@ -360,9 +366,11 @@ fn take_filters(raw: [u8], mut at: u64, keys: Keys, most: u64) -> Vec<Filter> fa
     all
 }
 
+const TOO_MUCH: str = "error: too much to go through, please ask for less"
+
 /// Lets a guest pay for a question that took long: everyone else had to wait meanwhile.
-fn Hall.charge(h: Hall, client: u64, looked: u64) {
-    if looked >= ENTRIES_PER_REQUEST { h.gate.with { mut g => g.requests.charge(client, looked / ENTRIES_PER_REQUEST) } }
+fn Hall.charge(h: Hall, client: u64, spent: u64) {
+    if spent >= ENTRIES_PER_REQUEST { h.gate.with { mut g => g.requests.charge(client, spent / ENTRIES_PER_REQUEST) } }
 }
 
 /// Answers a REQ or COUNT, whose name is `id`. The filters start at `at`.
@@ -393,6 +401,16 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
             return
         }
     }
+    if guest {
+        let values: u64 = 0
+        for i in 0..filters.len() {
+            for t in 0..filters[i].tags.len() { values = values + filters[i].tags[t].len() }
+        }
+        if values > GUEST_VALUES {
+            push_closed(mut out, id.view_of(), "invalid: more than $GUEST_VALUES values of tags")
+            return
+        }
+    }
     let sight = s.sight(w.config)
     if sight is .Nothing {
         for i in 0..filters.len() {
@@ -402,10 +420,14 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
             return
         }
     }
+    let effort = Effort.new(if guest { GUEST_EFFORT } else { MAX_NUMBER })
     if counts {
-        let looked: u64 = 0
-        let n = h.shelf.with { x => x.book.count(filters, sight, mut looked) }
-        if guest { h.charge(s.client, looked) }
+        let n = h.shelf.with { x => x.book.count(filters, sight, mut effort) }
+        if guest { h.charge(s.client, effort.spent) }
+        if effort.is_over() {
+            push_closed(mut out, id.view_of(), TOO_MUCH)
+            return
+        }
         let text = std.bytes.Bytes.new()
         text.push_str("[\"COUNT\",")
         text.push_bytes(id.view_of())
@@ -423,8 +445,13 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
     }
     // Before the search: what is saved after it has to come as news.
     h.inboxes[w.server].with { mut b => b.listeners = b.listeners + 1 }
-    let (answer, saves) = ask(h.shelf, mut w.pins, filters, sight)
-    if guest { h.charge(s.client, answer.looked) }
+    let (answer, saves) = ask(h.shelf, mut w.pins, filters, sight, mut effort)
+    if guest { h.charge(s.client, effort.spent) }
+    if effort.is_over() {
+        h.inboxes[w.server].with { mut b => b.listeners = b.listeners - 1 }
+        push_closed(mut out, id.view_of(), TOO_MUCH)
+        return
+    }
     let size: u64 = 0
     for i in 0..filters.len() { size = size + filters[i].size() }
     s.subs.push(Sub { id: id, filters: filters, size: size, saves: saves, answer: .Some(answer), later: std.bytes.Bytes.new() })

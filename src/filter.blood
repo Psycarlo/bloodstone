@@ -97,6 +97,15 @@ fn has_key(list: Vec<Key>, key: Key) -> bool {
     false
 }
 
+/// Whether two sorted lists have a key in common.
+fn share_key(a: Vec<Key>, b: Vec<Key>) -> bool {
+    if a.len() > b.len() { return share_key(b, a) }
+    for i in 0..a.len() {
+        if has_key(b, a[i]) { return true }
+    }
+    false
+}
+
 /// What a list of strings in a filter is about.
 @derive(Copy, Eq)
 enum Want { Id, Author, Tag { letter: u8 } }
@@ -206,14 +215,7 @@ pub fn Filter.matches(f: Filter, e: Facts) -> bool {
     if f.authors is .Some(list) && !has_key(list, e.author) { return false }
     if f.ids is .Some(list) && !has_key(list, e.id) { return false }
     for i in 0..f.tags.len() {
-        let any = false
-        for t in 0..e.tags.len() {
-            if has_key(f.tags[i], e.tags[t]) {
-                any = true
-                break
-            }
-        }
-        if !any { return false }
+        if !share_key(f.tags[i], e.tags) { return false }
     }
     true
 }

@@ -80,7 +80,8 @@ test "events are there after a restart, also after compaction" {
         // An answer goes on with the file that it was found in.
         let pins = Pins.new()
         defer { pins.close() }
-        let (answer, saves) = ask(state, mut pins, filters_of("{\"kinds\":[1,5]}")?, .All)
+        let effort = Effort.new(MAX_NUMBER)
+        let (answer, saves) = ask(state, mut pins, filters_of("{\"kinds\":[1,5]}")?, .All, mut effort)
         assert saves == 14
         assert writer.waste(state) > 0
         writer.compact(state)?
@@ -92,7 +93,7 @@ test "events are there after a restart, also after compaction" {
             answer.push_next(pins, mut text)?
             assert text.len() == before + len
         }
-        let (later, _) = ask(state, mut pins, filters_of("{\"kinds\":[1,5]}")?, .All)
+        let (later, _) = ask(state, mut pins, filters_of("{\"kinds\":[1,5]}")?, .All, mut effort)
         assert later.found.len() == answer.found.len() && pins.all.len() == 2
         pins.keep([later.log])
         assert pins.all.len() == 1 && pins.has(later.log)

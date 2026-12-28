@@ -50,7 +50,7 @@ Clients connect to `wss://relay.example.com` or `wss://relay.example.com/private
 | `BLOODSTONE_PUBLIC_WRITE=true` | members | members, and anyone who tags a member |
 | both | anyone | anyone |
 
-As soon as one of them is on, direct messages are shown only to those they are from or for, after a login. Strangers get [lower limits](.env.example) than members.
+As soon as one of them is on, direct messages are shown only to those they are from or for, after a login. How many somebody has isn't a secret then: the time that an answer takes gives it away. Strangers get [lower limits](.env.example) than members.
 
 > [!CAUTION]
 > `BLOODSTONE_PUBLIC_READ` opens everything that is already stored, except direct messages, and nobody can take back what others have copied.

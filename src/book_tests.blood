@@ -63,22 +63,22 @@ fn filters_of(text: str) -> Vec<Filter> fails { Bad } {
 }
 
 fn Pile.count(s: Pile, filters: str) -> u64 fails { Bad } {
-    let looked: u64 = 0
-    s.book.count(filters_of(filters)?, .All, mut looked)
+    let effort = Effort.new(MAX_NUMBER)
+    s.book.count(filters_of(filters)?, .All, mut effort)
 }
 
 /// The contents of the events that filters find, in order.
 fn Pile.find(s: Pile, filters: str) -> str fails { Bad } {
     let all = filters_of(filters)?
-    let looked: u64 = 0
-    let found = s.book.query(all, .All, mut looked)
+    let effort = Effort.new(MAX_NUMBER)
+    let found = s.book.query(all, .All, mut effort)
     let out = ""
     for i in 0..found.len() {
         let e = parse_event(s.file.view_range(found[i].at, found[i].at + found[i].len.to_u64()))?
         if i > 0 { out.push(" ") }
         out.push(std.text.from_utf8_lossy(e.content_text()).replace("\"", ""))
     }
-    let count = s.book.count(all, .All, mut looked)
+    let count = s.book.count(all, .All, mut effort)
     // Limits don't matter to counts.
     if filters.contains("limit") { assert count >= found.len() } else { assert count == found.len() }
     out
@@ -337,14 +337,14 @@ test "random events and filters" (seed: u64) {
         for i in 0..left.len() {
             if full[0].matches(facts[i]) && sight.includes(facts[i]) { want.push(i) }
         }
-        let looked: u64 = 0
-        assert s.book.count(full, sight, mut looked) == want.len()
+        let effort = Effort.new(MAX_NUMBER)
+        assert s.book.count(full, sight, mut effort) == want.len()
         if parts.len() > 0 { text.push(",") }
         text.push("\"limit\":$limit}")
-        looked = 0
-        let found = s.book.query(filters_of(text)?, sight, mut looked)
+        effort = Effort.new(MAX_NUMBER)
+        let found = s.book.query(filters_of(text)?, sight, mut effort)
         assert found.len() == (if want.len() < limit { want.len() } else { limit })
-        assert looked >= found.len()
+        assert effort.spent >= found.len()
         for i in 0..found.len() {
             let line = s.file.view_range(found[i].at, found[i].at + found[i].len.to_u64())
             assert std.bytes.eq(line, left[want[i]].line.view_of())

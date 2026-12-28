@@ -375,8 +375,6 @@ pub struct Answer {
     next: u64,
     /// The number of the log.
     log: u64,
-    /// How many entries of the index it took to find them.
-    looked: u64,
 }
 
 linear struct Pin { number: u64, log: std.sync.Shared<Log> }
@@ -414,12 +412,11 @@ pub fn Pins.close(move p: Pins) needs { std.sys.Fs } {
 }
 
 /// Finds what the filters ask for, and how many events were saved by then.
-pub fn ask(state: std.sync.Mutex<Shelf>, mut pins: Pins, filters: Vec<Filter>, sight: Sight) -> (Answer, u64) {
+pub fn ask(state: std.sync.Mutex<Shelf>, mut pins: Pins, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> (Answer, u64) {
     state.with { s =>
         if !pins.has(s.number) { pins.all.push(Pin { number: s.number, log: s.log.share() }) }
-        let looked: u64 = 0
-        let found = s.book.query(filters, sight, mut looked)
-        (Answer { found: found, next: 0, log: s.number, looked: looked }, s.saves)
+        let found = s.book.query(filters, sight, mut effort)
+        (Answer { found: found, next: 0, log: s.number }, s.saves)
     }
 }
 
