@@ -1,0 +1,419 @@
+// The files that members uploaded (Blossom), each named after its SHA-256. A log has a line for
+// every time that a member uploads or deletes one, and says which files there are and whose. A file
+// is in its place before the log knows it, and leaves the log before it is removed, so a crash can
+// only leave a file too many.
+namespace bloodstone
+
+/// No file is bigger than this, whatever the log says, in bytes.
+const HUGE: u64 = 1000000000000
+
+/// The SHA-256 of a file.
+@derive(Copy, Eq)
+pub struct Sum { bytes: [u8; 32] }
+
+impl std.Hash for Sum {
+    fn hash(v: Sum) -> u64 { std.bytes.load_u64_le(v.bytes[0..32], 0) }
+}
+
+/// From lowercase hex.
+fn sum_of(text: str) -> Option<Sum> {
+    if hex_id(std.bytes.of_str(text)) is .Some(bytes) { .Some(Sum { bytes: bytes }) } else { .None }
+}
+
+fn Sum.text(s: Sum) -> str { std.enc.hex_32(s.bytes) }
+
+/// A file that is there. It stays as long as one of the members who uploaded it wants it.
+pub struct Kept { size: u64, kind: str, since: u64, owners: Vec<[u8; 32]> }
+
+/// Room that is set aside for an upload.
+struct Berth { owner: [u8; 32], size: u64 }
+
+/// What there is to know about the files without the disk.
+pub struct Cellar {
+    files: Map<Sum, Kept>,
+    /// The size of all of them.
+    bytes: u64,
+    /// One for each upload that is on its way.
+    berths: Vec<Berth>,
+}
+
+pub fn Cellar.new() -> Cellar { Cellar { files: Map.new(), bytes: 0, berths: [] } }
+
+fn Cellar.set_aside(mut c: Cellar, owner: [u8; 32], size: u64) { c.berths.push(Berth { owner: owner, size: size }) }
+
+/// The upload has arrived, or never will.
+fn Cellar.clear_berth(mut c: Cellar, owner: [u8; 32], size: u64) {
+    if c.berths.find_index({ b => b.size == size && b.owner == owner }) is .Some(i) {
+        let _ = c.berths.swap_remove(i) ?? return
+    }
+}
+
+/// How much is on its way, from everybody and from `owner`, and in how many files of theirs.
+fn Cellar.coming(c: Cellar, owner: [u8; 32]) -> (u64, u64, u64) {
+    let all: u64 = 0
+    let own: u64 = 0
+    let count: u64 = 0
+    for b in c.berths {
+        all = all + b.size
+        if b.owner == owner {
+            own = own + b.size
+            count = count + 1
+        }
+    }
+    (all, own, count)
+}
+
+/// Changes the files. Only one thread has it.
+pub struct Keeper {
+    dir: str,
+    log: std.sync.Shared<Log>,
+    /// The size of the log.
+    size: u64,
+    /// Nobody knows what is in the log, so nothing changes until it is read again.
+    broken: bool,
+}
+
+/// An upload whose bytes are all there, in the file `part`.
+pub struct Arrival { part: str, hash: Sum, size: u64, kind: str, owner: [u8; 32], time: u64 }
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    New
+    Known
+    /// Another member still wants the file.
+    Shared
+    Gone
+    Absent
+    NotYours
+    Failed { status: u32 }
+}
+
+/// A line of the log.
+enum Note {
+    Upload { hash: Sum, size: u64, kind: str, owner: [u8; 32], time: u64 }
+    /// Without an owner, the file is gone for everybody.
+    Delete { hash: Sum, owner: Option<[u8; 32]> }
+}
+
+/// What was wrong with the files when they were opened.
+pub struct Oddities {
+    /// Lines of the log that make no sense.
+    damaged: u64,
+    /// Files that aren't there, or not whole.
+    missing: Vec<Sum>,
+    /// Files that the log doesn't know.
+    unknown: u64,
+    /// What couldn't be tidied up, and why.
+    stuck: Vec<str>,
+}
+
+fn log_path(dir: str) -> str { "$dir/files.jsonl" }
+
+fn files_dir(dir: str) -> str { "$dir/files" }
+
+fn file_path(dir: str, hash: Sum) -> str { "$dir/files/${hash.text()}" }
+
+/// Where the bytes of upload number `n` go until all are there.
+fn part_path(dir: str, n: u64) -> str { "$dir/files/$n.part" }
+
+/// Tells the owner of the relay about an error that whoever asked can't do anything about, and
+/// gives the status for them.
+fn complain(kind: std.sys.IoKind, what: str) -> u32 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodstone: $what: ${kind.message()}")
+    if kind is .Other { code } && code == std.os.ENOSPC { 507 } else { 500 }
+}
+
+/// Removes a file that has no business being there. If that doesn't work, it's no reason not to start.
+fn sweep(path: str, mut odd: Oddities) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: _ } => odd.stuck.push("can't remove $path: ${kind.message()}"),
+    }
+}
+
+fn push_upload(mut out: std.bytes.Bytes, hash: Sum, size: u64, kind: str, owner: [u8; 32], time: u64) {
+    out.push_str("{\"sha256\":\"${hash.text()}\",\"size\":$size,\"type\":")
+    push_json(mut out, kind)
+    out.push_str(",\"pubkey\":\"${std.enc.hex_32(owner)}\",\"time\":$time}\n")
+}
+
+fn push_delete(mut out: std.bytes.Bytes, hash: Sum, owner: Option<[u8; 32]>) {
+    out.push_str("{\"deleted\":\"${hash.text()}\"")
+    if owner is .Some(key) { out.push_str(",\"pubkey\":\"${std.enc.hex_32(key)}\"") }
+    out.push_str("}\n")
+}
+
+fn note_of(line: [u8]) -> Option<Note> {
+    try {
+        std.bytes.validate_utf8(line)?
+        let c = std.json.Cursor.new(line)
+        let owner: Option<[u8; 32]> = match c.opt_str("pubkey")? {
+            .Some(text) => .Some(hex_id(std.bytes.of_str(text)) ?? return .None),
+            .None => .None,
+        }
+        if c.opt_str("deleted")? is .Some(text) {
+            return .Some(.Delete { hash: sum_of(text) ?? return .None, owner: owner })
+        }
+        let size = c.field("size")?.as_u64()?
+        if size > HUGE { return .None }
+        .Some(.Upload {
+            hash: sum_of(c.field("sha256")?.as_str()?) ?? return .None,
+            size: size,
+            kind: c.field("type")?.as_str()?,
+            owner: owner ?? return .None,
+            time: c.field("time")?.as_u64()?,
+        })
+    } catch {
+        _ => .None,
+    }
+}
+
+fn Cellar.add(mut c: Cellar, hash: Sum, size: u64, kind: str, owner: [u8; 32], time: u64) {
+    if c.files.index_of_opt(hash) is .Some(i) {
+        c.files.with_value_mut(i) { mut f => if !f.owners.contains(owner) { f.owners.push(owner) } }
+        return
+    }
+    c.files.insert(hash, Kept { size: size, kind: kind.clone(), since: time, owners: [owner] })
+    c.bytes = c.bytes + size
+}
+
+/// Takes the file from one owner, or from all of them. Gives whether that was the end of it.
+fn Cellar.drop(mut c: Cellar, hash: Sum, owner: Option<[u8; 32]>) -> bool {
+    let i = c.files.index_of_opt(hash) ?? return false
+    if owner is .Some(key) {
+        let left: u64 = 0
+        c.files.with_value_mut(i) { mut f =>
+            f.owners.retain { k => k != key }
+            left = f.owners.len()
+        }
+        if left > 0 { return false }
+    }
+    if c.files.remove(hash) is .Some(f) { c.bytes = c.bytes - f.size }
+    true
+}
+
+/// Every upload that counts, the way the log has them.
+fn Cellar.lines(c: Cellar) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    c.files.for_each { hash, f =>
+        for owner in f.owners { push_upload(mut out, hash, f.size, f.kind, owner, f.since) }
+    }
+    out
+}
+
+/// Whether the file is there with all of its bytes.
+fn is_whole(path: str, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, path: _ } => return false,
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind: kind, path: at },
+    }
+    s.kind == .File && s.len == size
+}
+
+/// Opens the files in `dir`, which must exist and be nobody else's.
+pub fn open_cellar(dir: str) -> (Cellar, Keeper, Oddities) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Cellar.new()
+    let odd = Oddities { damaged: 0, missing: [], unknown: 0, stuck: [] }
+    let root = std.path.OsPath.from_str(dir)
+    if !std.sys.Fs.exists(files_dir(dir))? {
+        std.sys.Fs.create_dir_mode(files_dir(dir), 448)?
+        std.sys.Fs.sync_dir_os(root)?
+    }
+    let raw = if std.sys.Fs.exists(log_path(dir))? { std.sys.Fs.read(log_path(dir))? } else { [] }
+    let deleted: Set<Sum> = Set.new()
+    let lines: u64 = 0
+    let size: u64 = 0
+    let end = std.bytes.find_byte(raw.view_of(), 0, raw.len(), '\n')
+    while end < raw.len() {
+        match note_of(raw[size..end]) {
+            .Some(.Upload { hash, size: len, kind, owner, time }) => {
+                c.add(hash, len, kind, owner, time)
+                let _ = deleted.remove(hash)
+            },
+            .Some(.Delete { hash, owner }) => if c.drop(hash, owner) { deleted.insert(hash) },
+            .None => odd.damaged = odd.damaged + 1,
+        }
+        lines = lines + 1
+        size = end + 1
+        end = std.bytes.find_byte(raw.view_of(), size, raw.len(), '\n')
+    }
+    for entry in std.sys.Fs.list(files_dir(dir))? {
+        let path = "${files_dir(dir)}/${entry.name}"
+        if entry.name.ends_with(".part") {
+            sweep(path, mut odd)
+            continue
+        }
+        let known = false
+        if sum_of(entry.name) is .Some(hash) {
+            // Unless a line that nobody can read says that it came back.
+            if deleted.contains(hash) && odd.damaged == 0 {
+                sweep(path, mut odd)
+                continue
+            }
+            known = c.files.contains(hash)
+        }
+        if !known && !entry.hidden { odd.unknown = odd.unknown + 1 }
+    }
+    for hash in c.files.keys() {
+        let len = match c.files.get_view(hash) { .Some(f) => f.size, .None => 0 }
+        if !is_whole(file_path(dir, hash), len)? {
+            odd.missing.push(hash)
+            let _ = c.drop(hash, .None)
+        }
+    }
+    // A log with more past than present is written anew, unless it is the only trace of something.
+    let present: u64 = 0
+    c.files.for_each { _hash, f => present = present + f.owners.len() }
+    if odd.damaged == 0 && odd.missing.len() == 0 && odd.stuck.len() == 0 && lines > present * 2 {
+        let fresh = c.lines()
+        try {
+            std.sys.Fs.write_durable(log_path(dir), fresh.view_of(), .Stable)?
+            size = fresh.len()
+        } catch {
+            // The old one is as good, just longer. Which of them is there depends on how far it got.
+            std.sys.IoError { kind, path: _ } => {
+                odd.stuck.push("can't shorten ${log_path(dir)}: ${kind.message()}")
+                if std.bytes.eq(std.sys.Fs.read(log_path(dir))?.view_of(), fresh.view_of()) { size = fresh.len() }
+            }
+        }
+    }
+    let file = std.sys.Fs.open(log_path(dir), .ReadWriteCreate)?
+    errdefer { std.sys.Fs.close_quiet(move file) }
+    // The start of a line that never was finished.
+    if std.sys.Fs.size(file)? > size { std.sys.Fs.truncate(file, size)? }
+    std.sys.Fs.sync(file, .Stable)?
+    std.sys.Fs.sync_dir_os(root)?
+    let log = std.sync.Shared.new(Log { raw: std.os.into_raw(move file) })
+    (move c, Keeper { dir: dir.clone(), log: move log, size: size, broken: false }, move odd)
+}
+
+pub fn Keeper.close(move k: Keeper) needs { std.sys.Fs } {
+    let Keeper { dir: _, log, size: _, broken: _ } = move k
+    let_go(move log)
+}
+
+/// Appends lines to the log. After that they outlast a loss of power.
+fn Keeper.note(mut k: Keeper, lines: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = k.size
+    try { with_file(k.log) { file => write_whole(file, at, lines)? }? } catch {
+        std.sys.IoError { kind, path } => {
+            // Half a line can't stay: the next one would be glued to it.
+            try { with_file(k.log) { file => std.sys.Fs.truncate(file, at)? }? } catch { _ => k.broken = true }
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+    k.size = at + lines.len
+    try { with_file(k.log) { file => std.sys.Fs.sync(file, .Stable)? }? } catch {
+        std.sys.IoError { kind, path } => {
+            k.broken = true
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+}
+
+/// Tells the owner of the relay that the log couldn't be written, and gives the status for whoever
+/// asked.
+fn Keeper.own_up(k: Keeper, kind: std.sys.IoKind, what: str) -> u32 needs { std.sys.Stdio } {
+    let status = complain(kind, what)
+    if k.broken { std.sys.Stdio.eprintln("bloodstone: no file can be uploaded or deleted until the relay is started again") }
+    status
+}
+
+/// Gives the bytes of an upload the name of the file.
+fn Keeper.put(k: Keeper, a: Arrival) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(a.part, .ReadWrite)?
+    defer { std.sys.Fs.close_quiet(move file) }
+    std.sys.Fs.sync(file, .Ordered)?
+    std.sys.Fs.rename(a.part, file_path(k.dir, a.hash))?
+}
+
+/// Takes uploads in, and gives what came of each. Many at once cost hardly more than one.
+pub fn Keeper.keep(mut k: Keeper, state: std.sync.Mutex<Cellar>, all: Vec<Arrival>) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Stdio } {
+    let outcomes: Vec<Outcome> = []
+    let lines = std.bytes.Bytes.new()
+    let moved = false
+    for a in all {
+        let outcome: Outcome = .New
+        if k.broken {
+            outcome = .Failed { status: 500 }
+        } else if (state.with { c => c.files.contains(a.hash) }) && (is_whole(file_path(k.dir, a.hash), a.size) ?? true) {
+            outcome = .Known
+        } else {
+            try {
+                k.put(a)?
+                moved = true
+            } catch {
+                std.sys.IoError { kind, path: _ } => outcome = .Failed { status: complain(kind, "can't keep a file") },
+            }
+        }
+        if outcome != .New { std.sys.Fs.remove(a.part) ?? () }
+        let noted = state.with { c => match c.files.get_view(a.hash) { .Some(f) => f.owners.contains(a.owner), .None => false } }
+        if !noted && !(outcome is .Failed { .. }) { push_upload(mut lines, a.hash, a.size, a.kind, a.owner, a.time) }
+        outcomes.push(outcome)
+    }
+    try {
+        if moved { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(files_dir(k.dir)))? }
+        if lines.len() > 0 { k.note(lines.view_of())? }
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            let status = k.own_up(kind, "can't keep files")
+            for i in 0..all.len() {
+                // With a broken log, the next start decides.
+                if outcomes[i] == .New && !k.broken { std.sys.Fs.remove(file_path(k.dir, all[i].hash)) ?? () }
+                outcomes[i] = .Failed { status: status }
+            }
+        }
+    }
+    state.with { mut c =>
+        for i in 0..all.len() {
+            c.clear_berth(all[i].owner, all[i].size)
+            if !(outcomes[i] is .Failed { .. }) { c.add(all[i].hash, all[i].size, all[i].kind, all[i].owner, all[i].time) }
+        }
+    }
+    outcomes
+}
+
+/// Deletes files, each for one owner or for all.
+fn Keeper.delete(mut k: Keeper, state: std.sync.Mutex<Cellar>, hashes: Vec<Sum>, owner: Option<[u8; 32]>) -> Outcome needs { std.sys.Fs, std.sys.Stdio } {
+    if k.broken { return .Failed { status: 500 } }
+    let lines = std.bytes.Bytes.new()
+    for hash in hashes { push_delete(mut lines, hash, owner) }
+    try { k.note(lines.view_of())? } catch {
+        std.sys.IoError { kind, path: _ } => return .Failed { status: k.own_up(kind, "can't delete files") },
+    }
+    let outcome: Outcome = .Shared
+    for hash in hashes {
+        let last = state.with { mut c => c.drop(hash, owner) }
+        if !last { continue }
+        outcome = .Gone
+        try { std.sys.Fs.remove(file_path(k.dir, hash))? } catch {
+            // It is tried again at the next start.
+            std.sys.IoError { kind, path: _ } => { let _ = complain(kind, "can't remove a file") }
+        }
+    }
+    outcome
+}
+
+/// Deletes a file for one of the members who uploaded it. The owner of the relay can delete those
+/// of others.
+pub fn Keeper.discard(mut k: Keeper, state: std.sync.Mutex<Cellar>, hash: Sum, who: [u8; 32], is_boss: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio } {
+    let owned = state.with { c => match c.files.get_view(hash) { .Some(f) => Option.Some(f.owners.contains(who)), .None => Option.None } }
+    match owned {
+        .Some(true) => k.delete(state, [hash], .Some(who)),
+        .Some(false) => if is_boss { k.delete(state, [hash], .None) } else { .NotYours },
+        .None => .Absent,
+    }
+}
+
+/// Deletes everything that a key uploaded.
+pub fn Keeper.purge(mut k: Keeper, state: std.sync.Mutex<Cellar>, key: [u8; 32]) -> Outcome needs { std.sys.Fs, std.sys.Stdio } {
+    let hashes: Vec<Sum> = []
+    state.with { c => c.files.for_each { hash, f => if f.owners.contains(key) { hashes.push(hash) } } }
+    if hashes.len() == 0 { return .Absent }
+    let outcome = k.delete(state, hashes, .Some(key))
+    if outcome is .Failed { .. } {
+        // The ban counts all the same. While it lasts, every start tries this again.
+        state.with { mut c => for hash in hashes { let _ = c.drop(hash, .Some(key)) } }
+        std.sys.Stdio.eprintln("bloodstone: files of somebody who is banned are still on the disk, but nobody gets them. The next start deletes them")
+    }
+    outcome
+}

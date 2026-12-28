@@ -101,3 +101,12 @@ test "settings that are wrong" {
     assert duration_of("0") == .Some(0u64) && duration_of("250ms") == .Some(250000000u64) && duration_of("1h") == .Some(3600 * NS)
     assert duration_of("1x") is .None && duration_of("s") is .None && duration_of("99999999999999h") is .None
 }
+
+test "settings for files" {
+    let usual = config_of("OWNER_NPUB=$NPUB\nRELAY_URL=relay.example.com\n")?
+    assert !usual.blossom && usual.max_file == 110000000 && usual.max_files == 10000000000
+    let c = config_of("OWNER_NPUB=$NPUB\nRELAY_URL=relay.example.com\nBLOODSTONE_BLOSSOM=true\nBLOODSTONE_BLOSSOM_MAX_FILE_MB=5\nBLOODSTONE_BLOSSOM_MAX_TOTAL_GB=50")?
+    assert c.blossom && c.max_file == 5000000 && c.max_files == 50000000000
+    assert complaint("BLOODSTONE_BLOSSOM_MAX_FILE_MB=0") == "BLOODSTONE_BLOSSOM_MAX_FILE_MB: must be between 1 and 1000000"
+    assert complaint("BLOODSTONE_BLOSSOM_MAX_TOTAL_GB=1000001") == "BLOODSTONE_BLOSSOM_MAX_TOTAL_GB: must be between 1 and 1000000"
+}

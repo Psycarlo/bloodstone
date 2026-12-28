@@ -1,0 +1,246 @@
+// The thread that changes which files there are, and what it shares with the others. Bytes that
+// are on their way are the porter's business; it leaves whole files here.
+namespace bloodstone
+
+/// How many uploads are taken in together, at most.
+const BUNDLE: u64 = 64
+
+/// How much of the disk uploads leave free, in bytes, so that events can still be saved.
+const SPARE_ROOM: u64 = 1000000000
+
+/// How many files may be on their way for one client, at most. Proxies open many connections at
+/// once.
+const MAX_HAULS: u64 = 256
+
+/// How many uploads of one member may be on their way, at most, from however many addresses.
+const MAX_UPLOADS: u64 = 64
+
+/// What the keeper does.
+pub enum Errand {
+    /// Takes in an upload. `haul` is the porter's number for it.
+    Keep { arrival: Arrival, haul: u64, fd: i32 }
+    /// Deletes a file for `who`, over a connection that waits for the answer.
+    Delete { seat: Seat, hash: Sum, who: [u8; 32] }
+    /// Deletes what somebody uploaded who is banned now.
+    Purge { key: [u8; 32] }
+}
+
+/// The answer to an upload.
+struct Receipt { haul: u64, fd: i32, reply: Reply }
+
+/// What others leave for the porter.
+struct Post { parcels: Vec<Parcel>, receipts: Vec<Receipt> }
+
+/// How many files are on their way, and what has been.
+pub struct Traffic {
+    running: u64,
+    /// The same for each client that has any.
+    clients: Map<u64, u64>,
+    uploads: u64,
+    downloads: u64,
+    /// In bytes.
+    taken: u64,
+    given: u64,
+}
+
+fn Traffic.new() -> Traffic { Traffic { running: 0, clients: Map.new(), uploads: 0, downloads: 0, taken: 0, given: 0 } }
+
+/// What the threads share that have to do with files.
+pub struct Files {
+    dir: str,
+    /// The address of the relay.
+    url: str,
+    /// How much all files may take, in bytes.
+    most: u64,
+    /// How many files may be on their way at once, up or down.
+    most_hauls: u64,
+    cellar: std.sync.Mutex<Cellar>,
+    /// Only for the thread that keeps the files.
+    keeper: std.sync.Mutex<Keeper>,
+    errands: std.sync.Channel<Errand>,
+    post: std.sync.Mutex<Post>,
+    traffic: std.sync.Mutex<Traffic>,
+}
+
+pub fn Files.new(move cellar: Cellar, move keeper: Keeper, c: Config, most_hauls: u64) -> Files {
+    Files {
+        dir: c.dir.clone(),
+        url: c.url.clone(),
+        most: c.max_files,
+        most_hauls: most_hauls,
+        cellar: std.sync.Mutex.new(move cellar),
+        keeper: std.sync.Mutex.new(move keeper),
+        errands: std.sync.Channel.new(0),
+        post: std.sync.Mutex.new(Post { parcels: [], receipts: [] }),
+        traffic: std.sync.Mutex.new(Traffic.new()),
+    }
+}
+
+pub fn Files.close(move f: Files) needs { std.sys.Fs } {
+    let Files { dir: _, url: _, most: _, most_hauls: _, cellar, keeper, errands, post, traffic } = move f
+    let _ = std.sync.Mutex.into_inner(move cellar)
+    Keeper.close(std.sync.Mutex.into_inner(move keeper))
+    std.sync.Channel.close_drain(move errands) { move _e => () }
+    let _ = std.sync.Mutex.into_inner(move post)
+    let _ = std.sync.Mutex.into_inner(move traffic)
+}
+
+/// Lets another file on its way, or says why not.
+fn Files.admit(f: Files, client: u64) -> Option<(u32, str)> {
+    f.traffic.with { mut t =>
+        let n = t.clients.get(client) ?? 0
+        if t.running >= f.most_hauls { return .Some((503, "too many files are on their way, try again later")) }
+        // Nobody gets to keep everybody else out.
+        if n >= min_u64(MAX_HAULS, f.most_hauls / 2) { return .Some((429, "too many files are on their way to you, try again later")) }
+        t.running = t.running + 1
+        t.clients.insert(client, n + 1)
+        .None
+    }
+}
+
+/// The end of a way that began with `admit`.
+fn Files.release(f: Files, client: u64) {
+    f.traffic.with { mut t =>
+        let n = t.clients.get(client) ?? 0
+        t.running = t.running - 1
+        if n > 1 { t.clients.insert(client, n - 1) } else { let _ = t.clients.remove(client) }
+    }
+}
+
+/// Hands an errand to the keeper. False when it is stopping.
+fn Files.send(f: Files, move e: Errand) -> bool { std.sync.Channel.try_send(f.errands, move e) is .Ok(_) }
+
+/// Has the files deleted that somebody uploaded who is banned now.
+fn Hall.purge_files(h: Hall, key: [u8; 32]) {
+    for i in 0..h.files.len() { h.files[i].send(.Purge { key: key }) }
+}
+
+/// Sets room aside for an upload, or says why not. Whoever only `asks` gets the same answer, but
+/// no room.
+fn Files.reserve(f: Files, o: Offer, asks: bool) -> Option<(u32, str)> needs { System } {
+    let free = free_room(files_dir(f.dir))
+    f.cellar.with { mut c =>
+        let (all, own, count) = c.coming(o.key)
+        // A file that is there already takes no more room in the end.
+        let known = true
+        for hash in o.hashes {
+            // With another size it's another file, whatever its name.
+            if !(match c.files.get_view(hash) { .Some(k) => k.size == o.size, .None => false }) { known = false }
+        }
+        if !known && c.bytes + all + o.size > f.most || all + o.size + SPARE_ROOM > free { return .Some((507, "there is no room left")) }
+        if count >= min_u64(MAX_UPLOADS, f.most_hauls / 4) { return .Some((429, "too many files are on their way from you, try again later")) }
+        // One member can't take all of it with uploads that never end.
+        if own > 0 && own + o.size > f.most / 2 { return .Some((429, "too much is on its way from you, try again later")) }
+        if !asks { c.set_aside(o.key, o.size) }
+        .None
+    }
+}
+
+/// Forgets an upload that comes to nothing.
+fn Files.give_up(f: Files, part: str, owner: [u8; 32], size: u64) needs { std.sys.Fs } {
+    std.sys.Fs.remove(part) ?? ()
+    f.cellar.with { mut c => c.clear_berth(owner, size) }
+}
+
+/// Wakes the porter, whose ear comes after those of the server threads.
+fn Hall.wake_porter(h: Hall) { h.wake(h.inboxes.len()) }
+
+fn failure(status: u32) -> Reply { Spot.Upload.answer(status, if status == 507 { "there is no room left" } else { "that didn't work, and the relay's log says why" }) }
+
+/// The answer to an upload.
+fn Files.receipt_for(f: Files, a: Arrival, o: Outcome) -> Reply {
+    if o is .Failed { status } { return failure(status) }
+    let text = f.cellar.with { c =>
+        // Another upload may have been there first, with another type.
+        match c.files.get_view(a.hash) {
+            .Some(k) => descriptor(f.url, a.hash, k.size, k.kind, k.since),
+            .None => descriptor(f.url, a.hash, a.size, a.kind, a.time),
+        }
+    }
+    let reply = Spot.Upload.answer(if o == .New { 201 } else { 200 }, "")
+    reply.kind = "application/json"
+    reply.body = text
+    reply
+}
+
+fn save_uploads(h: Hall, f: Files, mut k: Keeper, move all: Vec<Errand>) needs { std.sys.Fs, std.sys.Stdio } {
+    let members = h.policy.with { p => p.rules.members(p.listed) }
+    let arrivals: Vec<Arrival> = []
+    let from: Vec<(u64, i32)> = []
+    let receipts: Vec<Receipt> = []
+    for e in move all {
+        let .Keep { arrival, haul, fd } = move e else { continue }
+        // Bans can come while the bytes do.
+        if members.has(arrival.owner) {
+            arrivals.push(move arrival)
+            from.push((haul, fd))
+        } else {
+            f.give_up(arrival.part, arrival.owner, arrival.size)
+            receipts.push(Receipt { haul: haul, fd: fd, reply: Spot.Upload.answer(403, "only members may upload here") })
+        }
+    }
+    let outcomes = k.keep(f.cellar, arrivals)
+    for i in 0..arrivals.len() { receipts.push(Receipt { haul: from[i].0, fd: from[i].1, reply: f.receipt_for(arrivals[i], outcomes[i]) }) }
+    f.post.with { mut p => for v in move receipts { p.receipts.push(move v) } }
+    h.wake_porter()
+}
+
+fn delete_one(h: Hall, f: Files, mut k: Keeper, seat: Seat, hash: Sum, who: [u8; 32]) needs { std.sys.Fs, std.sys.Stdio } {
+    let spot: Spot = .File { hash: hash }
+    let reply = match k.discard(f.cellar, hash, who, std.bytes.eq(who, h.owner)) {
+        .Shared => spot.answer(200, "deleted for you, but somebody else uploaded it, too"),
+        .Absent => spot.answer(404, "there is no such file"),
+        .NotYours => spot.answer(403, "somebody else uploaded this"),
+        .Failed { status } => failure(status),
+        _ => spot.answer(200, "deleted"),
+    }
+    h.inboxes[seat.server].with { mut b => b.replies.push(Answered { seat: seat, reply: move reply }) }
+    h.wake(seat.server)
+}
+
+/// Waits up to `wait` nanoseconds for errands, and does those that are there. Uploads go first, as
+/// many of them cost hardly more than one. False when the channel is closed.
+fn take_errands(h: Hall, f: Files, mut k: Keeper, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let uploads: Vec<Errand> = []
+    let others: Vec<Errand> = []
+    let first = std.sync.Channel.recv_timeout(f.errands, wait)
+    if first is .Err(.Closed) { return false }
+    let next: Option<Errand> = if move first is .Ok(e) { .Some(move e) } else { .None }
+    while move next is .Some(e) {
+        // Nothing that comes after a ban may be done before it.
+        let last = e is .Purge { .. }
+        if e is .Keep { .. } { uploads.push(move e) } else { others.push(move e) }
+        if last || uploads.len() + others.len() == BUNDLE { break }
+        next = if std.sync.Channel.try_recv(f.errands) is .Ok(e) { .Some(move e) } else { .None }
+    }
+    if uploads.len() > 0 { save_uploads(h, f, mut k, move uploads) }
+    for e in move others {
+        match e {
+            .Delete { seat, hash, who } => delete_one(h, f, mut k, seat, hash, who),
+            .Purge { key } => k.purge(f.cellar, key),
+            .Keep { .. } => (),
+        }
+    }
+    true
+}
+
+/// Deletes what is left of those who are banned, in case a crash came between the ban and that.
+fn purge_banned(f: Files, mut k: Keeper, rules: Rules) needs { std.sys.Fs, std.sys.Stdio } {
+    let due: Vec<[u8; 32]> = []
+    f.cellar.with { c =>
+        c.files.for_each { _hash, file =>
+            for key in file.owners {
+                if has_id(rules.banned_keys, key) && !due.contains(key) { due.push(key) }
+            }
+        }
+    }
+    for key in due { k.purge(f.cellar, key) }
+}
+
+/// The keeper: does errands until the channel is closed.
+pub fn run_keeper(h: Hall, f: Files) needs { std.sys.Fs, std.sys.Stdio } {
+    f.keeper.with { mut k =>
+        purge_banned(f, mut k, h.policy.with { p => p.rules.clone() })
+        while take_errands(h, f, mut k, 60 * NS) {}
+    }
+}

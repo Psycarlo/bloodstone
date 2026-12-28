@@ -35,6 +35,11 @@ pub struct Config {
     searches: bool,
     /// What it takes to see the numbers about the relay. Nobody does when it is empty.
     metrics_token: str,
+    /// Whether there is a place for files, too. How big one may be, and all of them together, in
+    /// bytes.
+    blossom: bool,
+    max_file: u64,
+    max_files: u64,
     /// Settings that ask for what isn't there, for the log.
     ignored: Vec<str>,
 }
@@ -205,6 +210,10 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
     }
     let threads = number_setting(file, "BLOODSTONE_THREADS", 4)?
     if threads == 0 || threads > 64 { fail Bad { why: "BLOODSTONE_THREADS: must be between 1 and 64" } }
+    let max_file = number_setting(file, "BLOODSTONE_BLOSSOM_MAX_FILE_MB", 110)?
+    let max_files = number_setting(file, "BLOODSTONE_BLOSSOM_MAX_TOTAL_GB", 10)?
+    if max_file == 0 || max_file > 1000000 { fail Bad { why: "BLOODSTONE_BLOSSOM_MAX_FILE_MB: must be between 1 and 1000000" } }
+    if max_files == 0 || max_files > 1000000 { fail Bad { why: "BLOODSTONE_BLOSSOM_MAX_TOTAL_GB: must be between 1 and 1000000" } }
     let relays = setting(file, "RELAYS") ?? "private"
     if relays != "private" {
         ignored.push("RELAYS: only the private relay is here.")
@@ -236,6 +245,9 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
         connections: rate_setting(file, "PRIVATE_RELAY_CONNECTION_RATE_LIMITER", opened, minutes, most)?,
         requests: rate_setting(file, "BLOODSTONE_REQUEST_LIMITER", 60, 1, 200)?,
         threads: threads,
+        blossom: yes_setting(file, "BLOODSTONE_BLOSSOM", false)?,
+        max_file: max_file * 1000000,
+        max_files: max_files * 1000000000,
         waits: yes_setting(file, "BLOODSTONE_WAIT_FOR_DISK", false)?,
         searches: yes_setting(file, "BLOODSTONE_SEARCH", true)?,
         metrics_token: token,

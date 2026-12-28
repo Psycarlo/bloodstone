@@ -1,5 +1,5 @@
 // What the standard library doesn't have: the limit on open files, who may read new ones, and who
-// is at the other end of a connection.
+// is at the other end of a connection, and how full a disk is.
 namespace bloodstone
 
 /// How many files and connections the process may have open.
@@ -17,6 +17,7 @@ shareable extern service System {
     fn setrlimit(what: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit"
     fn getpeername(fd: i32, @ptr mut address: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getpeername"
     fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn statvfs(@ptr path: [u8], @ptr mut room: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
     fn umask(mask: u32) -> u32 = "umask"
 }
 
@@ -65,4 +66,36 @@ fn send_at_once(fd: i32) needs { System } {
     // TCP_NODELAY of IPPROTO_TCP. Without it everything still works.
     let on: [i32; 1] = [1]
     let _ = try { System.setsockopt(fd, 6, 1, on[0..1], 4)? } catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// Keeps what macOS holds for a download small: all connections share little memory there, and
+/// everything stops when a few hundred clients that don't read have used it up.
+fn hold_little(fd: i32) needs { System } {
+    if !std.os.macos() { return }
+    // TCP_NOTSENT_LOWAT: there is room for more only once most of the last piece has left.
+    set_number(fd, 6, 513, [16384])
+    // PERSIST_TIMEOUT: a client that takes nothing for this many seconds is gone, closed or not.
+    set_number(fd, 6, 64, [60])
+}
+
+/// Has closing a connection forget what the client hasn't taken. macOS keeps it otherwise, for as
+/// long as the client is there.
+fn forget_rest(fd: i32) needs { System } {
+    // SO_LINGER of SOL_SOCKET: on, for no time.
+    if std.os.macos() { set_number(fd, 65535, 4224, [1, 0]) }
+}
+
+fn set_number(fd: i32, level: i32, name: i32, value: [i32]) needs { System } {
+    let _ = try { System.setsockopt(fd, level, name, value, (value.len() * 4).to_u32())? } catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// How many bytes there is room for on the disk that has `path`. If nobody knows, there is plenty.
+fn free_room(path: str) -> u64 needs { System } {
+    let name = std.bytes.of_str("$path\0")
+    // A `statvfs`, which has the size of a block first, and then numbers of blocks.
+    let raw: [u8; 256] = [0; 256]
+    try { System.statvfs(name.view_of(), mut raw[0..256])? } catch { std.os.Errno { .. } => return std.u64.MAX }
+    let block = std.bytes.load_u64_le(raw[0..256], 8)
+    let free = if std.os.macos() { std.bytes.load_u32_le(raw[0..256], 24).to_u64() } else { std.bytes.load_u64_le(raw[0..256], 32) }
+    if block > 0 && free > std.u64.MAX / block { std.u64.MAX } else { block * free }
 }

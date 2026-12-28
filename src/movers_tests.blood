@@ -1,0 +1,71 @@
+namespace bloodstone
+
+/// A line of Haven's index.
+fn memory_line(text: str, who: u8, kind: str) -> str {
+    "{\"kind\":24242,\"id\":\"\",\"pubkey\":\"${hex_of([who; 32])}\",\"created_at\":7,\"tags\":[[\"x\",\"${sum_for(text).text()}\"],[\"type\",\"$kind\"],[\"size\",\"${text.len()}\"]],\"content\":\"\",\"sig\":\"\"}\n"
+}
+
+/// Haven's folder, with a file in it, one next to it and one that was damaged.
+fn make_haven() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/h/blossom")?
+    std.sys.Fs.write("/h/blossom/${sum_for("one").text()}", b"one")?
+    std.sys.Fs.write("/h/blossom${sum_for("three").text()}", b"three")?
+    std.sys.Fs.write("/h/blossom/${sum_for("two").text()}", b"tw0")?
+}
+
+fn moved(lines: str) -> bool needs { std.sys.Fs, std.sys.Stdio, System } fails { std.sys.IoError, Bad, Refused } {
+    std.sys.Fs.write("/h/files.jsonl", std.bytes.of_str(lines))?
+    import_files_from("/d", "/h/files.jsonl", "/h/blossom/")?
+}
+
+test "files from Haven" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Null, System } {
+        make_haven()?
+        std.sys.Fs.make_dir_all("/d")?
+        let good = "${memory_line("one", 1, "image/png")}\r\n${memory_line("one", 2, "")}${memory_line("three", 1, "video/mp4")}"
+        assert moved(good)?
+        let (claims, odd) = look_below()?
+        assert claims == ["one 1", "one 2", "three 1"] && odd.missing.len() == 0 && odd.unknown == 0
+        let log = std.text.from_utf8_lossy(std.sys.Fs.read("/d/files.jsonl")?)
+        assert log.contains("\"image/png\"") && log.contains("\"video/mp4\"")
+        // Once more changes nothing.
+        assert moved(good)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("/d/files.jsonl")?) == log
+        // What is wrong stays out, and nothing else does.
+        std.sys.Fs.write("/h/blossom/${sum_for("four").text()}", b"four")?
+        for bad in [memory_line("two", 1, ""), memory_line("five", 1, ""), "{}\n", "[]\n", "what?\n", memory_line("one", 1, "").replace("24242", "1"), memory_line("one", 1, "").replace("[\"x\"", "[\"y\"")] {
+            assert !moved("$bad${memory_line("four", 1, "")}")?
+            assert look_below()?.0 == ["four 1", "one 1", "one 2", "three 1"]
+        }
+        // One that can't be read doesn't keep out the others either.
+        std.sys.Fs.make_dir_all("/h/blossom/${sum_for("five").text()}")?
+        std.sys.Fs.write("/h/blossom/${sum_for("six").text()}", b"six")?
+        assert !moved("${memory_line("five", 1, "")}${memory_line("six", 1, "")}")?
+        assert look_below()?.0 == ["four 1", "one 1", "one 2", "six 1", "three 1"]
+        // Haven's files stay where they are.
+        assert std.sys.Fs.list("/h/blossom")?.len() == 5
+    }
+}
+
+test "files of those who are banned stay in Haven" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Null, System } {
+        make_haven()?
+        std.sys.Fs.make_dir_all("/d")?
+        let r = Rules.new()
+        r.banned_keys.insert(hex_of([2u8; 32]), "")
+        std.sys.Fs.write(rules_path("/d"), r.text().into_vec())?
+        assert moved("${memory_line("one", 2, "")}${memory_line("three", 1, "")}")?
+        assert look_below()?.0 == ["three 1"]
+    }
+}
+
+test "damaged lines from Haven" (seed: u64) {
+    let state = seed | 1
+    let line = std.bytes.of_str(memory_line("one", 1, "image/png"))
+    for _ in 0..200 {
+        let raw = line.clone()
+        for _ in 0..1 + roll(mut state, 3) { raw[roll(mut state, raw.len())] = roll(mut state, 256).to_u8() }
+        let m = try { memory_of(raw[0..roll(mut state, raw.len()) + 1])? } catch { Bad { .. } => continue }
+        assert clean_type(m.kind) == m.kind
+    }
+}

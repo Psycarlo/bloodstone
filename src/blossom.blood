@@ -1,0 +1,327 @@
+// What clients say about files, and what they get to hear (Blossom): PUT brings a file, GET gets it
+// by the SHA-256 of what is in it, and DELETE takes it away. Whoever wants to change something
+// shows a token, which is a signed event.
+namespace bloodstone
+
+/// The kind of event that a token is.
+const FILE_TOKEN: u64 = 24242
+
+const ANY_TYPE: str = "application/octet-stream"
+const MAX_TYPE: u64 = 128
+
+/// What a path stands for.
+@derive(Copy, Eq)
+enum Spot { Upload, File { hash: Sum }, Elsewhere }
+
+/// A file has the same address with any ending, or none.
+fn spot_of(path: str) -> Spot {
+    if path == "/upload" { return .Upload }
+    let raw = std.bytes.of_str(path)
+    if raw.len() < 65 || raw.len() > 65 && raw[65] != '.' { return .Elsewhere }
+    if std.bytes.find_byte(raw.view_of(), 1, raw.len(), '/') < raw.len() { return .Elsewhere }
+    match sum_of(std.text.from_utf8_lossy(raw[1..65])) {
+        .Some(hash) => .File { hash: hash },
+        .None => .Elsewhere,
+    }
+}
+
+/// What works at a spot.
+fn Spot.methods(p: Spot) -> str {
+    match p {
+        .Upload => "OPTIONS, HEAD, PUT",
+        _ => "OPTIONS, GET, HEAD, PUT, DELETE",
+    }
+}
+
+/// Headers that pages on other sites may read.
+const EXPOSED: str = "access-control-expose-headers: allow, x-reason, content-length, content-range, accept-ranges, etag, *\r\n"
+
+/// An answer that isn't a file, with what went wrong, if something did, where clients look for it.
+fn Spot.answer(p: Spot, status: u32, message: str) -> Reply {
+    let reason = if status >= 400 { "x-reason: $message\r\n" } else { "" }
+    let allow = if status == 405 { "allow: ${p.methods()}\r\n" } else { "" }
+    Reply {
+        status: status,
+        kind: "text/plain; charset=utf-8",
+        body: "$message\n",
+        headers: "$EXPOSED${reason}${allow}cache-control: no-store\r\n",
+        methods: p.methods(),
+    }
+}
+
+/// The answer to those who ask first what they may do.
+fn Spot.options(p: Spot) -> Reply {
+    Reply { status: 204, kind: "text/plain; charset=utf-8", body: "", headers: "${EXPOSED}allow: ${p.methods()}\r\naccess-control-max-age: 86400\r\n", methods: p.methods() }
+}
+
+/// Who has a token, and for which files.
+struct Pass { key: [u8; 32], hashes: Vec<Sum> }
+
+fn Pass.is_for(p: Pass, hash: Sum) -> bool {
+    for h in p.hashes.view_of() {
+        if h == hash { return true }
+    }
+    false
+}
+
+/// The name in a URL, or in what is one except for its beginning.
+fn host_name(url: [u8]) -> [u8] {
+    let from = if find_bytes(url, b"://", 0) is .Some(at) { at + 3 } else { 0 }
+    let to = from
+    let inside = false
+    while to < url.len && url[to] != '/' && (inside || url[to] != ':') {
+        if url[to] == '[' { inside = true }
+        if url[to] == ']' { inside = false }
+        to = to + 1
+    }
+    url[from..to]
+}
+
+fn same_name(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if lower(a[i]) != lower(b[i]) { return false }
+    }
+    true
+}
+
+/// Base64 in either alphabet, with or without its padding.
+fn open_base64(text: [u8]) -> Option<Vec<u8>> {
+    let to = text.len
+    while to > 0 && text[to - 1] == '=' { to = to - 1 }
+    let plain = Vec<u8>.with_capacity(to)
+    for i in 0..to { plain.push(if text[i] == '-' { '+' } else if text[i] == '_' { '/' } else { text[i] }) }
+    try { .Some(std.enc.base64_decode_vec(plain.view_of(), .StandardNoPad)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Reads a token: `header` is what the request has for "Authorization", `verb` what it has to
+/// allow, and `now` the time in seconds.
+fn pass_of(header: str, verb: str, url: str, now: u64, secp: SecpContext) -> Pass needs { Secp } fails { Bad } {
+    let raw = std.bytes.of_str(header)
+    if raw.len() < 6 || !is_word(raw[0..6], "nostr ") { fail Bad { why: "a token is needed (BUD-11)" } }
+    let text = open_base64(trimmed(raw[6..raw.len()])) ?? fail Bad { why: "the token isn't in base64" }
+    let e = try {
+        std.bytes.validate_utf8(text.view_of())?
+        parse_event(text.view_of())?
+    } catch { _ => fail Bad { why: "the token isn't an event" } }
+    if e.kind != FILE_TOKEN { fail Bad { why: "the token has the wrong kind" } }
+    if e.time > now + SIGNED_WINDOW { fail Bad { why: "the token is from the future" } }
+    let until = e.expires() ?? fail Bad { why: "the token doesn't say when it expires" }
+    if until <= now { fail Bad { why: "the token has expired" } }
+    let ours = std.bytes.of_str(url)
+    let right = false
+    let here = false
+    let elsewhere = false
+    let hashes: Vec<Sum> = []
+    let tags = e.tags_text()
+    let at: u64 = 0
+    while next_tag(tags, mut at) is .Some(tag) {
+        if tag.items < 2 { continue }
+        let name = cut(tags, tag.name)
+        let value = cut(tags, tag.value)
+        if std.bytes.eq(name, b"t") && std.bytes.eq(value, std.bytes.of_str(verb)) { right = true }
+        if std.bytes.eq(name, b"server") {
+            if same_name(host_name(value), host_name(ours.view_of())) { here = true } else { elsewhere = true }
+        }
+        if std.bytes.eq(name, b"x") {
+            if sum_of(std.text.from_utf8_lossy(value)) is .Some(hash) { hashes.push(hash) }
+        }
+    }
+    if !right { fail Bad { why: "the token isn't for $verb" } }
+    if elsewhere && !here { fail Bad { why: "the token is for another server" } }
+    if !std.bytes.eq(e.true_id(), e.id) || !secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) { fail Bad { why: "the token's signature is wrong" } }
+    Pass { key: e.author, hashes: hashes }
+}
+
+/// The type of a file as it is kept. It goes into a header again, so it has to look like one.
+/// Browsers split that header at commas and take the last part, so what has any is cut off.
+fn clean_type(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > MAX_TYPE { return ANY_TYPE }
+    let end = std.bytes.find_byte(raw.view_of(), 0, raw.len(), ';')
+    let name = trimmed(raw[0..end])
+    let slash = std.bytes.find_byte(name, 0, name.len, '/')
+    if slash == 0 || slash + 1 >= name.len { return ANY_TYPE }
+    for i in 0..name.len {
+        if i != slash && !in_name(name[i]) { return ANY_TYPE }
+    }
+    for c in raw.view_of() {
+        if c < 32 || c > 126 { return ANY_TYPE }
+        if c == ',' { return std.text.from_utf8_lossy(name) }
+    }
+    text.clone()
+}
+
+/// A type without what comes after it, in small letters.
+fn bare_type(kind: str) -> str {
+    let raw = std.bytes.of_str(kind)
+    let end = std.bytes.find_byte(raw.view_of(), 0, raw.len(), ';')
+    let out = std.bytes.Bytes.new()
+    for c in trimmed(raw[0..end]) { out.push_byte(lower(c)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The ending for a type, for clients that go by it.
+fn ending_of(kind: str) -> str {
+    match bare_type(kind) {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "image/heic" => "heic",
+        "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "audio/ogg" => "ogg",
+        "audio/wav" => "wav",
+        "audio/x-wav" => "wav",
+        "audio/flac" => "flac",
+        "audio/webm" => "weba",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/json" => "json",
+        "application/vnd.apple.mpegurl" => "m3u8",
+        "application/vnd.android.package-archive" => "apk",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/csv" => "csv",
+        _ => "bin",
+    }
+}
+
+/// A browser that opens such a file runs nothing in it. For all others, it is told not to.
+fn is_harmless(kind: str) -> bool {
+    let name = bare_type(kind)
+    // XML in any disguise can have scripts, not just SVG.
+    if name.contains("+") { return false }
+    name.starts_with("image/") || name.starts_with("video/") || name.starts_with("audio/") || name == "application/pdf" || name == "text/plain" || name == ANY_TYPE
+}
+
+/// The address for browsers of a relay at `url`.
+fn web_url(url: str) -> str {
+    if url.starts_with("wss://") { return "https://${url[6..url.len()]}" }
+    if url.starts_with("ws://") { return "http://${url[5..url.len()]}" }
+    url.clone()
+}
+
+/// What the client gets to know about a file that is kept.
+fn descriptor(url: str, hash: Sum, size: u64, kind: str, since: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"url\":")
+    push_json(mut out, "${web_url(url)}/${hash.text()}.${ending_of(kind)}")
+    out.push_str(",\"sha256\":\"${hash.text()}\",\"size\":$size,\"type\":")
+    push_json(mut out, kind)
+    out.push_str(",\"uploaded\":$since}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Which part of a file a request wants.
+@derive(Copy, Eq)
+enum Part { All, Some { from: u64, to: u64 }, Beyond }
+
+/// Reads the header "Range". Several parts at once and what makes no sense get everything, as the
+/// protocol allows.
+fn part_of(range: str, size: u64) -> Part {
+    let raw = std.bytes.of_str(range)
+    if raw.len() < 7 || !is_word(raw[0..6], "bytes=") { return .All }
+    let text = trimmed(raw[6..raw.len()])
+    let dash = std.bytes.find_byte(text, 0, text.len, '-')
+    if dash == text.len { return .All }
+    let first = trimmed(text[0..dash])
+    let last = trimmed(text[dash + 1..text.len])
+    if first.len == 0 {
+        let n = decimal(last) ?? return .All
+        if n == 0 || size == 0 { return .Beyond }
+        return .Some { from: size - min_u64(n, size), to: size }
+    }
+    let from = decimal(first) ?? return .All
+    let to = size
+    if last.len > 0 {
+        let n = decimal(last) ?? return .All
+        if n < from { return .All }
+        if n < size { to = n + 1 }
+    }
+    if from >= size { return .Beyond }
+    .Some { from: from, to: to }
+}
+
+/// The client has the file already. `known` is what it says about that.
+fn is_known(known: str, hash: Sum) -> bool {
+    if known == "" { return false }
+    if known == "*" { return true }
+    find_bytes(std.bytes.of_str(known).view_of(), std.bytes.of_str("\"${hash.text()}\"").view_of(), 0) is .Some(_)
+}
+
+/// The answer to somebody who wants a file. After the head come the bytes from `from` to `to` of
+/// it, or the body when there are none.
+struct Serving { reply: Reply, length: u64, from: u64, to: u64 }
+
+fn serving_of(r: Request, hash: Sum, size: u64, kind: str) -> Serving {
+    let spot: Spot = .File { hash: hash }
+    let etag = "\"${hash.text()}\""
+    // A file never changes, since its address would.
+    let headers = "${EXPOSED}accept-ranges: bytes\r\netag: $etag\r\ncache-control: public, max-age=31536000, immutable\r\nx-content-type-options: nosniff\r\n"
+    if !is_harmless(kind) { headers = "${headers}content-security-policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\n" }
+    let reply = Reply { status: 200, kind: kind.clone(), body: "", headers: headers, methods: spot.methods() }
+    if is_known(r.about.if_none_match, hash) {
+        reply.status = 304
+        return Serving { reply: reply, length: size, from: 0, to: 0 }
+    }
+    if r.method == "HEAD" { return Serving { reply: reply, length: size, from: 0, to: 0 } }
+    let part: Part = if r.about.if_range == "" || r.about.if_range == etag { part_of(r.about.range, size) } else { .All }
+    match part {
+        .All => Serving { reply: reply, length: size, from: 0, to: size },
+        .Some { from, to } => {
+            reply.status = 206
+            reply.headers = "${reply.headers}content-range: bytes $from-${to - 1}/$size\r\n"
+            Serving { reply: reply, length: to - from, from: from, to: to }
+        },
+        .Beyond => {
+            let no = spot.answer(416, "The file ends before that")
+            no.headers = "${no.headers}content-range: bytes */$size\r\n"
+            Serving { length: no.body.len(), reply: no, from: 0, to: 0 }
+        },
+    }
+}
+
+/// A file that somebody may bring, as far as one can tell before it is there.
+struct Offer {
+    key: [u8; 32],
+    /// What its hash may be.
+    hashes: Vec<Sum>,
+    /// The request names the hash, not just the token.
+    named: bool,
+    size: u64,
+    kind: str,
+}
+
+/// Whether an upload is welcome, or a question about one. Fails with the answer if it isn't.
+fn offer_of(r: Request, p: Spot, c: Config, members: Members, now: u64, secp: SecpContext) -> Offer needs { Secp } fails { Reply } {
+    let pass = try { pass_of(r.authorization, "upload", c.url, now, secp)? } catch { Bad { why } => fail p.answer(401, why) }
+    if !members.has(pass.key) { fail p.answer(403, "only members may upload here") }
+    let asks = r.method == "HEAD"
+    if !asks && r.query_has("url") { fail p.answer(400, "files from other places aren't fetched here") }
+    let size: Option<u64> = if asks { decimal(std.bytes.of_str(r.about.x_content_length).view_of()) } else if r.has_length { .Some(r.length) } else { .None }
+    let .Some(size) = size else { fail p.answer(411, "the size of the file is missing") }
+    // What the client says about the hash is only good for a refusal before the file has come.
+    let said: Option<Sum> = .None
+    if p is .File { hash } { said = .Some(hash) }
+    if p is .Upload && (asks || r.about.x_sha_256 != "") {
+        said = sum_of(r.about.x_sha_256)
+        if said is .None { fail p.answer(400, "X-SHA-256 isn't a hash in small hex letters") }
+    }
+    if said is .Some(hash) {
+        if !pass.is_for(hash) { fail p.answer(401, "the token is for another file") }
+        pass.hashes = [hash]
+    }
+    if pass.hashes.len() == 0 { fail p.answer(401, "the token doesn't say for which file it is") }
+    if size > c.max_file { fail p.answer(413, "files here have up to ${c.max_file} bytes") }
+    Offer { key: pass.key, hashes: move pass.hashes, named: said is .Some(_), size: size, kind: clean_type(if asks { r.about.x_content_type } else { r.about.kind }) }
+}

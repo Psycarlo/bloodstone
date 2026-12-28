@@ -1,0 +1,150 @@
+// The movers bring the files of a Haven relay here. Haven's index has a line for each upload, an
+// event without a signature, and its folder has the files, named after their hashes.
+namespace bloodstone
+
+/// How much is copied at once.
+const BOX: u64 = 1048576
+
+/// An upload as Haven remembers it.
+struct Memory { hash: Sum, kind: str, owner: [u8; 32], time: u64 }
+
+/// Reads a line of Haven's index.
+fn memory_of(line: [u8]) -> Memory fails { Bad } {
+    try {
+        std.bytes.validate_utf8(line)?
+        let c = std.json.Cursor.new(line)
+        if c.field("kind")?.as_u64()? != FILE_TOKEN { fail Bad { why: "this isn't about a file" } }
+        let hash: Option<Sum> = .None
+        let kind = ""
+        let tags = c.field("tags")?
+        while tags.next_elem()? is .Some(entry) {
+            let tag = entry
+            let name = (tag.next_elem()? ?? continue).as_str()?
+            if name != "x" && name != "type" { continue }
+            let value = (tag.next_elem()? ?? continue).as_str()?
+            if name == "x" { hash = sum_of(value) } else { kind = value }
+        }
+        Memory {
+            hash: hash ?? fail Bad { why: "there is no hash" },
+            kind: clean_type(kind),
+            owner: hex_id(std.bytes.of_str(c.field("pubkey")?.as_str()?)) ?? fail Bad { why: "there is no key" },
+            time: c.field("created_at")?.as_u64()?,
+        }
+    } catch {
+        Bad { why } => fail Bad { why: why },
+        _ => fail Bad { why: "not an event" },
+    }
+}
+
+/// Where a file is in Haven's folder. It used to put files next to it.
+fn find_file(folder: str, hash: Sum) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bare = if folder.len() > 1 && folder.ends_with("/") { folder[0..folder.len() - 1].clone() } else { folder.clone() }
+    for path in ["$bare/${hash.text()}", "$bare${hash.text()}"] {
+        if std.sys.Fs.exists(path)? { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Copies a file, and gives its size and its hash.
+fn copy_file(from: str, to: str) -> (u64, Sum) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer { std.sys.Fs.close_quiet(move source) }
+    let target = std.sys.Fs.open(to, .CreateNew)?
+    defer { std.sys.Fs.close_quiet(move target) }
+    let hasher = std.crypto.Sha256.new()
+    let box = std.bytes.Bytes.with_capacity(BOX)
+    let size: u64 = 0
+    loop {
+        box.clear()
+        let n = std.sys.Fs.read_at(source, size, BOX, mut box)?
+        if n == 0 { break }
+        hasher.update(box.view_of())
+        write_whole(target, size, box.view_of())?
+        size = size + n
+    }
+    (size, Sum { bytes: std.crypto.Sha256.finish(mut hasher) })
+}
+
+/// Has the keeper take in what was copied. False when that didn't work, and the reason was told.
+fn unload(mut k: Keeper, state: std.sync.Mutex<Cellar>, mut load: Vec<Arrival>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let all = std.mem.replace(mut load, [])
+    state.with { mut c => for a in all { c.set_aside(a.owner, a.size) } }
+    !k.keep(state, all).any({ o => o is .Failed { .. } })
+}
+
+/// Copies the files that the lines of `raw` are about from `folder` to `dir`. Those that can't be
+/// are reported, and the others copied all the same.
+fn move_files(raw: [u8], folder: str, dir: str, state: std.sync.Mutex<Cellar>, mut k: Keeper, rules: Rules) -> Imported needs { std.sys.Fs, std.sys.Stdio, System } fails { Refused } {
+    let sum = Imported { new: 0, skipped: 0, refused: 0 }
+    let load: Vec<Arrival> = []
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < raw.len {
+        let end = raw.find_byte(at, raw.len, '\n')
+        let line = trimmed(raw[at..end])
+        at = end + 1
+        n = n + 1
+        if line.len == 0 || line.len == 1 && line[0] == '\r' { continue }
+        let problem = try {
+            let m = memory_of(line)?
+            // Somebody else may have uploaded the same file a few lines before.
+            if load.any({ a => a.hash == m.hash }) && !unload(mut k, state, mut load) { fail Refused { why: "stopped at line $n" } }
+            let known = state.with { c => match c.files.get_view(m.hash) { .Some(f) => Option.Some((f.size, f.owners.contains(m.owner))), .None => Option.None } }
+            if has_id(rules.banned_keys, m.owner) || known is .Some((_, true)) {
+                sum.skipped = sum.skipped + 1
+                continue
+            }
+            let part = part_path(dir, n)
+            let size = if known is .Some((size, _)) { size } else {
+                let from = find_file(folder, m.hash)? ?? fail Bad { why: "${m.hash.text()} isn't in $folder" }
+                let size = std.sys.Fs.stat(from)?.len
+                if size + SPARE_ROOM > free_room(files_dir(dir)) {
+                    // What is copied already stays, so the next time goes on from here.
+                    let _ = unload(mut k, state, mut load)
+                    fail Refused { why: "there is no room for line $n and what comes after it" }
+                }
+                let (copied, hash) = copy_file(from, part)?
+                if hash != m.hash {
+                    std.sys.Fs.remove(part)?
+                    fail Bad { why: "$from has other bytes than it should" }
+                }
+                copied
+            }
+            load.push(Arrival { part: part, hash: m.hash, size: size, kind: m.kind, owner: m.owner, time: m.time })
+            sum.new = sum.new + 1
+            ""
+        } catch {
+            Bad { why } => why,
+            std.sys.IoError { kind, path: _ } => {
+                std.sys.Fs.remove(part_path(dir, n)) ?? ()
+                "the file can't be copied: ${kind.message()}"
+            },
+            _ => ?,
+        }
+        if problem != "" {
+            sum.refused = sum.refused + 1
+            if sum.refused <= 10 { std.sys.Stdio.eprintln("line $n: $problem") }
+        }
+        if load.len() == BUNDLE && !unload(mut k, state, mut load) { fail Refused { why: "stopped at line $n" } }
+    }
+    if !unload(mut k, state, mut load) { fail Refused { why: "the last files couldn't be kept" } }
+    if sum.refused > 10 { std.sys.Stdio.eprintln("and ${sum.refused - 10} more") }
+    sum
+}
+
+/// Adds the files of a Haven relay to those in `dir`, whose relay must not be running. Gives
+/// whether there was nothing wrong with any of them.
+pub fn import_files_from(dir: str, index: str, folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio, System } fails { std.sys.IoError, Bad, Refused } {
+    let raw = std.sys.Fs.read(index)?
+    let lock = lock_dir(dir)?
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let rules = read_rules(dir)?
+    let (cellar, k, odd) = open_cellar(dir)?
+    let state = std.sync.Mutex.new(move cellar)
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    defer { Keeper.close(move k) }
+    report_files(dir, odd)
+    let sum = move_files(raw, folder, dir, state, mut k, rules)?
+    std.sys.Stdio.eprintln("imported ${sum.new} files, skipped ${sum.skipped} that are here already or whose owner is banned, refused ${sum.refused}")
+    sum.refused == 0
+}

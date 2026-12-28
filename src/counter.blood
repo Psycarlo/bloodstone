@@ -1,0 +1,68 @@
+// The counter: what becomes of a request about files. Whoever needs the bytes of one goes on to
+// the porter, and whoever wants to delete one waits for the keeper.
+namespace bloodstone
+
+enum Service {
+    /// `length` is what the head says, which counts even without a body.
+    Answer { reply: Reply, length: u64 }
+    /// For the porter.
+    Carry { client: u64, job: Job }
+    /// The keeper has it.
+    Later
+}
+
+fn told(move r: Reply) -> Service {
+    let length = r.body.len()
+    .Answer { reply: move r, length: length }
+}
+
+/// Deals with a request about files.
+fn Worker.serve_files(w: Worker, h: Hall, f: Files, seat: Seat, r: Request, spot: Spot) -> Service needs { std.sys.Clock, Secp, System } {
+    let .Some(peer) = peer_of(seat.fd) else { return told(spot.answer(400, "who are you?")) }
+    let ip = client_of(peer, r.forwarded, w.config.trusted)
+    let client = h.gate.with { g => number_of_client(ip, g.key) }
+    if w.standing.blocked.contains(client) { return told(spot.answer(403, "your address is blocked")) }
+    if r.method == "OPTIONS" { return told(spot.options()) }
+    if r.method == "PUT" || r.method == "HEAD" && spot == .Upload { return w.welcome(f, client, r, spot) }
+    if spot is .File { hash } {
+        if r.method == "GET" || r.method == "HEAD" { return hand_out(f, client, r, hash) }
+        if r.method == "DELETE" { return w.take_away(f, seat, r, hash) }
+    }
+    told(spot.answer(405, "only ${spot.methods()} work here"))
+}
+
+/// Somebody wants a file, or to know about it.
+fn hand_out(f: Files, client: u64, r: Request, hash: Sum) -> Service {
+    let spot: Spot = .File { hash: hash }
+    let found: Option<(u64, str)> = f.cellar.with { c => match c.files.get_view(hash) { .Some(k) => .Some((k.size, k.kind.clone())), .None => .None } }
+    let .Some((size, kind)) = found else { return told(spot.answer(404, "there is no such file")) }
+    let s = serving_of(r, hash, size, kind)
+    if s.from == s.to { return .Answer { reply: s.reply, length: s.length } }
+    if f.admit(client) is .Some((status, why)) { return told(spot.answer(status, why)) }
+    let head = std.bytes.Bytes.new()
+    push_head(mut head, s.reply, s.length)
+    .Carry { client: client, job: .Give { hash: hash, size: size, head: move head, from: s.from, to: s.to } }
+}
+
+/// Somebody brings a file, or asks whether they may.
+fn Worker.welcome(w: Worker, f: Files, client: u64, r: Request, spot: Spot) -> Service needs { std.sys.Clock, Secp, System } {
+    let offer = try { offer_of(r, spot, w.config, w.standing.members, seconds_now(), w.secp)? } catch {
+        Reply { status, kind, body, headers, methods } => return told(Reply { status: status, kind: kind, body: body, headers: headers, methods: methods }),
+    }
+    let brings = r.method == "PUT"
+    if brings && f.admit(client) is .Some((status, why)) { return told(spot.answer(status, why)) }
+    if f.reserve(offer, !brings) is .Some((status, why)) {
+        if brings { f.release(client) }
+        return told(spot.answer(status, why))
+    }
+    if !brings { return told(spot.answer(200, "welcome")) }
+    .Carry { client: client, job: .Take { offer: move offer, spot: spot, eager: r.about.expects } }
+}
+
+/// Somebody wants a file gone.
+fn Worker.take_away(w: Worker, f: Files, seat: Seat, r: Request, hash: Sum) -> Service needs { std.sys.Clock, Secp } {
+    let spot: Spot = .File { hash: hash }
+    let pass = try { pass_of(r.authorization, "delete", w.config.url, seconds_now(), w.secp)? } catch { Bad { why } => return told(spot.answer(401, why)) }
+    if !pass.is_for(hash) { return told(spot.answer(401, "the token is for another file")) }
+    if f.send(.Delete { seat: seat, hash: hash, who: pass.key }) { .Later } else { told(spot.answer(503, "the relay is stopping")) }
+}

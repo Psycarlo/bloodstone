@@ -1,0 +1,174 @@
+namespace bloodstone
+
+/// What a client sends for "Authorization".
+priv fn token(e: Event) -> str { "Nostr ${std.enc.base64_str(e.line.view_of(), .UrlNoPad)}" }
+
+priv fn complaint_about(header: str, verb: str) -> str needs { Secp } {
+    let secp = try { SecpContext.open()? } catch { NoSecp { .. } => return "no secp" }
+    defer { SecpContext.close(move secp) }
+    try {
+        let p = pass_of(header, verb, "wss://Relay.example.com:4000", 1000, secp)?
+        "fine for ${p.hashes.len()}"
+    } catch { Bad { why } => why }
+}
+
+test "where files are" {
+    let hex = sum_for("a").text()
+    assert spot_of("/upload") is .Upload
+    assert spot_of("/$hex") is .File { .. } && spot_of("/$hex.webp") is .File { .. } && spot_of("/$hex.") is .File { .. }
+    if spot_of("/$hex.tar.gz") is .File { hash } { assert hash == sum_for("a") } else { assert false }
+    for path in ["/", "/private", "/upload/", "/$hex/", "/${hex}0", "/$hex.a/b", "/${hex[1..64]}", "/${hex[1..64]}G", "/list/$hex", "/${hex[0..63]}é"] {
+        assert spot_of(path) is .Elsewhere
+    }
+}
+
+test "tokens" {
+    provide { Secp, Signing } {
+        let hex = sum_for("a").text()
+        let until = "[\"expiration\",\"1001\"]"
+        let good = signed_by(MEMBER, FILE_TOKEN, 1000, "[[\"t\",\"upload\"],$until,[\"x\",\"$hex\"],[\"x\",\"${sum_for("b").text()}\"]]", "Upload")?
+        assert complaint_about(token(good), "upload") == "fine for 2"
+        assert complaint_about(token(good), "delete") == "the token isn't for delete"
+        // Clients write base64 in every way there is.
+        for how in [std.enc.Base64.Standard, .StandardNoPad, .Url, .UrlNoPad] {
+            assert complaint_about("nostr  ${std.enc.base64_str(good.line.view_of(), how)}", "upload") == "fine for 2"
+        }
+        for (header, why) in [("", "a token is needed (BUD-11)"), ("Bearer abc", "a token is needed (BUD-11)"), ("Nostr a*b", "the token isn't in base64"), ("Nostr e30", "the token isn't an event"), ("Nostr ", "the token isn't an event"), ("Nostr /w==", "the token isn't an event")] {
+            assert complaint_about(header, "upload") == why
+        }
+        for (kind, time, tags, why) in [
+            (27235u64, 1000u64, "[[\"t\",\"upload\"],$until]", "the token has the wrong kind"),
+            (FILE_TOKEN, 1061, "[[\"t\",\"upload\"],$until]", "the token is from the future"),
+            (FILE_TOKEN, 1060, "[[\"t\",\"upload\"],$until]", "fine for 0"),
+            (FILE_TOKEN, 1, "[[\"t\",\"upload\"]]", "the token doesn't say when it expires"),
+            (FILE_TOKEN, 1, "[[\"t\",\"upload\"],[\"expiration\",\"1000\"]]", "the token has expired"),
+            (FILE_TOKEN, 1, "[[\"t\",\"get\"],$until]", "the token isn't for upload"),
+            (FILE_TOKEN, 1, "[[\"t\"],$until]", "the token isn't for upload"),
+            (FILE_TOKEN, 1, "[[\"t\",\"upload\"],$until,[\"server\",\"cdn.example.com\"]]", "the token is for another server"),
+            (FILE_TOKEN, 1, "[[\"t\",\"upload\"],$until,[\"server\",\"cdn.example.com\"],[\"server\",\"relay.example.com\"]]", "fine for 0"),
+            (FILE_TOKEN, 1, "[[\"t\",\"upload\"],$until,[\"server\",\"https://relay.example.com/\"],[\"x\",\"no\"]]", "fine for 0"),
+        ] {
+            assert complaint_about(token(signed_by(MEMBER, kind, time, tags, "")?), "upload") == why
+        }
+        // Somebody else's name, or other content, under a good signature.
+        let forged = wire(good).replace("Upload", "upload")
+        assert complaint_about("Nostr ${std.enc.base64_str(std.bytes.of_str(forged), .Url)}", "upload") == "the token's signature is wrong"
+        let stolen = wire(good).replace(hex_of(key_of(MEMBER)?), hex_of(key_of(OWNER)?))
+        assert complaint_about("Nostr ${std.enc.base64_str(std.bytes.of_str(stolen), .Url)}", "upload") == "the token's signature is wrong"
+    }
+}
+
+test "names in addresses" {
+    for (url, name) in [("wss://a.b", "a.b"), ("https://a.b:80/c:d", "a.b"), ("a.b", "a.b"), ("ws://[::1]:80", "[::1]"), ("[::1]/", "[::1]"), ("", "")] {
+        assert std.text.from_utf8_lossy(host_name(std.bytes.of_str(url))) == name
+    }
+    assert web_url("wss://a.b") == "https://a.b" && web_url("ws://localhost:3355") == "http://localhost:3355"
+}
+
+test "types" {
+    for kind in ["image/webp", "text/plain; charset=utf-8", "IMAGE/PNG", "application/vnd.a+b;c=\"d\""] { assert clean_type(kind) == kind }
+    for kind in ["", "image", "/webp", "image/", "a/b/c", "image/we bp", "text/plain; é", "text/html\n", "a/${"b".repeat(127)}"] { assert clean_type(kind) == ANY_TYPE }
+    // A browser would take the last of these for the type.
+    for kind in ["image/png,text/html", "image/png;a=,text/html", "image/png ; a=\", text/html\""] { assert clean_type(kind) == if kind.contains(";") { "image/png" } else { ANY_TYPE } }
+    assert clean_type("video/mp4; codecs=\"avc1, mp4a\"") == "video/mp4"
+    assert ending_of("IMAGE/jpeg ; q=1") == "jpg" && ending_of("image/webp") == "webp" && ending_of("what/ever") == "bin"
+    assert is_harmless("image/webp") && is_harmless("Video/mp4") && is_harmless(ANY_TYPE)
+    assert !is_harmless("image/svg+xml") && !is_harmless("IMAGE/SVG+XML; a=b") && !is_harmless("text/html") && !is_harmless("application/xhtml+xml") && !is_harmless("video/a+xml")
+    let hex = sum_for("a").text()
+    assert descriptor("wss://a.b", sum_for("a"), 5, "text/plain; charset=\"utf-8\"", 7) == "{\"url\":\"https://a.b/$hex.txt\",\"sha256\":\"$hex\",\"size\":5,\"type\":\"text/plain; charset=\\\"utf-8\\\"\",\"uploaded\":7}\n"
+}
+
+test "parts of files" {
+    let all: Part = .All
+    let beyond: Part = .Beyond
+    for (range, want) in [
+        ("", all), ("bytes=", all), ("bytes=-", all), ("bytes=a-b", all), ("lines=1-2", all), ("bytes=5-4", all), ("bytes=0-1,3-4", all), ("bytes=99999999999999999999-", all),
+        ("bytes=0-", Part.Some { from: 0, to: 10 }), ("bytes=0-0", .Some { from: 0, to: 1 }), ("Bytes= 2 - 5", .Some { from: 2, to: 6 }), ("bytes=9-", .Some { from: 9, to: 10 }),
+        ("bytes=9-100", .Some { from: 9, to: 10 }), ("bytes=0-999999999999999", .Some { from: 0, to: 10 }), ("bytes=-3", .Some { from: 7, to: 10 }), ("bytes=-11", .Some { from: 0, to: 10 }),
+        ("bytes=10-", beyond), ("bytes=10-11", beyond), ("bytes=-0", beyond),
+    ] {
+        assert part_of(range, 10) == want
+    }
+    assert part_of("bytes=0-", 0) == beyond && part_of("bytes=-1", 0) == beyond
+}
+
+priv fn asked_for(method: str, headers: str, kind: str) -> (str, u64, u64) {
+    let hash = sum_for("a")
+    let .Whole { request, .. } = parse_request(std.bytes.of_str("$method /${hash.text()} HTTP/1.1\r\n$headers\r\n")) else { return ("?", 0, 0) }
+    let s = serving_of(request, hash, 10, kind)
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, s.reply, s.length)
+    (std.text.from_utf8_lossy(out.view_of()), s.from, s.to)
+}
+
+test "answers with files" {
+    let etag = "\"${sum_for("a").text()}\""
+    let (whole, from, to) = asked_for("GET", "", "image/webp")
+    assert whole.starts_with("HTTP/1.1 200 OK\r\ncontent-type: image/webp\r\n") && whole.contains("\r\ncontent-length: 10\r\n") && from == 0 && to == 10
+    assert whole.contains("\r\netag: $etag\r\n") && whole.contains("\r\naccept-ranges: bytes\r\n") && whole.contains("immutable") && !whole.contains("sandbox")
+    assert whole.contains("\r\naccess-control-allow-origin: *\r\n") && whole.contains("\r\nx-content-type-options: nosniff\r\n")
+    let (page, _, _) = asked_for("GET", "", "text/html")
+    assert page.contains("; sandbox\r\n")
+    let (head, _, end) = asked_for("HEAD", "range: bytes=1-2\r\n", "image/webp")
+    assert head == whole && end == 0
+    let (some, first, last) = asked_for("GET", "range: bytes=1-2\r\nif-range: $etag\r\n", "image/webp")
+    assert some.starts_with("HTTP/1.1 206 ") && some.contains("\r\ncontent-range: bytes 1-2/10\r\n") && some.contains("\r\ncontent-length: 2\r\n") && first == 1 && last == 3
+    let (other, _, all) = asked_for("GET", "range: bytes=1-2\r\nif-range: \"old\"\r\n", "image/webp")
+    assert other == whole && all == 10
+    let (beyond, _, none) = asked_for("GET", "range: bytes=10-\r\n", "image/webp")
+    assert beyond.starts_with("HTTP/1.1 416 ") && beyond.contains("\r\ncontent-range: bytes */10\r\n") && beyond.contains("\r\ncontent-length: 26\r\n") && none == 0
+    for known in [etag, "W/$etag", "\"b\", $etag", "*"] {
+        let (same, _, nothing) = asked_for("GET", "range: bytes=1-2\r\nif-none-match: $known\r\n", "image/webp")
+        assert same.starts_with("HTTP/1.1 304 ") && nothing == 0
+    }
+    let (new, _, _) = asked_for("GET", "if-none-match: \"b\"\r\n", "image/webp")
+    assert new == whole
+}
+
+/// What the client gets to hear before it sends a file.
+priv fn offered(line: str, headers: str, secp: SecpContext) -> str needs { Secp, Signing } fails { Bad, NoSecp } {
+    let .Whole { request, .. } = parse_request(std.bytes.of_str("$line HTTP/1.1\r\n$headers\r\n")) else { return "?" }
+    let c = test_config()?
+    let members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
+    try {
+        let o = offer_of(request, spot_of(request.path), c, members, 1000, secp)?
+        "${o.hashes.len()} ${o.size} ${o.kind}"
+    } catch { Reply { status, body, .. } => "$status ${body.trim()}" }
+}
+
+test "offers of files" {
+    provide { Secp, Signing } {
+        let secp = SecpContext.open()?
+        defer { SecpContext.close(move secp) }
+        let a = sum_for("a").text()
+        let b = sum_for("b").text()
+        let tags = "[[\"t\",\"upload\"],[\"expiration\",\"1001\"],[\"x\",\"$a\"],[\"x\",\"$b\"]]"
+        let mine = "authorization: ${token(signed_by(MEMBER, FILE_TOKEN, 1000, tags, "")?)}\r\n"
+        let theirs = "authorization: ${token(signed_by(9, FILE_TOKEN, 1000, tags, "")?)}\r\n"
+        let vague = "authorization: ${token(signed_by(MEMBER, FILE_TOKEN, 1000, "[[\"t\",\"upload\"],[\"expiration\",\"1001\"]]", "")?)}\r\n"
+        let c = sum_for("c").text()
+        for (line, headers, want) in [
+            ("PUT /upload", "${mine}content-length: 5\r\ncontent-type: image/webp\r\n", "2 5 image/webp"),
+            ("PUT /upload", "${mine}content-length: 0\r\nx-sha-256: $a\r\n", "1 0 $ANY_TYPE"),
+            ("PUT /$b", "${mine}content-length: 110000000\r\n", "1 110000000 $ANY_TYPE"),
+            ("PUT /$b", "${mine}content-length: 110000001\r\n", "413 files here have up to 110000000 bytes"),
+            ("PUT /$b", "${mine}", "411 the size of the file is missing"),
+            ("PUT /$b?url=https://a.b/c", "${mine}content-length: 5\r\n", "400 files from other places aren't fetched here"),
+            ("PUT /$c", "${mine}content-length: 5\r\n", "401 the token is for another file"),
+            ("PUT /upload", "${mine}content-length: 5\r\nx-sha-256: $c\r\n", "401 the token is for another file"),
+            ("PUT /upload", "${mine}content-length: 5\r\nx-sha-256: abc\r\n", "400 X-SHA-256 isn't a hash in small hex letters"),
+            ("PUT /upload", "${vague}content-length: 5\r\n", "401 the token doesn't say for which file it is"),
+            ("PUT /upload", "${theirs}content-length: 5\r\n", "403 only members may upload here"),
+            ("PUT /upload", "content-length: 5\r\n", "401 a token is needed (BUD-11)"),
+            ("HEAD /upload", "${mine}x-sha-256: $a\r\nx-content-length: 7\r\nx-content-type: video/mp4\r\n", "1 7 video/mp4"),
+            ("HEAD /upload", "${mine}x-sha-256: $a\r\n", "411 the size of the file is missing"),
+            ("HEAD /upload", "${mine}x-content-length: 7\r\n", "400 X-SHA-256 isn't a hash in small hex letters"),
+            ("HEAD /upload", "${mine}x-sha-256: $a\r\nx-content-length: 110000001\r\n", "413 files here have up to 110000000 bytes"),
+            ("HEAD /upload", "", "401 a token is needed (BUD-11)"),
+        ] {
+            assert offered(line, headers, secp)? == want
+        }
+        let no = spot_of("/upload").answer(405, "no")
+        assert no.headers.contains("x-reason: no\r\nallow: OPTIONS, HEAD, PUT\r\n") && no.methods == "OPTIONS, HEAD, PUT"
+    }
+}
