@@ -8,6 +8,9 @@ const ARMFUL: u64 = 262144
 /// How much is carried for one client before others get their turn.
 const ROUND: u64 = 1048576
 
+/// How much of a file macOS gets at once.
+const BITE: u64 = 65536
+
 /// How long a client may take until some of the bytes have moved, in seconds.
 const STALL_TIME: u64 = 60
 
@@ -264,6 +267,20 @@ fn Haul.send_some(x: Haul, fd: i32) -> Step needs { std.sys.Fs, std.sys.Net } {
     sent
 }
 
+/// `send_some` for macOS, where `sendfile` waits when the system has no memory left for connections,
+/// whatever it was told.
+fn Haul.send_bite(x: Haul, fd: i32, mut arms: std.bytes.Bytes) -> Step needs { std.sys.Fs, std.sys.Net } {
+    let file = std.os.from_raw(x.file)
+    let got: Step = try { .Some(std.sys.Fs.read_at(file, x.at, min_u64(x.to - x.at, BITE), mut arms)?) } catch { std.sys.IoError { .. } => .Failed }
+    let _ = std.os.into_raw(move file)
+    let .Some { n } = got else { return got }
+    if n == 0 { return got }
+    let s = std.os.from_raw(fd)
+    let sent: Step = try { .Some(std.sys.Net.send_from(s, arms, 0)?) } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move s)
+    sent
+}
+
 /// Moves what can be moved now, up to a limit.
 fn Porter.carry(mut p: Porter, f: Files, fd: i32, mut x: Haul, now: u64) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let moved: u64 = 0
@@ -293,7 +310,11 @@ fn Porter.carry(mut p: Porter, f: Files, fd: i32, mut x: Haul, now: u64) -> Next
             continue
         }
         if moved >= ROUND { return .Wait { want: want } }
-        let step: Step = if x.stage == .Giving {
+        let step: Step = if x.stage == .Giving && std.os.macos() {
+            if moved > 0 { return .Wait { want: .Room } }
+            p.arms.clear()
+            x.send_bite(fd, mut p.arms)
+        } else if x.stage == .Giving {
             x.send_some(fd)
         } else {
             p.arms.clear()
@@ -350,7 +371,7 @@ fn Porter.read_post(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.s
 }
 
 /// Gives up on clients that don't move, and tells the others what was carried.
-fn Porter.sweep(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+fn Porter.sweep(mut p: Porter, f: Files, now: u64) needs { System, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let due: Vec<i32> = []
     p.hauls.for_each { fd, x =>
         let most = if x.stage == .Parting { GOODBYE_TIME } else { STALL_TIME }
@@ -358,7 +379,10 @@ fn Porter.sweep(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.sys.N
         if x.stage != .Keeping && (drips || now > x.since + most * NS) { due.push(fd) }
     }
     for fd in due {
-        if p.hauls.remove(fd) is .Some(x) { p.finish(f, fd, move x) }
+        if p.hauls.remove(fd) is .Some(x) {
+            if x.stage == .Giving { forget_rest(fd) }
+            p.finish(f, fd, move x)
+        }
     }
     f.traffic.with { mut t =>
         t.uploads = t.uploads + p.news.uploads
@@ -370,7 +394,7 @@ fn Porter.sweep(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.sys.N
 }
 
 /// Waits until there is something to do, for up to `wait` nanoseconds, and does it.
-fn Porter.go_round(mut p: Porter, f: Files, wait: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn Porter.go_round(mut p: Porter, f: Files, wait: u64) needs { System, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     p.ready.clear()
     try { std.sys.Poll.wait(mut p.poll, mut p.ready, .Some(wait))? } catch {
         err => {
@@ -395,7 +419,7 @@ fn Porter.go_round(mut p: Porter, f: Files, wait: u64) needs { std.sys.Fs, std.s
 }
 
 /// Carries files until waiting fails.
-pub fn run_porter(h: Hall, f: Files) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_porter(h: Hall, f: Files) needs { System, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let p = Porter.open(h)?
     defer { Porter.close(move p, f) }
     while true { p.go_round(f, NS)? }

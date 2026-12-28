@@ -68,6 +68,27 @@ fn send_at_once(fd: i32) needs { System } {
     let _ = try { System.setsockopt(fd, 6, 1, on[0..1], 4)? } catch { std.os.Errno { .. } => 0i32 }
 }
 
+/// Keeps what macOS holds for a download small: all connections share little memory there, and
+/// everything stops when a few hundred clients that don't read have used it up.
+fn hold_little(fd: i32) needs { System } {
+    if !std.os.macos() { return }
+    // TCP_NOTSENT_LOWAT: there is room for more only once most of the last piece has left.
+    set_number(fd, 6, 513, [16384])
+    // PERSIST_TIMEOUT: a client that takes nothing for this many seconds is gone, closed or not.
+    set_number(fd, 6, 64, [60])
+}
+
+/// Has closing a connection forget what the client hasn't taken. macOS keeps it otherwise, for as
+/// long as the client is there.
+fn forget_rest(fd: i32) needs { System } {
+    // SO_LINGER of SOL_SOCKET: on, for no time.
+    if std.os.macos() { set_number(fd, 65535, 4224, [1, 0]) }
+}
+
+fn set_number(fd: i32, level: i32, name: i32, value: [i32]) needs { System } {
+    let _ = try { System.setsockopt(fd, level, name, value, (value.len() * 4).to_u32())? } catch { std.os.Errno { .. } => 0i32 }
+}
+
 /// How many bytes there is room for on the disk that has `path`. If nobody knows, there is plenty.
 fn free_room(path: str) -> u64 needs { System } {
     let name = std.bytes.of_str("$path\0")

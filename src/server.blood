@@ -214,6 +214,7 @@ fn Conn.take_file_request(mut c: Conn, seat: Seat, w: Worker, h: Hall, r: Reques
             let to = min_u64(c.inbox.len() - c.taken, r.length) + c.taken
             let early = std.bytes.Bytes.new()
             early.push_bytes(c.inbox.view_range(c.taken, to))
+            if job is .Give { .. } { hold_little(seat.fd) }
             c.parcel = .Some(Parcel { fd: seat.fd, client: client, early: move early, job: move job })
         },
         .Later => c.waiting = true,
