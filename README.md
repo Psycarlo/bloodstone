@@ -7,7 +7,7 @@
 
 By default only members can read, and an event is kept only if a member wrote it or sent it. Strangers don't even get a count. If you want, anyone can read, write, or both. Bloodstone is a single small program written in [Blood](https://github.com/anomalyco/blood), without a database: your events are lines of JSON in a file you can open, copy and take with you.
 
-It answers like the private relay of [Haven](https://github.com/barrydeen/haven) and reads the same settings and backups.
+If you want, it stores your members' pictures and videos, too. It answers like the private relay of [Haven](https://github.com/barrydeen/haven) and reads the same settings and backups.
 
 > [!WARNING]
 > This is an experiment. Blood is pre-alpha, nobody has audited this code, and it has only been tested for short times, on macOS and Linux. Keep backups, and don't make it the only home of data you can't lose.
@@ -66,6 +66,17 @@ nak admin banpubkey --pubkey <hex> --reason "spam" --prompt-sec wss://relay.exam
 
 A ban applies at once, also deletes what is stored, and holds for backups that are imported later. The rules are kept in `rules.json` in the data directory. They aren't part of an export. Once a kind is allowed, all others are refused; to undo that, empty `allowed_kinds` in the file and restart.
 
+### 6. Store files
+
+With `BLOODSTONE_BLOSSOM=true`, Bloodstone is also a [Blossom](https://github.com/hzrd149/blossom) server. Members upload pictures, videos and other files with any client that speaks it, to the address of the relay: `https://relay.example.com`.
+
+> [!CAUTION]
+> Anyone who has the link to a file can open it, on a private relay as well. The link can't be guessed, since the file's SHA-256 is in it.
+
+One file may have up to 110 MB, and all of them 10 GB together. [Both can be changed](.env.example). When it's full, uploads are refused and nothing is deleted.
+
+Whoever uploaded a file can delete it, and the owner can delete any. A ban also deletes the files of whoever is banned, while those of members who are only taken off the list stay.
+
 ### Putting it online
 
 Bloodstone speaks no TLS, so put a proxy in front. With [Caddy](https://caddyserver.com) this is all it takes:
@@ -75,6 +86,8 @@ relay.example.com {
     reverse_proxy 127.0.0.1:3355
 }
 ```
+
+Other proxies may refuse big uploads until they are told not to. For nginx that is `client_max_body_size 110m;`.
 
 Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd.
 
@@ -91,6 +104,8 @@ A private relay lets an address open 9 connections at once and then 3 every 5 mi
 
 Exporting works while the relay runs. Importing needs it stopped, checks every signature, and changes nothing the second time. Names ending in `.jsonl` give plain text instead of a zip.
 
+Files aren't part of an export. To back them up, copy `files.jsonl` from the data directory first, and then the directory `files`. That works while the relay runs, too.
+
 ### Moving from Haven
 
 ```bash
@@ -98,7 +113,14 @@ Exporting works while the relay runs. Importing needs it stopped, checks every s
 ./bloodstone import team.jsonl
 ```
 
-Haven's `.env` works too. The way back is `./haven restore -r private team.jsonl`. Files on Haven's Blossom server stay there, since Bloodstone only keeps events.
+Haven's `.env` works too. The way back is `./haven restore -r private team.jsonl`.
+
+The files on Haven's Blossom server come along like this, where `blossom` is Haven's `BLOSSOM_PATH`:
+
+```bash
+./haven backup -r blossom files.jsonl
+./bloodstone import-files files.jsonl blossom
+```
 
 ## Benchmark
 
@@ -183,7 +205,7 @@ The same requests were sent to Haven's private relay and to Bloodstone and the a
 
 As in Haven, an event that a member signed is accepted from anyone who delivers it, and a member who was taken off the list can still delete what they wrote.
 
-Bloodstone is one relay, where Haven is four with an address each, and it has no web of trust and no Blossom server.
+Bloodstone is one relay, where Haven is four with an address each, and it has no web of trust. Its Blossom server supports BUD-01, 02, 06, 11 and 13, and deleting from BUD-12. It doesn't list files, convert them, or fetch them from other servers.
 
 ## How it works
 
@@ -192,6 +214,8 @@ An event is confirmed, and passed on to others, once it is in the file. If the p
 All indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 notes take about 160 MB of memory and 0.6 seconds to start, or 100 MB with `BLOODSTONE_SEARCH=false`. That suits a team or a community, not an archive of all of Nostr.
 
 Replaced and deleted events are cleared from the file from time to time.
+
+An uploaded file always is on the drive before it is confirmed. It is stored under its SHA-256, and `files.jsonl` has a line about who uploaded it.
 
 ## Development
 
