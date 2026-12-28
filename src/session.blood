@@ -44,13 +44,13 @@ pub linear struct Worker {
     server: u64,
     config: Config,
     keys: Keys,
-    members: Members,
+    standing: Standing,
     pins: Pins,
     secp: SecpContext,
 }
 
 pub fn Worker.close(move w: Worker) needs { std.sys.Fs, Secp } {
-    let Worker { server: _, config: _, keys: _, members: _, pins, secp } = move w
+    let Worker { server: _, config: _, keys: _, standing: _, pins, secp } = move w
     Pins.close(move pins)
     SecpContext.close(move secp)
 }
@@ -187,7 +187,7 @@ fn Session.sight(s: Session, c: Config) -> Sight { if c.is_private() { .All } el
 
 /// Why this client may not read, if so.
 fn Session.reading_problem(s: Session, w: Worker) -> Option<str> {
-    if w.config.public_read || s.is_member(w.members) { return .None }
+    if w.config.public_read || s.is_member(w.standing.members) { return .None }
     .Some(if s.user is .None { "auth-required: you must be authenticated to query this relay" } else { "restricted: you must be whitelisted to query this relay" })
 }
 
@@ -246,19 +246,20 @@ fn Session.stranger_problem(s: Session, w: Worker, e: Event) -> Option<str> {
         return .Some(if s.user is .None { "auth-required: you must be authenticated to post to this relay" } else { "restricted: you must be whitelisted to post to this relay" })
     }
     // Nobody else could read it.
-    if !w.config.public_read && !names_member(e, w.members) { return .Some("restricted: only events that tag a member of this relay") }
+    if !w.config.public_read && !names_member(e, w.standing.members) { return .Some("restricted: only events that tag a member of this relay") }
     .None
 }
 
 /// Why an event is refused, if it is.
 fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> Option<str> needs { std.sys.Clock, Secp } {
+    if w.standing.rules.refusal(e) is .Some(why) { return .Some(why) }
     if !std.bytes.eq(e.true_id(), e.id) { return .Some("invalid: id is computed incorrectly") }
     if !w.secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) { return .Some("invalid: signature is invalid") }
     if e.kind == LOGIN { return .Some("invalid: login events belong in an AUTH message") }
     let member = false
     let own = false
     if s.user is .Some(user) {
-        member = w.members.has(user)
+        member = w.standing.members.has(user)
         own = user == e.author
     }
     if e.is_protected() && !own {
@@ -278,7 +279,7 @@ fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> 
         if member { g.by_key.allows(std.crypto.SipKey.hash24(g.key, user[0..32]), now) } else { g.by_address.allows(s.client, now) }
     }
     if !allowed { return .Some("rate-limited: slow down, please") }
-    let guest = !member && !w.members.has(e.author)
+    let guest = !member && !w.standing.members.has(e.author)
     if guest && w.config.public_write {
         if excess_of(e) is .Some(why) { return .Some(why) }
     }
@@ -386,7 +387,7 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
         push_closed(mut out, id.view_of(), why)
         return
     }
-    let guest = !s.is_member(w.members)
+    let guest = !s.is_member(w.standing.members)
     if guest {
         let allowed = h.gate.with { mut g => g.requests.allows(s.client, now) }
         if !allowed {

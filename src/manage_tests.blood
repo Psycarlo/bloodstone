@@ -1,0 +1,222 @@
+namespace bloodstone
+
+const SITE: str = "https://relay.example.com/private"
+
+/// What `by` sends for "Authorization" to have `body` accepted.
+fn approval(by: u8, kind: u64, time: u64, url: str, method: str, body: str) -> str needs { Secp, Signing } fails { Bad, NoSecp } {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(body))
+    let sum = std.crypto.Sha256.finish(mut h)
+    let e = signed_by(by, kind, time, "[[\"u\",\"$url\"],[\"method\",\"$method\"],[\"payload\",\"${std.enc.hex_str(sum[0..32])}\"]]", "")?
+    sealed_in(e)
+}
+
+fn sealed_in(e: Event) -> str { "Nostr ${std.enc.base64_str(e.line.view_of(), .Standard)}" }
+
+fn order_of(by: u8, body: str) -> str needs { std.sys.Clock, Secp, Signing } fails { Bad, NoSecp } {
+    let sign = approval(by, SIGNED, seconds_now(), SITE, "POST", body)?
+    "POST /private HTTP/1.1\r\nHost: relay.example.com\r\nContent-Type: application/nostr+json+rpc\r\nAuthorization: $sign\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// The status and the body of what the owner gets back.
+fn House.manage(mut x: House, body: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, Signing, System } fails { std.sys.IoError, Halt, Bad, NoSecp } {
+    short_reply(x.ask(order_of(OWNER, body)?)?)
+}
+
+fn short_reply(all: str) -> str {
+    let at = find_bytes(std.bytes.of_str(all), b"\r\n\r\n", 0) ?? return all.clone()
+    if at < 12 { return all.clone() }
+    "${all[9..12]} ${all[at + 4..all.len()]}"
+}
+
+/// What comes of a request at second 1000, apart from what it says.
+fn gate_of(header: str, body: str) -> str needs { Secp, Signing } fails { Bad, NoSecp } {
+    let secp = SecpContext.open()?
+    defer { SecpContext.close(move secp) }
+    let r = stranger(header, std.bytes.of_str(body), test_config()?, 1000, secp)
+    if r is .Some(reply) { "${reply.status} ${reply.body}" } else { "ok" }
+}
+
+test "only the owner manages the relay" {
+    provide { Secp, Signing } {
+        let body = "{\"method\":\"supportedmethods\",\"params\":[]}"
+        assert gate_of(approval(OWNER, SIGNED, 1000, SITE, "POST", body)?, body)? == "ok"
+        assert gate_of(approval(OWNER, SIGNED, 940, "wss://relay.example.com", "POST", body)?.replace("Nostr", "nostr"), body)? == "ok"
+        assert gate_of(approval(OWNER, SIGNED, 1060, "https://Relay.Example.com:443/", "POST", body)?, body)? == "ok"
+        assert gate_of(approval(MEMBER, SIGNED, 1000, SITE, "POST", body)?, body)? == "403 {\"error\":\"only the owner of this relay may do that\"}"
+        let good = approval(OWNER, SIGNED, 1000, SITE, "POST", body)?
+        assert gate_of(good, body.replace("supported", "Supported"))?.starts_with("401 {\"error\":\"the signature is for another request")
+        assert gate_of(approval(OWNER, SIGNED, 939, SITE, "POST", body)?, body)?.contains("too old, or from the future")
+        assert gate_of(approval(OWNER, SIGNED, 1061, SITE, "POST", body)?, body)?.contains("too old, or from the future")
+        assert gate_of(approval(OWNER, LOGIN, 1000, SITE, "POST", body)?, body)?.contains("wrong kind")
+        assert gate_of(approval(OWNER, SIGNED, 1000, SITE, "GET", body)?, body)?.contains("another method")
+        for url in ["https://relay.example.org/private", "http://relay.example.com", "https://relay.example.com.org", "relay.example.com", "", "https://"] {
+            assert gate_of(approval(OWNER, SIGNED, 1000, url, "POST", body)?, body)?.contains("another address than wss://relay.example.com")
+        }
+        // Without the hash of the body, whoever sees one could do anything with it.
+        assert gate_of(sealed_in(signed_by(OWNER, SIGNED, 1000, "[[\"u\",\"$SITE\"],[\"method\",\"POST\"]]", "")?), body)?.contains("another request")
+        let e = signed_by(OWNER, SIGNED, 1000, "[[\"u\",\"$SITE\"],[\"method\",\"POST\"],[\"payload\",\"${hex_of([0u8; 32])}\"]]", "")?
+        assert gate_of(sealed_in(e), body)?.contains("another request")
+        let text = std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(good[6..good.len()]), .Standard)?.view_of())
+        assert gate_of("Nostr ${std.enc.base64_str(std.bytes.of_str(badly_signed(text)), .Standard)}", body)?.contains("the signature is wrong")
+        for header in ["", "Nostr", "Nostr ", "Basic abcd", "Nostr !!!!", "Nostr e30=", "Nostr /w=="] {
+            assert gate_of(header, body)?.starts_with("401 {\"error\":\"the")
+        }
+    }
+}
+
+fn answer(body: str) -> str {
+    match parse_call(std.bytes.of_str(body)) {
+        .Call { .. } => "ok",
+        .No { reply } => "${reply.status} ${reply.body}",
+    }
+}
+
+test "calls that make no sense" {
+    let key = author(1)
+    for name in METHODS {
+        let params = if name.ends_with("kind") { "1" } else if name.ends_with("ip") { "\"192.0.2.1\"" } else if name.ends_with("name") { "\"A relay\"" } else if name.ends_with("icon") { "\"https://example.com/a.png\"" } else { "\"$key\"" }
+        assert answer("{\"method\":\"$name\",\"params\":[$params]}") == "ok"
+    }
+    assert answer("{\"method\":\"listbannedpubkeys\"}") == "ok"
+    assert answer("{\"method\":\"banpubkey\",\"params\":[\"$key\",null]}") == "ok"
+    assert answer("{\"method\":\"stats\",\"params\":[]}") == "200 {\"error\":\"this relay doesn't know this method\"}"
+    assert answer("{\"method\":\"banpubkey\",\"params\":[]}") == "200 {\"error\":\"a public key has 64 digits of lowercase hex\"}"
+    assert answer("{\"method\":\"banevent\",\"params\":[\"${key[1..64]}\"]}").contains("an event id has 64")
+    assert answer("{\"method\":\"allowkind\",\"params\":[65536]}").contains("a kind is a number up to 65535")
+    assert answer("{\"method\":\"blockip\",\"params\":[\"localhost\"]}").contains("not an IP address")
+    assert answer("{\"method\":\"changerelayname\",\"params\":[\"\"]}").contains("a name has 1 to 256 bytes")
+    assert answer("{\"method\":\"changerelayicon\",\"params\":[\"javascript:alert(1)\"]}").contains("an icon is a web address")
+    for body in ["", "[]", "{", "{}", "{\"method\":1}", "{\"method\":\"allowkind\",\"params\":[]}", "{\"method\":\"allowkind\",\"params\":[\"1\"]}", "{\"method\":\"banpubkey\",\"params\":{}}", "{\"method\":\"banpubkey\",\"params\":[1]}"] {
+        assert answer(body).starts_with("400 {\"error\":")
+    }
+}
+
+fn first_two() -> Members { Members.of([[1; 32], [2; 32]]) }
+
+/// For a relay of the first person, where the second one is a member.
+fn now(mut r: Rules, call: Call) -> str {
+    try {
+        r.obey(first_two(), [1; 32], call)?
+        "ok"
+    } catch { Bad { why } => why }
+}
+
+fn list(r: Rules, call: Call) -> str {
+    let all = r.list(first_two(), call) ?? return "nothing"
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+test "what follows from a call" {
+    let listed = first_two()
+    let r = Rules.new()
+    assert now(mut r, .BanKey { key: [1; 32], reason: "" }) == "the owner can't be banned"
+    assert list(r, .AllowedKeys) == "[{\"pubkey\":\"${author(1)}\",\"reason\":\"\"},{\"pubkey\":\"${author(2)}\",\"reason\":\"\"}]"
+    // A ban counts for more than the file, and ends with an allowance.
+    assert now(mut r, .BanKey { key: [2; 32], reason: "why" }) == "ok"
+    assert list(r, .BannedKeys) == "[{\"pubkey\":\"${author(2)}\",\"reason\":\"why\"}]" && !r.members(listed).has([2; 32])
+    assert now(mut r, .AllowKey { key: [2; 32], reason: "" }) == "ok"
+    assert list(r, .BannedKeys) == "[]" && r.members(listed).has([2; 32]) && r.allowed_keys.len() == 0
+    assert now(mut r, .UnallowKey { key: [2; 32] }).contains("in the relay's settings")
+    assert now(mut r, .AllowKey { key: [3; 32], reason: "friend" }) == "ok" && list(r, .AllowedKeys).ends_with("\"reason\":\"friend\"}]")
+    assert now(mut r, .BanKey { key: [3; 32], reason: "" }) == "ok" && now(mut r, .UnbanKey { key: [3; 32] }) == "ok"
+    assert !r.members(listed).has([3; 32])
+    // Kinds: first only one isn't taken, then only one is.
+    assert now(mut r, .DenyKind { kind: 7 }) == "ok" && list(r, .DeniedKinds) == "[7]" && list(r, .AllowedKinds) == "[]"
+    assert now(mut r, .AllowKind { kind: 7 }) == "ok" && list(r, .DeniedKinds) == "[]" && list(r, .AllowedKinds) == "[]"
+    assert now(mut r, .AllowKind { kind: 1 }) == "ok" && now(mut r, .AllowKind { kind: 1 }) == "ok" && list(r, .AllowedKinds) == "[1]"
+    assert now(mut r, .DenyKind { kind: 1 }) == "ok" && list(r, .DeniedKinds) == "[1]" && list(r, .AllowedKinds) == "[]"
+    // What isn't there can be taken back all the same.
+    for call in [Call.UnbanKey { key: [9; 32] }, Call.UnbanEvent { id: [9; 32] }, Call.Unblock { ip: "192.0.2.1" }, Call.UnallowKey { key: [9; 32] }] {
+        assert now(mut r, call) == "ok"
+    }
+}
+
+test "the owner manages a running relay" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(open_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let a = x.welcome(OWNER)?
+        defer { Guest.leave(move a) }
+        let b = x.welcome(MEMBER)?
+        defer { Guest.leave(move b) }
+        let (owner, member) = (hex_of(key_of(OWNER)?), hex_of(key_of(MEMBER)?))
+        assert x.manage("{\"method\":\"supportedmethods\",\"params\":[]}")?.starts_with("200 {\"result\":[\"supportedmethods\",\"banpubkey\",")
+        // Only the owner may, and only with a signature.
+        assert short_reply(x.ask(order_of(MEMBER, "{\"method\":\"listbannedpubkeys\"}")?)?).starts_with("403 ")
+        assert short_reply(x.ask("POST / HTTP/1.1\r\nHost: a\r\nContent-Type: application/nostr+json+rpc\r\nContent-Length: 2\r\n\r\n{}")?).starts_with("401 ")
+        assert short_reply(x.ask(order_of(OWNER, "{}")?.replace("/private HTTP", "/chat HTTP"))?).starts_with("404 ")
+        assert x.manage("{\"method\":\"banpubkey\",\"params\":[\"$owner\"]}")? == "200 {\"error\":\"the owner can't be banned\"}"
+        // One event goes, and doesn't come back.
+        let (first, second) = (signed_by(MEMBER, 1, 5, "[]", "first")?, signed_by(MEMBER, 1, 6, "[]", "second")?)
+        for e in [first.clone(), second.clone()] { assert x.say(mut b, "[\"EVENT\",${wire(e)}]", 1)? == "true" }
+        assert x.say(mut a, "[\"EVENT\",${wire(signed_by(OWNER, 1, 4, "[]", "mine")?)}]", 1)? == "true"
+        assert x.manage("{\"method\":\"banevent\",\"params\":[\"${hex_of(first.id)}\",\"rude\"]}")? == "200 {\"result\":true}"
+        assert x.say(mut b, r#"["REQ","all",{}]"#, 3)? == "all second, all mine, EOSE all"
+        assert x.say(mut b, "[\"EVENT\",${wire(first)}]", 1)? == "false blocked: this event is banned from this relay"
+        assert x.manage("{\"method\":\"listbannedevents\",\"params\":[]}")? == "200 {\"result\":[{\"id\":\"${hex_of(first.id)}\",\"reason\":\"rude\"}]}"
+        // Nor does their author, who hears no more of anything.
+        assert x.manage("{\"method\":\"banpubkey\",\"params\":[\"$member\",\"spam\"]}")? == "200 {\"result\":true}"
+        assert x.hear(mut b, 1)? == "CLOSED all $NOT_TO_READ"
+        assert x.say(mut b, "[\"EVENT\",${wire(second)}]", 1)? == "false blocked: the author is banned from this relay"
+        assert x.say(mut a, "[\"EVENT\",${wire(second)}]", 1)? == "false blocked: the author is banned from this relay"
+        assert x.say(mut a, r#"["REQ","all",{}]"#, 2)? == "all mine, EOSE all"
+        assert look("/d")?.0.len() == 1 && read_rules("/d")?.banned_keys.contains(member)
+        assert x.manage("{\"method\":\"unbanpubkey\",\"params\":[\"$member\"]}")? == "200 {\"result\":true}"
+        assert x.say(mut b, "[\"EVENT\",${wire(second)}]", 1)? == "true"
+        assert x.hear(mut a, 1)? == "all second"
+        // Somebody new may come in, and some kinds not.
+        assert x.manage("{\"method\":\"allowpubkey\",\"params\":[\"${hex_of(key_of(9)?)}\",\"friend\"]}")? == "200 {\"result\":true}"
+        let c = x.welcome(9)?
+        defer { Guest.leave(move c) }
+        assert x.say(mut c, r#"["COUNT","n",{}]"#, 1)? == "COUNT n {count:2}"
+        assert x.manage("{\"method\":\"disallowkind\",\"params\":[7]}")? == "200 {\"result\":true}"
+        assert x.say(mut c, "[\"EVENT\",${wire(signed_by(9, 7, 5, "[]", "+")?)}]", 1)? == "false blocked: this relay takes no events of kind 7"
+        // Some clients send their last before they listen.
+        let e = x.guest()?
+        defer { Guest.leave(move e) }
+        x.send(mut e, std.bytes.of_str(order_of(OWNER, "{\"method\":\"listdisallowedkinds\"}")?))?
+        std.sys.Net.shutdown_write(e.fd)?
+        for _i in 0..4000 {
+            e.read()
+            if e.over { break }
+            x.round()?
+        }
+        assert short_reply(std.text.from_utf8_lossy(e.got.view_of())) == "200 {\"result\":[7]}"
+        // The relay's new name.
+        assert x.manage("{\"method\":\"changerelayname\",\"params\":[\"Our \\\"place\\\"\"]}")? == "200 {\"result\":true}"
+        assert x.ask("GET / HTTP/1.1\r\nHost: a\r\nAccept: application/nostr+json\r\n\r\n")?.contains("{\"name\":\"Our \\\"place\\\"\",")
+        // Whoever is blocked is shown out, and doesn't get in again. The owner can still end it.
+        assert x.manage("{\"method\":\"blockip\",\"params\":[\"127.0.0.1\"]}")? == "200 {\"result\":true}"
+        assert x.hear(mut b, 1)? == "close 1008" && x.hear(mut c, 1)? == "close 1008"
+        assert x.ask(KNOCK)?.starts_with("HTTP/1.1 403 ")
+        assert x.manage("{\"method\":\"listblockedips\",\"params\":[]}")? == "200 {\"result\":[{\"ip\":\"127.0.0.1\",\"reason\":\"\"}]}"
+        assert x.manage("{\"method\":\"unblockip\",\"params\":[\"127.0.0.1\"]}")? == "200 {\"result\":true}"
+        let d = x.guest()?
+        defer { Guest.leave(move d) }
+        assert x.knock(mut d, KNOCK)?.starts_with("HTTP/1.1 101 ")
+    }
+}
+
+test "an event that was let in before a ban" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, MEMBER)? == "true"
+        // The writer gets it after the ban, from a thread that didn't know.
+        assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .BanKey { key: key_of(MEMBER)?, reason: "" })
+        r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 5, "[]", "late")?)}]")
+        r.settle()?
+        assert r.heard(0) == "false blocked: the author is banned from this relay"
+        assert r.h.inboxes[0].with { b => b.replies.len() == 1 && b.replies[0].seat.fd == 5 && b.replies[0].reply.status == 200 }
+        // And before it, together with one that comes after.
+        assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .UnbanKey { key: key_of(MEMBER)? })
+        r.settle()?
+        r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 6, "[]", "early")?)}]")
+        assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .BanKey { key: key_of(MEMBER)?, reason: "" })
+        r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 7, "[]", "late")?)}]")
+        r.settle()?
+        assert r.heard(0) == "true, false blocked: the author is banned from this relay"
+        assert r.h.shelf.with { s => s.book.live } == 0
+    }
+}

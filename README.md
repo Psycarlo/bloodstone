@@ -55,6 +55,16 @@ As soon as one of them is on, direct messages are shown only to those they are f
 > [!CAUTION]
 > `BLOODSTONE_PUBLIC_READ` opens everything that is already stored, except direct messages, and nobody can take back what others have copied.
 
+### 5. Manage it while it runs
+
+The owner can ban and allow people, events and kinds, block addresses and rename the relay with any client that speaks NIP-86, for example [nak](https://github.com/fiatjaf/nak):
+
+```bash
+nak admin banpubkey --pubkey <hex> --reason "spam" --prompt-sec wss://relay.example.com
+```
+
+A ban applies at once, also deletes what is stored, and holds for backups that are imported later. The rules are kept in `rules.json` in the data directory. They aren't part of an export.
+
 ### Putting it online
 
 Bloodstone speaks no TLS, so put a proxy in front. With [Caddy](https://caddyserver.com) this is all it takes:
@@ -122,7 +132,7 @@ None of the three waits until the drive itself has an event, so a power cut can 
 
 ## Compatibility
 
-Supported: NIP-01, 09, 11, 40, 42, 45 and 70.
+Supported: NIP-01, 09, 11, 40, 42, 45, 70 and 86.
 
 The same requests were sent to Haven's private relay and to Bloodstone and the answers compared. What differs is meant to:
 

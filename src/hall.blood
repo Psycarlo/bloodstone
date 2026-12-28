@@ -18,6 +18,16 @@ pub struct Seat { server: u64, fd: i32, serial: u64 }
 /// An event for the writer.
 pub struct Order { seat: Seat, event: Event, facts: Facts }
 
+/// What the writer does.
+pub enum Task {
+    Save { order: Order }
+    /// What the owner wants, over a connection that waits for the answer.
+    Manage { seat: Seat, call: Call }
+}
+
+/// The answer to a call.
+pub struct Answered { seat: Seat, reply: Reply }
+
 /// What the sender of an event gets to hear.
 pub struct Done { seat: Seat, id: [u8; 32], accepted: bool, message: str }
 
@@ -30,8 +40,20 @@ pub struct Inbox {
     news: Vec<News>,
     /// How many subscriptions the thread has. Without any it gets no news.
     listeners: u64,
-    /// Who the members are from now on, if that has changed.
-    members: Option<Members>,
+    /// Who may do what from now on, if that has changed.
+    standing: Option<Standing>,
+    replies: Vec<Answered>,
+}
+
+/// Who may do what: the members in the settings, and what the owner decided since.
+pub struct Policy { listed: Members, rules: Rules }
+
+/// What a server thread has to know of it.
+pub struct Standing {
+    members: Members,
+    rules: Rules,
+    /// The numbers of the clients that may not connect.
+    blocked: Set<u64>,
 }
 
 /// Wakes a server thread that waits for its connections.
@@ -56,25 +78,31 @@ pub struct Hall {
     /// Only for the thread that writes.
     writer: std.sync.Mutex<Writer>,
     gate: std.sync.Mutex<Gate>,
+    owner: [u8; 32],
+    /// Only the writer changes the rules.
+    policy: std.sync.Mutex<Policy>,
     /// Whether answers and news have to wait until the event is safe from a loss of power.
     waits: bool,
-    orders: std.sync.Channel<Order>,
-    /// How many bytes of events are in `orders`.
+    tasks: std.sync.Channel<Task>,
+    /// How many bytes of events are in `tasks`.
     waiting: std.sync.Atomic<u64>,
     /// One for each server thread.
     inboxes: Vec<std.sync.Mutex<Inbox>>,
     ears: std.sync.Mutex<Vec<Ear>>,
 }
 
-pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, servers: u64, waits: bool) -> Hall {
+/// For a relay with the settings `c`. `listed` are the members in them.
+pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, c: Config, listed: Members, rules: Rules) -> Hall {
     let inboxes: Vec<std.sync.Mutex<Inbox>> = []
-    for _i in 0..servers { inboxes.push(std.sync.Mutex.new(Inbox { done: [], news: [], listeners: 0, members: .None })) }
+    for _i in 0..c.threads { inboxes.push(std.sync.Mutex.new(Inbox { done: [], news: [], listeners: 0, standing: .None, replies: [] })) }
     Hall {
         shelf: std.sync.Mutex.new(move shelf),
         writer: std.sync.Mutex.new(move writer),
         gate: std.sync.Mutex.new(move gate),
-        waits: waits,
-        orders: std.sync.Channel.new(0),
+        owner: c.owner,
+        policy: std.sync.Mutex.new(Policy { listed: listed.clone(), rules: rules.clone() }),
+        waits: c.waits,
+        tasks: std.sync.Channel.new(0),
         waiting: std.sync.Atomic.new(0),
         inboxes: move inboxes,
         ears: std.sync.Mutex.new([]),
@@ -82,11 +110,12 @@ pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, servers
 }
 
 pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
-    let Hall { shelf, writer, gate, waits: _, orders, waiting, inboxes, ears } = move h
+    let Hall { shelf, writer, gate, owner: _, policy, waits: _, tasks, waiting, inboxes, ears } = move h
     Shelf.close(std.sync.Mutex.into_inner(move shelf))
     Writer.close(std.sync.Mutex.into_inner(move writer))
     let _ = std.sync.Mutex.into_inner(move gate)
-    std.sync.Channel.close_drain(move orders) { move _o => () }
+    let _ = std.sync.Mutex.into_inner(move policy)
+    std.sync.Channel.close_drain(move tasks) { move _t => () }
     let _ = std.sync.Atomic.into_inner(move waiting)
     for inbox in move inboxes { let _ = std.sync.Mutex.into_inner(move inbox) }
     for ear in move std.sync.Mutex.into_inner(move ears) {
@@ -104,11 +133,40 @@ fn Hall.wake(h: Hall, server: u64) {
     }
 }
 
-/// Tells every server thread who the members are.
-pub fn Hall.announce(h: Hall, members: Members) {
+fn Hall.standing_of(h: Hall, p: Policy) -> Standing {
+    let blocked: Set<u64> = Set.new()
+    let key = h.gate.with { g => g.key }
+    for text in p.rules.blocked.keys_view() {
+        let ip = std.sys.IpAddr.parse(text) ?? continue
+        blocked.insert(number_of_client(ip, key))
+    }
+    Standing { members: p.rules.members(p.listed), rules: p.rules.clone(), blocked: move blocked }
+}
+
+pub fn Hall.standing(h: Hall) -> Standing { h.policy.with { p => h.standing_of(p) } }
+
+/// Tells every server thread what follows from the policy. Its lock is held until all know, so
+/// that nobody is left with an older one.
+fn Hall.announce(h: Hall, p: Policy) {
+    let standing = h.standing_of(p)
     for i in 0..h.inboxes.len() {
-        h.inboxes[i].with { mut b => b.members = .Some(members.clone()) }
+        h.inboxes[i].with { mut b => b.standing = .Some(standing.clone()) }
         h.wake(i)
+    }
+}
+
+/// The members in the settings have changed.
+pub fn Hall.set_listed(h: Hall, members: Members) {
+    h.policy.with { mut p =>
+        p.listed = members.clone()
+        h.announce(p)
+    }
+}
+
+fn Hall.set_rules(h: Hall, rules: Rules) {
+    h.policy.with { mut p =>
+        p.rules = rules.clone()
+        h.announce(p)
     }
 }
 
@@ -119,7 +177,7 @@ fn Hall.order(h: Hall, move o: Order) -> bool {
         h.waiting.fetch_sub(size, .Relaxed)
         return false
     }
-    match std.sync.Channel.try_send(h.orders, move o) {
+    match std.sync.Channel.try_send(h.tasks, .Save { order: move o }) {
         .Ok(_) => true,
         .Err(_) => {
             h.waiting.fetch_sub(size, .Relaxed)
@@ -128,16 +186,29 @@ fn Hall.order(h: Hall, move o: Order) -> bool {
     }
 }
 
+/// Hands a call of the owner to the writer.
+fn Hall.manage(h: Hall, seat: Seat, move call: Call) -> bool {
+    std.sync.Channel.try_send(h.tasks, .Manage { seat: seat, call: move call }) is .Ok(_)
+}
+
 /// Saves some events and tells everybody who should know.
 fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let news: Vec<News> = []
     let done: Vec<Vec<Done>> = [[] for _i in 0..h.inboxes.len()]
+    // A server thread may not have heard of a ban yet when it let an event through.
+    let refusals: Vec<Option<str>> = h.policy.with { p => [p.rules.refusal(o.event) for o in orders] }
+    let n: u64 = 0
     for o in move orders {
         let Order { seat, event, facts } = move o
         h.waiting.fetch_sub(event.line.len(), .Relaxed)
         let accepted = true
         let message = ""
-        if is_ephemeral(event.kind) {
+        let refusal = std.mem.replace(mut refusals[n], .None)
+        n = n + 1
+        if refusal is .Some(why) {
+            accepted = false
+            message = why.clone()
+        } else if is_ephemeral(event.kind) {
             news.push(News { number: .None, line: event.line.clone(), facts: facts })
         } else {
             try {
@@ -207,16 +278,30 @@ fn tidy(h: Hall, mut w: Writer, mut last: Tidied, now: u64) needs { std.sys.Fs, 
     }
 }
 
-/// Waits up to `wait` nanoseconds for orders, and carries out those that are there. False when the
-/// channel is closed.
-fn take_orders(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+/// Does what the owner wants, and answers.
+fn manage(h: Hall, mut w: Writer, seat: Seat, call: Call) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let reply = carry_out(h, mut w, call)?
+    h.inboxes[seat.server].with { mut b => b.replies.push(Answered { seat: seat, reply: move reply }) }
+    h.wake(seat.server)
+}
+
+/// Waits up to `wait` nanoseconds for tasks, and does those that are there, in their order. False
+/// when the channel is closed.
+fn take_tasks(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let batch: Vec<Order> = []
-    let first = std.sync.Channel.recv_timeout(h.orders, wait)
+    let first = std.sync.Channel.recv_timeout(h.tasks, wait)
     if first is .Err(.Closed) { return false }
-    if move first is .Ok(o) { batch.push(move o) }
-    while batch.len() > 0 && batch.len() < BATCH {
-        let .Ok(o) = std.sync.Channel.try_recv(h.orders) else { break }
-        batch.push(move o)
+    let next: Option<Task> = if move first is .Ok(t) { .Some(move t) } else { .None }
+    while move next is .Some(t) {
+        match move t {
+            .Save { order } => batch.push(move order),
+            .Manage { seat, call } => {
+                if batch.len() > 0 { save_all(h, mut w, std.mem.replace(mut batch, []))? }
+                manage(h, mut w, seat, call)?
+            },
+        }
+        if batch.len() == BATCH { break }
+        next = if std.sync.Channel.try_recv(h.tasks) is .Ok(t) { .Some(move t) } else { .None }
     }
     if batch.len() > 0 { save_all(h, mut w, move batch)? }
     true
@@ -227,7 +312,7 @@ pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std
     let looked = std.sys.Clock.now()
     let now = looked
     let tidied = Tidied { at: looked, failed: false }
-    while take_orders(h, mut w, looked + NS - now)? {
+    while take_tasks(h, mut w, looked + NS - now)? {
         now = std.sys.Clock.now()
         if now < looked + NS { continue }
         looked = now

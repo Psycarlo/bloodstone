@@ -1,0 +1,83 @@
+namespace bloodstone
+
+/// Rules with some of everything, also what JSON has to escape.
+fn some_rules() -> Rules {
+    let r = Rules.new()
+    r.banned_keys.insert(author(1), "spam \"and\" more\n")
+    r.banned_keys.insert(author(2), "")
+    r.banned_events.insert(author(3), "é")
+    r.allowed_keys.insert(author(4), "a friend")
+    r.allowed_kinds = [0, 1, 65535]
+    r.denied_kinds = [7]
+    r.blocked.insert("192.0.2.1", "")
+    r.blocked.insert("2001:db8::1", "again")
+    r.name = .Some("A \\ relay")
+    r.description = .Some("")
+    r
+}
+
+fn text_of(r: Rules) -> str { std.text.from_utf8_lossy(r.text().view_of()) }
+
+fn flaw_of(text: str) -> str {
+    try {
+        let _ = parse_rules(std.bytes.of_str(text))?
+        "fine"
+    } catch { Bad { why } => why }
+}
+
+test "rules are the same after a restart" {
+    for r in [Rules.new(), some_rules()] {
+        let again = parse_rules(r.text().view_of())?
+        assert text_of(again) == text_of(r)
+    }
+    let r = parse_rules(some_rules().text().view_of())?
+    assert r.banned_keys.get_cloned(author(1)) == .Some("spam \"and\" more\n") && r.banned_keys.len() == 2
+    assert r.name == .Some("A \\ relay") && r.description == .Some("") && r.icon is .None
+    // As somebody would write it by hand.
+    let hand = parse_rules(std.bytes.of_str("{\"denied_kinds\":[4,4],\"banned_keys\":[{\"pubkey\":\"${author(5)}\"}],\"blocked_addresses\":[{\"ip\":\"2001:DB8:0::1\"}]}"))?
+    assert hand.denied_kinds == [4] && hand.banned_keys.contains(author(5)) && hand.blocked.contains("2001:db8::1")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        assert text_of(read_rules("/d")?) == text_of(Rules.new())
+        write_rules("/d", some_rules())?
+        assert text_of(read_rules("/d")?) == text_of(some_rules())
+    }
+}
+
+test "damaged rules are no rules" {
+    assert flaw_of("{}") == "fine"
+    assert flaw_of("{\"banned\":[]}") == "\"banned\" is unknown"
+    assert flaw_of("{\"banned_keys\":[{\"pubkey\":\"abc\"}]}") == "abc doesn't have 64 digits of lowercase hex"
+    assert flaw_of("{\"blocked_addresses\":[{\"ip\":\"1.2.3\"}]}") == "1.2.3 is not an IP address"
+    assert flaw_of("{\"allowed_kinds\":[65536]}") == "there is no kind 65536"
+    let whole = text_of(some_rules())
+    // Cut off anywhere, they aren't taken for fewer rules.
+    for i in 0..whole.len() - 2 {
+        if whole.is_char_boundary(i) { assert flaw_of(whole[0..i].clone()) != "fine" }
+    }
+    for text in ["", "[]", "{} {}", "{\"banned_keys\":{}}", "{\"banned_keys\":[{\"id\":\"${author(1)}\"}]}", "{\"denied_kinds\":[-1]}", "{\"denied_kinds\":[\"1\"]}", "{\"name\":null}"] {
+        assert flaw_of(text) != "fine"
+    }
+}
+
+test "what the rules let in" {
+    let note = made(1, 1, 5, "[]", "note")?
+    let r = Rules.new()
+    assert r.refusal(note) is .None
+    r.denied_kinds = [1]
+    assert r.refusal(note) == .Some("blocked: this relay takes no events of kind 1")
+    r.denied_kinds = []
+    r.allowed_kinds = [0]
+    assert r.refusal(note) == .Some("blocked: this relay takes no events of kind 1")
+    r.allowed_kinds = [0, 1]
+    assert r.refusal(note) is .None
+    r.banned_events.insert(hex_of(note.id), "")
+    assert r.refusal(note) == .Some("blocked: this event is banned from this relay")
+    r.banned_keys.insert(author(1), "")
+    assert r.refusal(note) == .Some("blocked: the author is banned from this relay")
+    let r = Rules.new()
+    r.banned_keys.insert(author(1), "")
+    r.allowed_keys.insert(author(3), "")
+    let members = r.members(Members.of([[1; 32], [2; 32]]))
+    assert members.keys.len() == 2 && !members.has([1; 32]) && members.has([2; 32]) && members.has([3; 32])
+}

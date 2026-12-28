@@ -72,8 +72,8 @@ fn Room.open(c: Config, clients: u64) -> Room needs { std.sys.Fs, std.tasks.Task
     errdefer { SecpContext.close(move secp) }
     std.sys.Fs.make_dir_all("/d")?
     let (shelf, writer, _) = open_shelf("/d", test_keys())?
-    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1, c.waits)
-    let w = Worker { server: 0, config: c.clone(), keys: test_keys(), members: members, pins: Pins.new(), secp: move secp }
+    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), c, members, Rules.new())
+    let w = Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp }
     Room {
         w: move w,
         h: move h,
@@ -91,7 +91,7 @@ fn Room.close(move r: Room) needs { std.sys.Fs, Secp } {
 /// Has the writer write, and everybody get what is for them. A client's `fd` is its place.
 fn Room.settle(mut r: Room) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } fails { Halt } {
     loop {
-        r.h.writer.with { mut w => take_orders(r.h, mut w, 0)? }
+        r.h.writer.with { mut w => take_tasks(r.h, mut w, 0)? }
         let (done, news) = r.h.inboxes[0].with { mut b => (std.mem.replace(mut b.done, []), std.mem.replace(mut b.news, [])) }
         for d in done {
             let who = d.seat.fd.to_u64()
@@ -284,7 +284,7 @@ test "anyone may read" {
         assert r.log_in(3, MEMBER)? == "true"
         assert r.say(3, r#"["REQ","b",{"kinds":[4,1059]}]"#)? == "b wrapped, EOSE b"
         // Whoever isn't a member anymore may go on reading.
-        r.w.members = Members.of([key_of(OWNER)?])
+        r.w.standing.members = Members.of([key_of(OWNER)?])
         r.recheck(1)
         assert r.heard(1) == ""
         assert r.publish(0, signed_by(OWNER, 1, 6, "[]", "still")?)? == "true, a still"
@@ -539,13 +539,13 @@ test "members come and go" {
         defer { Room.close(move r) }
         assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true"
         assert r.say(1, r#"["REQ","a",{}]"#)? == "EOSE a" && r.say(1, r#"["REQ","b",{"kinds":[7]}]"#)? == "EOSE b"
-        r.w.members = Members.of([key_of(OWNER)?])
+        r.w.standing.members = Members.of([key_of(OWNER)?])
         r.recheck(1)
         assert r.heard(1) == "CLOSED a $NOT_TO_READ, CLOSED b $NOT_TO_READ"
         assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "not for all")?)? == "true"
         assert r.heard(1) == ""
         assert r.publish(1, signed_by(MEMBER, 1, 5, "[]", "still here")?)? == "false $NOT_TO_POST"
-        r.w.members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
+        r.w.standing.members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
         assert r.say(1, r#"["REQ","a",{}]"#)? == "a not for all, EOSE a"
     }
 }
@@ -558,7 +558,7 @@ test "what is new comes once, and after what is stored" {
         assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "one")?)? == "true"
         // Saved before the question is answered, though the news of it comes later.
         r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", "two")?)}]")
-        r.h.writer.with { mut w => take_orders(r.h, mut w, 0)? }
+        r.h.writer.with { mut w => take_tasks(r.h, mut w, 0)? }
         r.tell(1, r#"["REQ","a",{"kinds":[1]},{"since":1}]"#)
         // And one that is saved while the answer is on its way.
         r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 4, "[]", "three")?)}]")

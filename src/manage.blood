@@ -1,0 +1,311 @@
+// Managing the relay while it runs (NIP-86): small requests over HTTP, each signed by the owner
+// (NIP-98). Nobody else may do that. The server threads check who asks for what; the writer
+// does it, so that no event comes in between.
+namespace bloodstone
+
+const RPC: str = "application/nostr+json+rpc"
+
+/// The kind of event that signs an HTTP request, and how far its time may be off, in seconds.
+const SIGNED: u64 = 27235
+const SIGNED_WINDOW: u64 = 60
+
+/// How long the texts may be that the owner gives the relay, in bytes.
+const MAX_NAME: u64 = 256
+const MAX_DESCRIPTION: u64 = 4096
+const MAX_ICON: u64 = 2048
+
+const METHODS: [str; 21] = [
+    "supportedmethods",
+    "banpubkey",
+    "unbanpubkey",
+    "listbannedpubkeys",
+    "allowpubkey",
+    "unallowpubkey",
+    "listallowedpubkeys",
+    "banevent",
+    "unbanevent",
+    "allowevent",
+    "listbannedevents",
+    "allowkind",
+    "disallowkind",
+    "listallowedkinds",
+    "listdisallowedkinds",
+    "blockip",
+    "unblockip",
+    "listblockedips",
+    "changerelayname",
+    "changerelaydescription",
+    "changerelayicon",
+]
+
+/// What the owner wants.
+pub enum Call {
+    Methods
+    BanKey { key: [u8; 32], reason: str }
+    UnbanKey { key: [u8; 32] }
+    BannedKeys
+    AllowKey { key: [u8; 32], reason: str }
+    UnallowKey { key: [u8; 32] }
+    AllowedKeys
+    BanEvent { id: [u8; 32], reason: str }
+    UnbanEvent { id: [u8; 32] }
+    BannedEvents
+    AllowKind { kind: u64 }
+    DenyKind { kind: u64 }
+    AllowedKinds
+    DeniedKinds
+    Block { ip: str, reason: str }
+    Unblock { ip: str }
+    Blocked
+    Name { text: str }
+    Description { text: str }
+    Icon { text: str }
+}
+
+/// The text at place `n` of the parameters, or nothing when there is none.
+fn text_at(params: std.json.Cursor, n: u64) -> str fails { std.json.Bad } {
+    let c = params
+    let i: u64 = 0
+    while c.next_elem()? is .Some(v) {
+        if i == n { return if v.kind()? == .Null { "" } else { v.as_str()? } }
+        i = i + 1
+    }
+    ""
+}
+
+fn id_at(params: std.json.Cursor, what: str) -> [u8; 32] fails { std.json.Bad, Bad } {
+    hex_id(std.bytes.of_str(text_at(params, 0)?)) ?? fail Bad { why: "$what has 64 digits of lowercase hex" }
+}
+
+fn kind_at(params: std.json.Cursor) -> u64 fails { std.json.Bad, Bad } {
+    let kind = params.index(0)?.as_u64()?
+    if kind > MAX_KIND { fail Bad { why: "a kind is a number up to $MAX_KIND" } }
+    kind
+}
+
+fn ip_at(params: std.json.Cursor) -> str fails { std.json.Bad, Bad } {
+    let ip = std.sys.IpAddr.parse(text_at(params, 0)?) ?? fail Bad { why: "not an IP address" }
+    ip.text()
+}
+
+/// Reads what a call says, apart from whether it can be done.
+fn call_of(method: str, params: std.json.Cursor) -> Call fails { std.json.Bad, Bad } {
+    if method == "supportedmethods" { return .Methods }
+    if method == "banpubkey" { return .BanKey { key: id_at(params, "a public key")?, reason: text_at(params, 1)? } }
+    if method == "unbanpubkey" { return .UnbanKey { key: id_at(params, "a public key")? } }
+    if method == "listbannedpubkeys" { return .BannedKeys }
+    if method == "allowpubkey" { return .AllowKey { key: id_at(params, "a public key")?, reason: text_at(params, 1)? } }
+    if method == "unallowpubkey" { return .UnallowKey { key: id_at(params, "a public key")? } }
+    if method == "listallowedpubkeys" { return .AllowedKeys }
+    if method == "banevent" { return .BanEvent { id: id_at(params, "an event id")?, reason: text_at(params, 1)? } }
+    if method == "unbanevent" || method == "allowevent" { return .UnbanEvent { id: id_at(params, "an event id")? } }
+    if method == "listbannedevents" { return .BannedEvents }
+    if method == "allowkind" { return .AllowKind { kind: kind_at(params)? } }
+    if method == "disallowkind" { return .DenyKind { kind: kind_at(params)? } }
+    if method == "listallowedkinds" { return .AllowedKinds }
+    if method == "listdisallowedkinds" { return .DeniedKinds }
+    if method == "blockip" { return .Block { ip: ip_at(params)?, reason: text_at(params, 1)? } }
+    if method == "unblockip" { return .Unblock { ip: ip_at(params)? } }
+    if method == "listblockedips" { return .Blocked }
+    if method == "changerelayname" {
+        let text = text_at(params, 0)?
+        if text.len() == 0 || text.len() > MAX_NAME { fail Bad { why: "a name has 1 to $MAX_NAME bytes" } }
+        return .Name { text: text }
+    }
+    if method == "changerelaydescription" {
+        let text = text_at(params, 0)?
+        if text.len() > MAX_DESCRIPTION { fail Bad { why: "a description has up to $MAX_DESCRIPTION bytes" } }
+        return .Description { text: text }
+    }
+    if method == "changerelayicon" {
+        let text = text_at(params, 0)?
+        if text.len() > MAX_ICON || text != "" && !text.starts_with("https://") && !text.starts_with("http://") {
+            fail Bad { why: "an icon is a web address of up to $MAX_ICON bytes, or nothing" }
+        }
+        return .Icon { text: text }
+    }
+    fail Bad { why: "this relay doesn't know this method" }
+}
+
+fn rpc(status: u32, move body: str) -> Reply { Reply { status: status, kind: RPC, body: body } }
+
+fn rpc_error(status: u32, why: str) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    push_json(mut out, why)
+    out.push_byte('}')
+    rpc(status, std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// What came of reading a request.
+enum Asked {
+    Call { call: Call }
+    /// It can't be done, and this is the answer.
+    No { reply: Reply }
+}
+
+/// Reads the body of a request, like `{"method":"banpubkey","params":["…","spam"]}`.
+fn parse_call(body: [u8]) -> Asked {
+    try {
+        std.bytes.validate_utf8(body)?
+        let c = std.json.Cursor.new(body)
+        let method = c.field("method")?.as_str()?
+        let params = c.get_field("params")? ?? std.json.Cursor.new(b"[]")
+        .Call { call: call_of(method, params)? }
+    } catch {
+        Bad { why } => .No { reply: rpc_error(200, why) },
+        std.Malformed { .. } => .No { reply: rpc_error(400, "not UTF-8") },
+        err => .No { reply: rpc_error(400, err.format_in(body)) },
+    }
+}
+
+/// The address of a websocket for that of a web page on the same host.
+fn as_relay(url: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if url.len > 8 && is_word(url[0..8], "https://") {
+        out.push_str("wss://")
+        out.push_bytes(url[8..url.len])
+    } else if url.len > 7 && is_word(url[0..7], "http://") {
+        out.push_str("ws://")
+        out.push_bytes(url[7..url.len])
+    } else {
+        out.push_bytes(url)
+    }
+    out
+}
+
+/// Whether the event has a tag like `["method","POST"]`.
+fn Event.says(e: Event, name: str, value: [u8]) -> bool {
+    let .Some(tag) = e.find_tag(name) else { return false }
+    std.bytes.eq(cut(e.tags_text(), tag.value), value)
+}
+
+/// Why the owner didn't sign this request, if that is so: `header` is what it has for
+/// "Authorization", and `now` the time in seconds.
+fn stranger(header: str, body: [u8], c: Config, now: u64, secp: SecpContext) -> Option<Reply> needs { Secp } {
+    let raw = std.bytes.of_str(header)
+    if raw.len() < 6 || !is_word(raw[0..6], "nostr ") { return .Some(rpc_error(401, "the owner has to sign this (NIP-98)")) }
+    let text = std.enc.base64_decode_vec(trimmed(raw[6..raw.len()]), .Standard) ?? return .Some(rpc_error(401, "the signature isn't in base64"))
+    let e = try {
+        std.bytes.validate_utf8(text.view_of())?
+        parse_event(text.view_of())?
+    } catch { _ => return .Some(rpc_error(401, "the signature isn't an event")) }
+    if e.kind != SIGNED { return .Some(rpc_error(401, "the signature has the wrong kind")) }
+    if !std.bytes.eq(e.author, c.owner) { return .Some(rpc_error(403, "only the owner of this relay may do that")) }
+    if e.time + SIGNED_WINDOW < now || now + SIGNED_WINDOW < e.time { return .Some(rpc_error(401, "the signature is too old, or from the future")) }
+    if !e.says("method", b"POST") { return .Some(rpc_error(401, "the signature is for another method")) }
+    let right = false
+    if e.find_tag("u") is .Some(tag) {
+        right = same_origin(as_relay(cut(e.tags_text(), tag.value)).view_of(), std.bytes.of_str(c.url))
+    }
+    if !right { return .Some(rpc_error(401, "the signature is for another address than ${c.url}")) }
+    let h = std.crypto.Sha256.new()
+    h.update(body)
+    let sum = std.crypto.Sha256.finish(mut h)
+    if !e.says("payload", std.bytes.of_str(std.enc.hex_str(sum[0..32]))) { return .Some(rpc_error(401, "the signature is for another request")) }
+    if !std.bytes.eq(e.true_id(), e.id) || !secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) {
+        return .Some(rpc_error(401, "the signature is wrong"))
+    }
+    .None
+}
+
+fn without(all: Vec<u64>, kind: u64) -> Vec<u64> { [k for k in all if k != kind] }
+
+/// Changes the rules as a call wants it. `listed` are the members in the file, which only the file
+/// can change.
+fn Rules.obey(mut r: Rules, listed: Members, owner: [u8; 32], call: Call) fails { Bad } {
+    match call {
+        .BanKey { key, reason } => {
+            if std.bytes.eq(key, owner) { fail Bad { why: "the owner can't be banned" } }
+            r.allowed_keys.shift_remove(std.enc.hex_32(key))
+            r.banned_keys.insert(std.enc.hex_32(key), reason.clone())
+        },
+        .UnbanKey { key } => { let _ = r.banned_keys.shift_remove(std.enc.hex_32(key)) },
+        .AllowKey { key, reason } => {
+            r.banned_keys.shift_remove(std.enc.hex_32(key))
+            if !listed.has(key) { r.allowed_keys.insert(std.enc.hex_32(key), reason.clone()) }
+        },
+        .UnallowKey { key } => {
+            if listed.has(key) { fail Bad { why: "this member is in the relay's settings, and has to be removed there" } }
+            let _ = r.allowed_keys.shift_remove(std.enc.hex_32(key))
+        },
+        .BanEvent { id, reason } => { r.banned_events.insert(std.enc.hex_32(id), reason.clone()) },
+        .UnbanEvent { id } => { let _ = r.banned_events.shift_remove(std.enc.hex_32(id)) },
+        // The first allowed kind excludes all that aren't, unless it is only no longer denied.
+        .AllowKind { kind } => {
+            let denied = r.denied_kinds.contains(kind)
+            r.denied_kinds = without(r.denied_kinds, kind)
+            if !r.allowed_kinds.contains(kind) && (!denied || r.allowed_kinds.len() > 0) { r.allowed_kinds.push(kind) }
+        },
+        .DenyKind { kind } => {
+            r.allowed_kinds = without(r.allowed_kinds, kind)
+            if !r.denied_kinds.contains(kind) { r.denied_kinds.push(kind) }
+        },
+        .Block { ip, reason } => { r.blocked.insert(ip.clone(), reason.clone()) },
+        .Unblock { ip } => { let _ = r.blocked.shift_remove(ip) },
+        .Name { text } => r.name = .Some(text.clone()),
+        .Description { text } => r.description = .Some(text.clone()),
+        .Icon { text } => r.icon = .Some(text.clone()),
+        _ => (),
+    }
+}
+
+/// The answer to a call that changes nothing, as JSON.
+fn Rules.list(r: Rules, listed: Members, call: Call) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    match call {
+        .Methods => {
+            for i in 0..METHODS.len {
+                out.push_str(if i == 0 { "[" } else { "," })
+                push_json(mut out, METHODS[i])
+            }
+            out.push_byte(']')
+        },
+        .BannedKeys => push_reasons(mut out, "pubkey", r.banned_keys, ""),
+        .AllowedKeys => {
+            let all: Map<str, str> = Map.new()
+            for key in r.members(listed).keys {
+                let text = std.enc.hex_32(key)
+                let reason = r.allowed_keys.get_cloned(text) ?? ""
+                all.insert(text, reason)
+            }
+            push_reasons(mut out, "pubkey", all, "")
+        },
+        .BannedEvents => push_reasons(mut out, "id", r.banned_events, ""),
+        .AllowedKinds => push_kinds(mut out, r.allowed_kinds),
+        .DeniedKinds => push_kinds(mut out, r.denied_kinds),
+        .Blocked => push_reasons(mut out, "ip", r.blocked, ""),
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// Does what the owner wants, and gives the answer. A ban also removes what is stored already.
+fn carry_out(h: Hall, mut w: Writer, call: Call) -> Reply needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let (listed, rules) = h.policy.with { p => (p.listed.clone(), p.rules.clone()) }
+    if rules.list(listed, call) is .Some(all) { return rpc(200, "{\"result\":${std.text.from_utf8_lossy(all.view_of())}}") }
+    try { rules.obey(listed, h.owner, call)? } catch { Bad { why } => return rpc_error(200, why) }
+    try { write_rules(w.dir, rules)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("can't save the rules: ${kind.message()} ($path)")
+            return rpc_error(500, "could not save that, so nothing has changed")
+        }
+    }
+    h.set_rules(rules)
+    let gone: Option<Marker> = match call {
+        .BanKey { key, .. } => .Some(.Author { key: key }),
+        .BanEvent { id, .. } => .Some(.Event { id: id }),
+        _ => .None,
+    }
+    if gone is .Some(m) {
+        try { w.remove(h.shelf, m)? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("can't remove banned events: ${kind.message()} ($path)")
+                return rpc_error(500, "banned, but what is stored could not be removed; try again")
+            },
+            _ => ?,
+        }
+        w.sync()?
+    }
+    rpc(200, "{\"result\":true}")
+}

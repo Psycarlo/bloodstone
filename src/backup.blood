@@ -92,7 +92,7 @@ fn import_problem(e: Event, secp: SecpContext) -> Option<str> needs { Secp } {
 
 /// Saves the events in the lines of `raw`. Those that can't be are reported, and the others
 /// imported all the same.
-fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, secp: SecpContext, now: u64) -> Imported needs { std.sys.Fs, std.sys.Stdio, Secp } fails { std.sys.IoError, Halt } {
+fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, rules: Rules, secp: SecpContext, now: u64) -> Imported needs { std.sys.Fs, std.sys.Stdio, Secp } fails { std.sys.IoError, Halt } {
     let sum = Imported { new: 0, skipped: 0, refused: 0 }
     let at: u64 = 0
     let n: u64 = 0
@@ -121,6 +121,8 @@ fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, secp: Se
             if (e.expires() ?? now + 1) <= now {
                 // Nothing is wrong with it, it was just in the backup for too long.
                 if problem is .None { sum.skipped = sum.skipped + 1 }
+            } else if problem is .None && rules.refusal(e) is .Some(_) {
+                sum.skipped = sum.skipped + 1
             } else if problem is .None {
                 match w.save(state, e)? {
                     .New { .. } => sum.new = sum.new + 1,
@@ -157,11 +159,12 @@ fn lines_in_zip(raw: [u8], path: str) -> Vec<u8> needs { std.sys.Stdio } fails {
 
 /// Adds the events in a backup to those in `dir`, whose relay must not be running. Gives whether
 /// there was nothing wrong with any of them.
-pub fn import_from(dir: str, path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, Secp } fails { std.sys.IoError, Refused, Halt, NoSecp, std.os.Errno } {
+pub fn import_from(dir: str, path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, Secp } fails { std.sys.IoError, Bad, Refused, Halt, NoSecp, std.os.Errno } {
     let raw = std.sys.Fs.read(path)?
     if raw.len() > 3 && raw[0] == 'P' && raw[1] == 'K' { raw = lines_in_zip(raw, path)? }
     let lock = lock_dir(dir)?
     defer { std.sys.Fs.Lock.release(move lock) }
+    let rules = read_rules(dir)?
     let secp = SecpContext.open()?
     defer { SecpContext.close(move secp) }
     let (shelf, w, loaded) = open_shelf(dir, Keys.random()?)?
@@ -169,7 +172,7 @@ pub fn import_from(dir: str, path: str) -> bool needs { std.sys.Fs, std.tasks.Ta
     defer { Shelf.close(std.sync.Mutex.into_inner(move state)) }
     defer { Writer.close(move w) }
     report_loaded(dir, loaded)
-    let sum = import_lines(raw, state, mut w, secp, seconds_now())?
-    std.sys.Stdio.eprintln("imported ${sum.new} events, skipped ${sum.skipped} that are here already, were deleted or have expired, refused ${sum.refused}")
+    let sum = import_lines(raw, state, mut w, rules, secp, seconds_now())?
+    std.sys.Stdio.eprintln("imported ${sum.new} events, skipped ${sum.skipped} that are here already, were deleted, are banned or have expired, refused ${sum.refused}")
     sum.refused == 0
 }

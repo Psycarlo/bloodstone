@@ -1,0 +1,195 @@
+// What the owner decided while the relay was running (NIP-86): who and what is banned, which kinds
+// of events are taken, and what the relay calls itself. It is kept in `rules.json`, next to the
+// events.
+namespace bloodstone
+
+/// Keys and ids are in hex. They and addresses come with a reason, which can be empty, in the order
+/// they were added.
+pub struct Rules {
+    banned_keys: Map<str, str>,
+    banned_events: Map<str, str>,
+    /// Members besides those in the file.
+    allowed_keys: Map<str, str>,
+    /// If there are any, no others are taken.
+    allowed_kinds: Vec<u64>,
+    denied_kinds: Vec<u64>,
+    blocked: Map<str, str>,
+    /// In place of what the settings say.
+    name: Option<str>,
+    description: Option<str>,
+    icon: Option<str>,
+}
+
+pub fn Rules.new() -> Rules {
+    Rules {
+        banned_keys: Map.new(),
+        banned_events: Map.new(),
+        allowed_keys: Map.new(),
+        allowed_kinds: [],
+        denied_kinds: [],
+        blocked: Map.new(),
+        name: .None,
+        description: .None,
+        icon: .None,
+    }
+}
+
+/// Most relays ban nobody, so that comes first.
+fn has_id(all: Map<str, str>, id: [u8; 32]) -> bool { all.len() > 0 && all.contains(std.enc.hex_32(id)) }
+
+/// Why an event isn't taken, whoever sends it.
+pub fn Rules.refusal(r: Rules, e: Event) -> Option<str> {
+    if has_id(r.banned_keys, e.author) { return .Some("blocked: the author is banned from this relay") }
+    if has_id(r.banned_events, e.id) { return .Some("blocked: this event is banned from this relay") }
+    if r.denied_kinds.contains(e.kind) || r.allowed_kinds.len() > 0 && !r.allowed_kinds.contains(e.kind) {
+        return .Some("blocked: this relay takes no events of kind ${e.kind}")
+    }
+    .None
+}
+
+/// Those in the file and those the owner added, without the banned ones.
+pub fn Rules.members(r: Rules, listed: Members) -> Members {
+    let keys: Vec<[u8; 32]> = []
+    for key in listed.keys {
+        if !has_id(r.banned_keys, key) { keys.push(key) }
+    }
+    for text in r.allowed_keys.keys_view() {
+        let key = hex_id(std.bytes.of_str(text)) ?? continue
+        if !has_id(r.banned_keys, key) { keys.push(key) }
+    }
+    Members.of(move keys)
+}
+
+/// Appends a list like `[{"pubkey":"…","reason":"…"}]`, where `name` is what the keys of the map
+/// are, with `gap` before each entry.
+fn push_reasons(mut out: std.bytes.Bytes, name: str, all: Map<str, str>, gap: str) {
+    out.push_byte('[')
+    let first = true
+    all.for_each { key, reason =>
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("$gap{\"$name\":")
+        push_json(mut out, key)
+        out.push_str(",\"reason\":")
+        push_json(mut out, reason)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+fn push_kinds(mut out: std.bytes.Bytes, all: Vec<u64>) {
+    out.push_byte('[')
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("${all[i]}")
+    }
+    out.push_byte(']')
+}
+
+/// The rules as they are in the file.
+pub fn Rules.text(r: Rules) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let gap = "\n    "
+    out.push_str("{\n  \"banned_keys\": ")
+    push_reasons(mut out, "pubkey", r.banned_keys, gap)
+    out.push_str(",\n  \"banned_events\": ")
+    push_reasons(mut out, "id", r.banned_events, gap)
+    out.push_str(",\n  \"allowed_keys\": ")
+    push_reasons(mut out, "pubkey", r.allowed_keys, gap)
+    out.push_str(",\n  \"allowed_kinds\": ")
+    push_kinds(mut out, r.allowed_kinds)
+    out.push_str(",\n  \"denied_kinds\": ")
+    push_kinds(mut out, r.denied_kinds)
+    out.push_str(",\n  \"blocked_addresses\": ")
+    push_reasons(mut out, "ip", r.blocked, gap)
+    for (key, value) in [("name", r.name.clone()), ("description", r.description.clone()), ("icon", r.icon.clone())] {
+        let .Some(text) = value else { continue }
+        out.push_str(",\n  \"$key\": ")
+        push_json(mut out, text)
+    }
+    out.push_str("\n}\n")
+    out
+}
+
+fn read_reasons(list: std.json.Cursor, name: str) -> Map<str, str> fails { Bad, std.json.Bad } {
+    let all: Map<str, str> = Map.new()
+    let c = list
+    while c.next_elem()? is .Some(entry) {
+        let key = entry.field(name)?.as_str()?
+        if name == "ip" {
+            key = (std.sys.IpAddr.parse(key) ?? fail Bad { why: "$key is not an IP address" }).text()
+        } else if hex_id(std.bytes.of_str(key)) is .None {
+            fail Bad { why: "$key doesn't have 64 digits of lowercase hex" }
+        }
+        all.insert(key, entry.str_or("reason", "")?)
+    }
+    all
+}
+
+fn read_kinds(list: std.json.Cursor) -> Vec<u64> fails { Bad, std.json.Bad } {
+    let all: Vec<u64> = []
+    let c = list
+    while c.next_elem()? is .Some(entry) {
+        let kind = entry.as_u64()?
+        if kind > MAX_KIND { fail Bad { why: "there is no kind $kind" } }
+        if !all.contains(kind) { all.push(kind) }
+    }
+    all
+}
+
+const MAX_KIND: u64 = 65535
+
+/// Reads what `Rules.text` wrote. What isn't understood is an error: a rule that is left out
+/// without a word would let somebody in.
+pub fn parse_rules(raw: [u8]) -> Rules fails { Bad } {
+    let r = Rules.new()
+    try {
+        std.bytes.validate_utf8(raw)?
+        let c = std.json.Cursor.new(raw)
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if key == "banned_keys" {
+                r.banned_keys = read_reasons(f.value, "pubkey")?
+            } else if key == "banned_events" {
+                r.banned_events = read_reasons(f.value, "id")?
+            } else if key == "allowed_keys" {
+                r.allowed_keys = read_reasons(f.value, "pubkey")?
+            } else if key == "allowed_kinds" {
+                r.allowed_kinds = read_kinds(f.value)?
+            } else if key == "denied_kinds" {
+                r.denied_kinds = read_kinds(f.value)?
+            } else if key == "blocked_addresses" {
+                r.blocked = read_reasons(f.value, "ip")?
+            } else if key == "name" {
+                r.name = .Some(f.value.as_str()?)
+            } else if key == "description" {
+                r.description = .Some(f.value.as_str()?)
+            } else if key == "icon" {
+                r.icon = .Some(f.value.as_str()?)
+            } else {
+                fail Bad { why: "\"$key\" is unknown" }
+            }
+        }
+        if !c.at_end() { fail Bad { why: "there is something after the end" } }
+    } catch {
+        Bad { why } => fail Bad { why: why },
+        std.Malformed { .. } => fail Bad { why: "not UTF-8" },
+        err => fail Bad { why: err.format_in(raw) },
+    }
+    r
+}
+
+fn rules_path(dir: str) -> str { "$dir/rules.json" }
+
+/// The rules in `dir`. Without the file there are none.
+pub fn read_rules(dir: str) -> Rules needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let path = rules_path(dir)
+    if !std.sys.Fs.exists(path)? { return Rules.new() }
+    let raw = std.sys.Fs.read(path)?
+    try { parse_rules(raw)? } catch { Bad { why } => fail Bad { why: "$path: $why" } }
+}
+
+/// Puts the rules in the place of those in `dir`. After that they outlast a loss of power.
+fn write_rules(dir: str, r: Rules) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(rules_path(dir), r.text().view_of(), .Stable)?
+}

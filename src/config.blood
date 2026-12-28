@@ -248,19 +248,20 @@ pub fn Config.access(c: Config) -> str {
 fn push_json(mut out: std.bytes.Bytes, text: str) { push_quoted(mut out, std.bytes.of_str(text)) }
 
 /// What the relay says about itself (NIP-11).
-pub fn Config.info(c: Config) -> str {
+pub fn Config.info(c: Config, r: Rules) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"name\":")
-    push_json(mut out, c.name)
+    push_json(mut out, r.name ?? c.name)
     out.push_str(",\"description\":")
-    push_json(mut out, c.description)
-    if c.icon != "" {
+    push_json(mut out, r.description ?? c.description)
+    let icon = r.icon ?? c.icon
+    if icon != "" {
         out.push_str(",\"icon\":")
-        push_json(mut out, c.icon)
+        push_json(mut out, icon)
     }
     out.push_str(",\"pubkey\":\"")
     push_hex(mut out, c.contact[0..32])
-    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID")
+    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70,86],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID")
     // What a stranger may do, if there is anything: members may do more.
     out.push_str(",\"max_subscriptions\":${if c.public_read { GUEST_SUBS } else { MAX_SUBS }}")
     if c.public_read { out.push_str(",\"max_limit\":$GUEST_LIMIT") }

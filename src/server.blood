@@ -65,6 +65,8 @@ struct Conn {
     drained: bool,
     /// The client sends nothing more.
     ended: bool,
+    /// The writer has a request of this client, and will answer it.
+    waiting: bool,
     watch: Watch,
 }
 
@@ -87,6 +89,7 @@ fn Conn.new(serial: u64, now: u64) -> Conn {
         last: false,
         drained: false,
         ended: false,
+        waiting: false,
         watch: .Nothing,
     }
 }
@@ -95,7 +98,7 @@ fn Conn.new(serial: u64, now: u64) -> Conn {
 fn Conn.is_late(c: Conn, now: u64) -> bool {
     if c.stuck > 0 && now > c.stuck + STUCK_TIME * NS { return true }
     if c.drained { return now > c.since + GOODBYE_TIME * NS }
-    if !c.web { return now > c.since + REQUEST_TIME * NS && c.stuck == 0 }
+    if !c.web { return now > c.since + REQUEST_TIME * NS && c.stuck == 0 && !c.waiting }
     c.asked > 0 && now > c.asked + QUIET_TIME * NS
 }
 
@@ -164,16 +167,29 @@ fn Conn.write_out(mut c: Conn, fd: i32, now: u64) -> Step needs { std.sys.Net } 
 /// What a page or the description says, for those who don't come for a websocket.
 fn Worker.reply_to(w: Worker, r: Request) -> Reply {
     if r.method == "OPTIONS" { return Reply { status: 204, kind: "text/plain; charset=utf-8", body: "" } }
-    if r.method != "GET" && r.method != "HEAD" { return plain(405, "Only GET, HEAD and OPTIONS work here") }
+    if r.method != "GET" && r.method != "HEAD" { return plain(405, "Only GET, HEAD and OPTIONS work here, and POST to manage the relay (NIP-86)") }
     if r.path == "/health" { return plain(200, "ok") }
     if r.path != "/" && r.path != "/private" { return plain(404, "There is nothing here") }
-    if r.wants_info { return Reply { status: 200, kind: "application/nostr+json", body: w.config.info() } }
+    if r.wants_info { return Reply { status: 200, kind: "application/nostr+json", body: w.config.info(w.standing.rules) } }
     let path = if r.path == "/" { "" } else { r.path }
-    plain(200, "${w.config.name}\n\nThis is a nostr relay. ${w.config.access()} Its address is ${w.config.url}$path")
+    plain(200, "${w.standing.rules.name ?? w.config.name}\n\nThis is a nostr relay. ${w.config.access()} Its address is ${w.config.url}$path")
+}
+
+/// Hands a request to manage the relay to the writer, if it is the owner's. Otherwise, gives the
+/// answer.
+fn Worker.hand_over(w: Worker, h: Hall, seat: Seat, r: Request, body: [u8]) -> Option<Reply> needs { std.sys.Clock, Secp } {
+    if r.path != "/" && r.path != "/private" { return .Some(plain(404, "There is no relay here")) }
+    let problem = stranger(r.authorization, body, w.config, seconds_now(), w.secp)
+    if problem is .Some(_) { return problem }
+    match parse_call(body) {
+        .No { reply } => .Some(reply),
+        .Call { call } => if h.manage(seat, call) { .None } else { .Some(plain(503, "The relay is stopping")) },
+    }
 }
 
 /// Deals with the request. False when it isn't all there.
-fn Conn.take_request(mut c: Conn, fd: i32, w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Random, System } {
+fn Conn.take_request(mut c: Conn, seat: Seat, w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Random, std.sys.Clock, Secp, System } {
+    if c.waiting { return false }
     match parse_request(c.inbox.view_range(c.taken, c.inbox.len())) {
         .Partial => return false,
         .Broken { status, message } => {
@@ -182,8 +198,16 @@ fn Conn.take_request(mut c: Conn, fd: i32, w: Worker, h: Hall, now: u64) -> bool
         },
         .Whole { request, used } => {
             c.taken = c.taken + used
-            if request.upgrade {
-                let refusal = c.open_websocket(fd, w, h, request, now)
+            if request.rpc {
+                let answer = w.hand_over(h, seat, request, c.inbox.view_range(c.taken - request.length, c.taken))
+                if answer is .Some(r) {
+                    c.last = true
+                    push_reply(mut c.outbox, r, false)
+                } else {
+                    c.waiting = true
+                }
+            } else if request.upgrade {
+                let refusal = c.open_websocket(seat.fd, w, h, request, now)
                 if refusal is .Some(r) {
                     c.last = true
                     push_reply(mut c.outbox, r, false)
@@ -208,6 +232,7 @@ fn Conn.open_websocket(mut c: Conn, fd: i32, w: Worker, h: Hall, r: Request, now
         let number = number_of_client(ip, g.key)
         (number, g.connections.allows(number, now))
     }
+    if w.standing.blocked.contains(client) { return .Some(plain(403, "Your address is blocked")) }
     if !allowed { return .Some(plain(429, "Too many connections, try again later")) }
     let seed = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { .. } => return .Some(plain(503, "The system gives no random numbers")) }
     let challenge = std.bytes.Bytes.new()
@@ -273,7 +298,7 @@ fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool ne
         let over = steps == TURN || steps > 0 && std.sys.Clock.now() > start + TURN_NS
         let did = false
         if !c.last && !over {
-            did = if c.web { c.converse(seat, mut w, h, now) } else { c.take_request(fd, w, h, now) }
+            did = if c.web { c.converse(seat, mut w, h, now) } else { c.take_request(seat, w, h, now) }
             steps = steps + 1
             if did && !c.last && c.outbox.len() < FLUSH { continue }
         }
@@ -298,7 +323,7 @@ fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool ne
             return true
         }
         // A client that has sent its last gets what it asked for.
-        if !did { return !c.ended || c.session.is_busy() }
+        if !did { return !c.ended || c.waiting || c.session.is_busy() }
     }
     true
 }
@@ -476,11 +501,28 @@ fn Lounge.make_room(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mut
     }
 }
 
+/// Hangs up on those whose address is blocked by now.
+fn Lounge.show_out(mut g: Lounge, mut poll: std.sys.Poller, w: Worker, h: Hall) needs { std.sys.Net, std.sys.Poll } {
+    if w.standing.blocked.len() == 0 { return }
+    let due: Vec<i32> = []
+    for fd in g.conns.keys_view() {
+        if g.conns.get_view(fd) is .Some(c) {
+            if c.web && !c.last && w.standing.blocked.contains(c.session.client) { due.push(fd) }
+        }
+    }
+    for fd in due {
+        let .Some(c) = g.take(fd) else { continue }
+        c.hang_up(1008, h.inboxes[w.server])
+        c.more = true
+        g.put(mut poll, h.inboxes[w.server], fd, move c, true)
+    }
+}
+
 /// Deals with what the writer and others left for this thread. What the clients get to hear of it
 /// goes out in the next round.
 fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: Hall) needs { std.sys.Net, std.sys.Poll } {
-    let (done, news, members) = h.inboxes[w.server].with { mut b =>
-        (std.mem.replace(mut b.done, []), std.mem.replace(mut b.news, []), std.mem.replace(mut b.members, .None))
+    let (done, news, standing, replies) = h.inboxes[w.server].with { mut b =>
+        (std.mem.replace(mut b.done, []), std.mem.replace(mut b.news, []), std.mem.replace(mut b.standing, .None), std.mem.replace(mut b.replies, []))
     }
     for d in done {
         let .Some(c) = g.take(d.seat.fd) else { continue }
@@ -492,8 +534,21 @@ fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: 
         }
         g.put(mut poll, h.inboxes[w.server], d.seat.fd, move c, true)
     }
-    if members is .Some(m) { w.members = m.clone() }
-    if news.len() == 0 && members is .None { return }
+    for a in replies {
+        let .Some(c) = g.take(a.seat.fd) else { continue }
+        if c.serial == a.seat.serial {
+            push_reply(mut c.outbox, a.reply, false)
+            c.waiting = false
+            c.last = true
+            c.more = true
+        }
+        g.put(mut poll, h.inboxes[w.server], a.seat.fd, move c, true)
+    }
+    if standing is .Some(s) {
+        w.standing = s.clone()
+        g.show_out(mut poll, w, h)
+    }
+    if news.len() == 0 && standing is .None { return }
     let listening: Vec<i32> = []
     for fd in g.conns.keys_view() {
         if g.conns.get_view(fd) is .Some(c) {
@@ -502,7 +557,7 @@ fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: 
     }
     for fd in listening {
         let .Some(c) = g.take(fd) else { continue }
-        if members is .Some(_) { c.session.check_access(w, h.inboxes[w.server], mut c.outbox) }
+        if standing is .Some(_) { c.session.check_access(w, h.inboxes[w.server], mut c.outbox) }
         for i in 0..news.len() { c.session.tell(w.config, news[i], mut c.outbox) }
         if c.outbox.len() > 0 { c.more = true }
         g.put(mut poll, h.inboxes[w.server], fd, move c, true)
@@ -574,7 +629,7 @@ fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64
             g.put(mut d.poll, h.inboxes[w.server], fd, move c, open)
         }
     }
-    g.make_room(mut d.poll, h.inboxes[w.server], w.members)
+    g.make_room(mut d.poll, h.inboxes[w.server], w.standing.members)
     if now <= d.swept + NS { return }
     d.swept = now
     // The first time round, there may be something from before the ear was there.

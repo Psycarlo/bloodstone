@@ -310,6 +310,17 @@ pub fn Book.expire(mut b: Book, slot: u32, e: Event) {
     b.slots[slot.to_u64()].state = .Spent
 }
 
+/// Up to `most` of the events by `author`.
+pub fn Book.written_by(b: Book, author: [u8; 32], most: u64) -> Vec<u32> {
+    let slots: Vec<u32> = []
+    let r = b.tree.range(b.keys.author(author), 0, MAX_NUMBER)
+    while slots.len() < most {
+        let e = b.tree.next(mut r) ?? break
+        slots.push(e.slot)
+    }
+    slots
+}
+
 /// Up to `most` events that expired by `now`.
 pub fn Book.expired(b: Book, now: u64, most: u64) -> Vec<u32> {
     let slots: Vec<u32> = []
