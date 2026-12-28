@@ -26,6 +26,13 @@ fn Filter.size(f: Filter) -> u64 {
     n
 }
 
+/// How many values of tags the filter names.
+fn Filter.tag_values(f: Filter) -> u64 {
+    let n: u64 = 0
+    for i in 0..f.tags.len() { n = n + f.tags[i].len() }
+    n
+}
+
 fn Keys.id(k: Keys, id: [u8]) -> Key {
     let text: [u8; 33] = [0; 33]
     text[0] = 'i'

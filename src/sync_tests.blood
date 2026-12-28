@@ -340,5 +340,30 @@ test "strangers' syncs" {
         assert r.say(1, r#"["NEG-MSG","n","61"]"#)? == "NEG-ERR n rate-limited: slow down, please"
         assert r.say(1, r#"["NEG-OPEN","n",{},"61"]"#)? == "NEG-ERR n rate-limited: slow down, please"
         assert r.people[1].syncs.len() == 31
+        // As many values of tags as in any other question.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000000000 })
+        let long = joined(["\"x$i\"" for i in 0..GUEST_VALUES + 1], ",")
+        assert r.say(1, "[\"NEG-OPEN\",\"n\",{\"#t\":[$long]},\"61\"]")? == "NEG-ERR n invalid: more than 2000 values of tags"
+        assert r.say(0, "[\"NEG-OPEN\",\"n\",{\"#t\":[$long]},\"61\"]")? == "NEG-MSG n 61"
+    }
+}
+
+test "a member with big syncs becomes a stranger" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        let r = Room.open(c, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, MEMBER)? == "true"
+        assert r.publish(0, signed_by(MEMBER, 1, 5, "[]", "note")?)? == "true"
+        let id = std.bytes.Bytes.new()
+        id.push_str("\"big\"")
+        r.people[0].syncs.push(Sync { id: id, items: [Item { time: i, id: [0; 32] } for i in 0..GUEST_ITEMS + 1], used: std.sys.Clock.now() })
+        assert r.say(0, r#"["NEG-OPEN","n",{},"61"]"#)? == "NEG-MSG n 61"
+        r.w.standing.members = Members.of([key_of(OWNER)?])
+        r.recheck(0)
+        assert r.say(0, r#"["NEG-OPEN","m",{},"61"]"#)? == "NEG-ERR m blocked: this query is too big 100000"
+        assert r.say(0, r#"["NEG-CLOSE","big"]"#)? == ""
+        assert r.say(0, r#"["NEG-OPEN","m",{},"61"]"#)? == "NEG-MSG m 61"
     }
 }

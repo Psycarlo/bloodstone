@@ -18,6 +18,7 @@ const GUEST_LIMIT: u64 = 1000
 
 /// How many values of tags their filters may name together: each new event is compared with all.
 const GUEST_VALUES: u64 = 2000
+const TOO_MANY_VALUES: str = "invalid: more than 2000 values of tags"
 
 /// How long an event of theirs may be, in bytes, and how far in the future, in seconds.
 const GUEST_EVENT: u64 = 131072
@@ -414,11 +415,9 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
     }
     if guest {
         let values: u64 = 0
-        for i in 0..filters.len() {
-            for t in 0..filters[i].tags.len() { values = values + filters[i].tags[t].len() }
-        }
+        for i in 0..filters.len() { values = values + filters[i].tag_values() }
         if values > GUEST_VALUES {
-            push_closed(mut out, id.view_of(), "invalid: more than $GUEST_VALUES values of tags")
+            push_closed(mut out, id.view_of(), TOO_MANY_VALUES)
             return
         }
     }

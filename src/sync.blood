@@ -342,6 +342,10 @@ fn Session.open_sync(mut s: Session, w: Worker, h: Hall, move id: std.bytes.Byte
         take_string(raw, mut from, mut first)?
         need_mark(raw, mut from, ']', "a message is a JSON list")?
         need_end(raw, mut from)?
+        if guest && f.tag_values() > GUEST_VALUES {
+            push_sync_error(mut out, id.view_of(), TOO_MANY_VALUES, .None)
+            return
+        }
         let sight = s.sight(w.config)
         if sight is .Nothing && f.names_sealed() {
             s.push_challenge(mut out)
@@ -351,14 +355,16 @@ fn Session.open_sync(mut s: Session, w: Worker, h: Hall, move id: std.bytes.Byte
         let room = if guest { GUEST_ITEMS } else { MAX_ITEMS }
         let used: u64 = 0
         for i in 0..s.syncs.len() { used = used + s.syncs[i].items.len() }
+        // Somebody who is no longer a member can have more open than strangers may.
+        let left = if used < room { room - used } else { 0 }
         let effort = Effort.new(if guest { GUEST_EFFORT } else { MAX_NUMBER })
-        let items = h.shelf.with { x => x.book.items(f, sight, min_u64(f.limit ?? MAX_NUMBER, room - used + 1), mut effort) }
+        let items = h.shelf.with { x => x.book.items(f, sight, min_u64(f.limit ?? MAX_NUMBER, left + 1), mut effort) }
         if guest { h.charge(s.client, effort.spent) }
         if effort.is_over() {
             push_sync_error(mut out, id.view_of(), TOO_MUCH, .None)
             return
         }
-        if items.len() > room - used {
+        if items.len() > left {
             push_sync_error(mut out, id.view_of(), "blocked: this query is too big", .Some(room))
             return
         }
