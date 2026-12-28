@@ -37,8 +37,13 @@ test "files from Haven" {
             assert !moved("$bad${memory_line("four", 1, "")}")?
             assert look_below()?.0 == ["four 1", "one 1", "one 2", "three 1"]
         }
+        // One that can't be read doesn't keep out the others either.
+        std.sys.Fs.make_dir_all("/h/blossom/${sum_for("five").text()}")?
+        std.sys.Fs.write("/h/blossom/${sum_for("six").text()}", b"six")?
+        assert !moved("${memory_line("five", 1, "")}${memory_line("six", 1, "")}")?
+        assert look_below()?.0 == ["four 1", "one 1", "one 2", "six 1", "three 1"]
         // Haven's files stay where they are.
-        assert std.sys.Fs.list("/h/blossom")?.len() == 3
+        assert std.sys.Fs.list("/h/blossom")?.len() == 5
     }
 }
 
@@ -61,6 +66,6 @@ test "damaged lines from Haven" (seed: u64) {
         let raw = line.clone()
         for _ in 0..1 + roll(mut state, 3) { raw[roll(mut state, raw.len())] = roll(mut state, 256).to_u8() }
         let m = try { memory_of(raw[0..roll(mut state, raw.len()) + 1])? } catch { Bad { .. } => continue }
-        assert m.kind.len() > 0
+        assert clean_type(m.kind) == m.kind
     }
 }

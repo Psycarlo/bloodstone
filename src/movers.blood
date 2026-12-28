@@ -74,7 +74,7 @@ fn unload(mut k: Keeper, state: std.sync.Mutex<Cellar>, mut load: Vec<Arrival>) 
 
 /// Copies the files that the lines of `raw` are about from `folder` to `dir`. Those that can't be
 /// are reported, and the others copied all the same.
-fn move_files(raw: [u8], folder: str, dir: str, state: std.sync.Mutex<Cellar>, mut k: Keeper, rules: Rules) -> Imported needs { std.sys.Fs, std.sys.Stdio, System } fails { std.sys.IoError, Refused } {
+fn move_files(raw: [u8], folder: str, dir: str, state: std.sync.Mutex<Cellar>, mut k: Keeper, rules: Rules) -> Imported needs { std.sys.Fs, std.sys.Stdio, System } fails { Refused } {
     let sum = Imported { new: 0, skipped: 0, refused: 0 }
     let load: Vec<Arrival> = []
     let at: u64 = 0
@@ -111,6 +111,10 @@ fn move_files(raw: [u8], folder: str, dir: str, state: std.sync.Mutex<Cellar>, m
             ""
         } catch {
             Bad { why } => why,
+            std.sys.IoError { kind, path: _ } => {
+                std.sys.Fs.remove(part_path(dir, n)) ?? ()
+                "the file can't be copied: ${kind.message()}"
+            },
             _ => ?,
         }
         if problem != "" {
