@@ -6,6 +6,9 @@ const HELP: str = "Bloodstone, a nostr relay for a team, private unless you open
   bloodstone                run the relay
   bloodstone export FILE    write all events to FILE, ending in .jsonl or .zip
   bloodstone import FILE    add the events in FILE, while the relay is stopped
+  bloodstone import-files FILE DIR
+                            add the files in DIR that FILE lists, both from Haven, while the
+                            relay is stopped
   bloodstone version        show the version
 
 Settings come from the environment and from .env in the current directory.
@@ -183,6 +186,8 @@ pub fn main() -> u8 {
                 0
             } else if command == "import" && args.len() == 2 {
                 if import_from(dir_setting(file), args[1])? { 0 } else { 1 }
+            } else if command == "import-files" && args.len() == 3 {
+                if import_files_from(dir_setting(file), args[1], args[2])? { 0 } else { 1 }
             } else if command == "version" || command == "--version" {
                 std.sys.Stdio.write_out("bloodstone $VERSION\n") ?? ()
                 0
