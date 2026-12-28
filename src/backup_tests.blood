@@ -3,7 +3,7 @@ namespace bloodstone
 /// A relay's file, and what it takes to put events into it.
 linear struct Vault { shelf: std.sync.Mutex<Shelf>, w: Writer, secp: SecpContext }
 
-fn Vault.open(dir: str) -> Vault needs { std.sys.Fs, Secp } fails { std.sys.IoError, NoSecp } {
+fn Vault.open(dir: str) -> Vault needs { std.sys.Fs, std.tasks.Tasks, Secp } fails { std.sys.IoError, NoSecp } {
     std.sys.Fs.make_dir_all(dir)?
     let secp = SecpContext.open()?
     errdefer { SecpContext.close(move secp) }
@@ -25,7 +25,7 @@ fn Vault.import(mut v: Vault, text: str, now: u64) -> str needs { std.sys.Fs, st
 }
 
 /// All events in `dir`, as a backup has them.
-fn exported(dir: str, now: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+fn exported(dir: str, now: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(events_path(dir), .Read)?
     defer { std.sys.Fs.close_quiet(move file) }
     let out = std.bytes.Bytes.new()
@@ -36,7 +36,7 @@ fn exported(dir: str, now: u64) -> str needs { std.sys.Fs } fails { std.sys.IoEr
 layer Archive = { std.sys.MemFs, std.sys.Stdio.Null, Secp, Signing }
 
 test "every event gets into a backup" {
-    provide { Archive } {
+    provide { Archive, std.tasks.PoolTasks } {
         let a = Vault.open("/a")?
         defer { Vault.close(move a) }
         // Haven once left out those above 1000 of the same second.
@@ -60,7 +60,7 @@ test "every event gets into a backup" {
 }
 
 test "newest first, then by id" {
-    provide { Archive } {
+    provide { Archive, std.tasks.PoolTasks } {
         let a = Vault.open("/a")?
         defer { Vault.close(move a) }
         let all: Vec<Event> = [signed_by(OWNER, 1, i % 5, "[]", "$i")? for i in 0..40]
@@ -79,7 +79,7 @@ test "newest first, then by id" {
 }
 
 test "only the last version and nothing deleted" {
-    provide { Archive } {
+    provide { Archive, std.tasks.PoolTasks } {
         let a = Vault.open("/a")?
         defer { Vault.close(move a) }
         let old = signed_by(OWNER, 30078, 10, "[[\"d\",\"card\"]]", "old")?
@@ -102,7 +102,7 @@ test "only the last version and nothing deleted" {
 }
 
 test "damaged lines and those that aren't kept" {
-    provide { Archive } {
+    provide { Archive, std.tasks.PoolTasks } {
         let a = Vault.open("/a")?
         defer { Vault.close(move a) }
         let good = wire(signed_by(OWNER, 1, 10, "[]", "good")?)
@@ -123,7 +123,7 @@ test "damaged lines and those that aren't kept" {
 }
 
 /// A file with `lines` in `dir`, as the relay has them.
-fn filled(dir: str, lines: str) needs { std.sys.Fs, std.sys.Stdio, Secp } fails { std.sys.IoError, Halt, NoSecp, Bad } {
+fn filled(dir: str, lines: str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, Secp } fails { std.sys.IoError, Halt, NoSecp, Bad } {
     let v = Vault.open(dir)?
     defer { Vault.close(move v) }
     let said = v.import(lines, 100)?
@@ -131,7 +131,7 @@ fn filled(dir: str, lines: str) needs { std.sys.Fs, std.sys.Stdio, Secp } fails 
 }
 
 test "files, bare and zipped" {
-    provide { Archive, std.sys.Clock.Test, std.sys.Random.Live } {
+    provide { Archive, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 100000000000 })
         let lines = "${wire(signed_by(OWNER, 1, 20, "[]", "two")?)}\n${wire(signed_by(MEMBER, 1, 10, "[]", "ﷺ one")?)}\n"
         filled("/a", lines)?

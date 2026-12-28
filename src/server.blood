@@ -169,7 +169,7 @@ fn Worker.reply_to(w: Worker, r: Request) -> Reply {
     if r.path != "/" && r.path != "/private" { return plain(404, "There is nothing here") }
     if r.wants_info { return Reply { status: 200, kind: "application/nostr+json", body: w.config.info() } }
     let path = if r.path == "/" { "" } else { r.path }
-    plain(200, "${w.config.name}\n\nThis is a private nostr relay. Its address is ${w.config.url}$path")
+    plain(200, "${w.config.name}\n\nThis is a nostr relay. ${w.config.access()} Its address is ${w.config.url}$path")
 }
 
 /// Deals with the request. False when it isn't all there.
@@ -463,7 +463,7 @@ fn Lounge.make_room(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mut
             if g.conns.get_view(fd) is .Some(c) {
                 let size = c.size()
                 if size == 0 { continue }
-                let stranger = c.session.reading_problem(members) is .Some(_)
+                let stranger = !c.session.is_member(members)
                 if worst is .Some((strange, most, _)) {
                     if strange && !stranger || strange == stranger && size <= most { continue }
                 }
@@ -502,8 +502,8 @@ fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: 
     }
     for fd in listening {
         let .Some(c) = g.take(fd) else { continue }
-        if members is .Some(m) { c.session.check_access(m, h.inboxes[w.server], mut c.outbox) }
-        for i in 0..news.len() { c.session.tell(news[i], mut c.outbox) }
+        if members is .Some(_) { c.session.check_access(w, h.inboxes[w.server], mut c.outbox) }
+        for i in 0..news.len() { c.session.tell(w.config, news[i], mut c.outbox) }
         if c.outbox.len() > 0 { c.more = true }
         g.put(mut poll, h.inboxes[w.server], fd, move c, true)
     }

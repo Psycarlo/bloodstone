@@ -24,6 +24,34 @@ test "a file of settings" {
     let at: u64 = 0
     skip_value(std.bytes.of_str(info), mut at, 0)?
     assert at == info.len() && info.contains("utxo's \\\"private\\\" relay")
+    assert !c.waits && c.is_private() && c.access().contains("private")
+    assert info.contains("\"max_subscriptions\":256,\"auth_required\":true,\"restricted_writes\":true}}") && !info.contains("max_limit")
+}
+
+test "who gets in" {
+    let head = "OWNER_NPUB=$NPUB\nRELAY_URL=relay.example.com\n"
+    let read = config_of("${head}BLOODSTONE_PUBLIC_READ=true\nBLOODSTONE_PUBLIC_WRITE=false\nBLOODSTONE_WAIT_FOR_DISK=true")?
+    assert read.public_read && !read.public_write && read.waits && !read.is_private()
+    assert read.connections.most == 100 && read.by_address.back == 50 && read.requests.most == 200
+    assert read.info().contains("\"max_subscriptions\":32,\"max_limit\":1000,\"auth_required\":false,\"restricted_writes\":true}}")
+    let write = config_of("${head}BLOODSTONE_PUBLIC_WRITE=true\nPRIVATE_RELAY_CONNECTION_RATE_LIMITER_MAX_TOKENS=7")?
+    assert !write.public_read && write.public_write && !write.waits && !write.is_private()
+    assert write.connections.most == 7 && write.connections.back == 10 && write.by_address.back == 10
+    assert write.info().contains("\"max_subscriptions\":256,\"created_at_upper_limit\":900,\"auth_required\":false,\"restricted_writes\":true}}")
+    let both = config_of("${head}BLOODSTONE_PUBLIC_READ=true\nBLOODSTONE_PUBLIC_WRITE=true\nBLOODSTONE_REQUEST_LIMITER_MAX_TOKENS=5")?
+    assert both.requests.most == 5 && !both.is_private()
+    assert both.info().contains("\"auth_required\":false,\"restricted_writes\":false}}")
+    for c in [read, write, both] {
+        let info = c.info()
+        let at: u64 = 0
+        skip_value(std.bytes.of_str(info), mut at, 0)?
+        assert at == info.len() && !c.access().contains("private")
+    }
+    // Neither a typo nor a yes opens anything.
+    for text in ["1", "yes", "True", "tru"] {
+        assert complaint("BLOODSTONE_PUBLIC_READ=$text") == "BLOODSTONE_PUBLIC_READ: \"$text\" is neither true nor false"
+    }
+    assert config_of("${head}BLOODSTONE_PUBLIC_READ=\"\"")?.is_private()
 }
 
 test "the environment wins" {

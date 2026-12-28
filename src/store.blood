@@ -84,39 +84,79 @@ fn read_event(file: std.os.Fd, at: u64, len: u64) -> Event needs { std.sys.Fs } 
 }
 
 /// Does with an event what was done when it came.
-fn Book.replay(mut b: Book, file: std.os.Fd, e: Event, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Book.replay(mut b: Book, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Keep { gone } = b.judge(e) else { return }
     for i in 0..gone.len() {
         let slot = b.slots[gone[i].to_u64()]
         let old = read_event(file, slot.at, slot.len.to_u64())?
         b.drop(gone[i], old)
     }
-    b.add(e, at)
+    b.put(e, at, entries)
 }
 
-/// Fills an empty book from the file, without changing the file.
-pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError } {
+/// How many lines a thread takes at least.
+const LINES_EACH: u64 = 64
+
+/// Some lines that follow each other.
+@derive(Copy)
+struct Share { from: u64, to: u64 }
+
+/// Cuts `count` lines into shares, a few for each thread.
+fn shares(count: u64) -> Vec<Share> needs { std.tasks.Tasks } {
+    let each = max_u64(count / (std.tasks.Tasks.width() * 4) + 1, LINES_EACH)
+    let all: Vec<Share> = []
+    let at: u64 = 0
+    while at < count {
+        all.push(Share { from: at, to: min_u64(at + each, count) })
+        at = at + each
+    }
+    all
+}
+
+/// What a line of the file holds. Without an event it is damaged.
+struct Checked { event: Option<Event>, entries: Vec<Entry> }
+
+fn check_line(line: [u8], keys: Keys) -> Checked {
+    let event = event_of(line)
+    let entries: Vec<Entry> = if event is .Some(e) { keys.entries_of(e, 0) } else { [] }
+    Checked { event: move event, entries: move entries }
+}
+
+/// Fills an empty book from the file, without changing the file. Checking the lines is most of the
+/// work and takes all threads. The rules then get them one by one, in the order of the file.
+pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let damaged: Vec<Found> = []
-    let raw = std.bytes.Bytes.with_capacity(2 * BLOCK)
-    // Where in the file `raw` starts, and how much of it is known to have no line break.
+    let raw = std.bytes.Bytes.with_capacity(BLOCK * 2)
+    // Where in the file `raw` starts.
     let base: u64 = 0
-    let seen: u64 = 0
-    while std.sys.Fs.read_at(file, base + raw.len(), BLOCK, mut raw)? > 0 {
+    let more = true
+    while more {
+        let known = raw.len()
+        more = std.sys.Fs.read_at(file, base + raw.len(), BLOCK, mut raw)? > 0
+        let lines: Vec<Found> = []
         let from: u64 = 0
-        loop {
-            let end = raw.view_of().find_byte(seen, raw.len(), '\n')
-            if end == raw.len() { break }
-            if event_of(raw.view_range(from, end)) is .Some(e) {
-                b.replay(file, e, base + from)?
-            } else {
-                damaged.push(Found { at: base + from, len: (end - from).to_u32() })
-            }
+        // What was left of the last round has no line break.
+        let end = raw.view_of().find_byte(known, raw.len(), '\n')
+        while end < raw.len() {
+            lines.push(Found { at: from, len: (end - from).to_u32() })
             from = end + 1
-            seen = from
+            end = raw.view_of().find_byte(from, raw.len(), '\n')
+        }
+        let text = raw.view_of()
+        let keys = b.keys
+        let checked = std.tasks.par_map_dynamic(shares(lines.len()), 1) { s =>
+            [check_line(text[lines[i].at..lines[i].at + lines[i].len.to_u64()], keys) for i in s.from..s.to]
+        }
+        let n: u64 = 0
+        for some in move checked {
+            for c in move some {
+                let at = base + lines[n].at
+                if c.event is .Some(e) { b.replay(file, e, at, c.entries)? } else { damaged.push(Found { at: at, len: lines[n].len }) }
+                n = n + 1
+            }
         }
         raw.consume(from)
         base = base + from
-        seen = raw.len()
     }
     Loaded { size: base, torn: raw.len(), damaged: move damaged }
 }
@@ -154,7 +194,7 @@ fn put_aside(dir: str, file: std.os.Fd, damaged: Vec<Found>) needs { std.sys.Fs 
 }
 
 /// Opens the events in `dir`, which must exist and be nobody else's.
-pub fn open_shelf(dir: str, keys: Keys) -> (Shelf, Writer, Loaded) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn open_shelf(dir: str, keys: Keys) -> (Shelf, Writer, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if std.sys.Fs.exists(new_path(dir))? { std.sys.Fs.remove(new_path(dir))? }
     let fresh = !std.sys.Fs.exists(events_path(dir))?
     let file = std.sys.Fs.open(events_path(dir), .ReadWriteCreate)?
@@ -372,10 +412,11 @@ pub fn Pins.close(move p: Pins) needs { std.sys.Fs } {
 }
 
 /// Finds what the filters ask for, and how many events were saved by then.
-pub fn ask(state: std.sync.Mutex<Shelf>, mut pins: Pins, filters: Vec<Filter>) -> (Answer, u64) {
+pub fn ask(state: std.sync.Mutex<Shelf>, mut pins: Pins, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> (Answer, u64) {
     state.with { s =>
         if !pins.has(s.number) { pins.all.push(Pin { number: s.number, log: s.log.share() }) }
-        (Answer { found: s.book.query(filters), next: 0, log: s.number }, s.saves)
+        let found = s.book.query(filters, sight, mut effort)
+        (Answer { found: found, next: 0, log: s.number }, s.saves)
     }
 }
 

@@ -18,11 +18,19 @@ pub struct Config {
     /// How often that file is looked at, in nanoseconds; 0 for only once.
     reload: u64,
     trusted: Vec<Network>,
+    /// Whether those who aren't members may read, and whether they may write.
+    public_read: bool,
+    public_write: bool,
+    /// Events of those who aren't members, and of members.
     by_address: Rate,
     by_key: Rate,
     connections: Rate,
+    /// Questions of those who aren't members.
+    requests: Rate,
     /// How many threads talk to clients.
     threads: u64,
+    /// Whether an event is only confirmed once it is safe from a loss of power.
+    waits: bool,
     /// Settings that ask for what isn't there, for the log.
     ignored: Vec<str>,
 }
@@ -90,6 +98,13 @@ fn setting(file: Map<str, str>, name: str) -> Option<str> needs { std.sys.Env } 
 fn number_setting(file: Map<str, str>, name: str, usual: u64) -> u64 needs { std.sys.Env } fails { Bad } {
     let .Some(text) = setting(file, name) else { return usual }
     decimal(trimmed(std.bytes.of_str(text))) ?? fail Bad { why: "$name: \"$text\" is not a number" }
+}
+
+fn yes_setting(file: Map<str, str>, name: str) -> bool needs { std.sys.Env } fails { Bad } {
+    let text = setting(file, name) ?? "false"
+    if text == "true" { return true }
+    if text != "false" && text != "" { fail Bad { why: "$name: \"$text\" is neither true nor false" } }
+    false
 }
 
 fn rate_setting(file: Map<str, str>, name: str, back: u64, minutes: u64, most: u64) -> Rate needs { std.sys.Env } fails { Bad } {
@@ -189,6 +204,11 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
     if relays != "private" {
         ignored.push("RELAYS: only the private relay is here.")
     }
+    let public_read = yes_setting(file, "BLOODSTONE_PUBLIC_READ")?
+    let public_write = yes_setting(file, "BLOODSTONE_PUBLIC_WRITE")?
+    // Strangers are let in more often when there is something for them, and write less when it counts.
+    let written: u64 = if public_write { 10 } else { 50 }
+    let (opened, minutes, most) = if public_read || public_write { (10u64, 1u64, 100u64) } else { (3u64, 5u64, 9u64) }
     Config {
         owner: owner,
         url: url_setting(setting(file, "RELAY_URL") ?? fail Bad { why: "RELAY_URL is not set" })?,
@@ -201,12 +221,27 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
         members_file: setting(file, "WHITELISTED_NPUBS_FILE") ?? "",
         reload: duration_of(reload_text) ?? fail Bad { why: "LISTS_RELOAD_INTERVAL: \"$reload_text\" is not a duration like 10s" },
         trusted: try { parse_networks(setting(file, "TRUSTED_PROXIES") ?? PROXIES)? } catch { Bad { why } => fail Bad { why: "TRUSTED_PROXIES: $why" } },
-        by_address: rate_setting(file, "PRIVATE_RELAY_EVENT_IP_LIMITER", 50, 1, 100)?,
+        public_read: public_read,
+        public_write: public_write,
+        by_address: rate_setting(file, "PRIVATE_RELAY_EVENT_IP_LIMITER", written, 1, 100)?,
         by_key: rate_setting(file, "PRIVATE_RELAY_EVENT_KEY_LIMITER", 300, 1, 1000)?,
-        connections: rate_setting(file, "PRIVATE_RELAY_CONNECTION_RATE_LIMITER", 3, 5, 9)?,
+        connections: rate_setting(file, "PRIVATE_RELAY_CONNECTION_RATE_LIMITER", opened, minutes, most)?,
+        requests: rate_setting(file, "BLOODSTONE_REQUEST_LIMITER", 60, 1, 200)?,
         threads: threads,
+        waits: yes_setting(file, "BLOODSTONE_WAIT_FOR_DISK")?,
         ignored: move ignored,
     }
+}
+
+/// Only members get in.
+fn Config.is_private(c: Config) -> bool { !c.public_read && !c.public_write }
+
+/// Who may do what, in a sentence.
+pub fn Config.access(c: Config) -> str {
+    if c.public_read && c.public_write { return "Anyone can read and write here." }
+    if c.public_read { return "Anyone can read here, and members can write." }
+    if c.public_write { return "Members can read and write here, and anyone can write to them." }
+    "It is private: only members can read and write."
 }
 
 /// Appends a string as JSON.
@@ -225,6 +260,11 @@ pub fn Config.info(c: Config) -> str {
     }
     out.push_str(",\"pubkey\":\"")
     push_hex(mut out, c.contact[0..32])
-    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID,\"max_subscriptions\":$MAX_SUBS,\"auth_required\":true,\"restricted_writes\":true}}")
+    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID")
+    // What a stranger may do, if there is anything: members may do more.
+    out.push_str(",\"max_subscriptions\":${if c.public_read { GUEST_SUBS } else { MAX_SUBS }}")
+    if c.public_read { out.push_str(",\"max_limit\":$GUEST_LIMIT") }
+    if c.public_write { out.push_str(",\"created_at_upper_limit\":$GUEST_AHEAD") }
+    out.push_str(",\"auth_required\":${c.is_private()},\"restricted_writes\":${!(c.public_read && c.public_write)}}}")
     std.text.from_utf8_lossy(out.view_of())
 }

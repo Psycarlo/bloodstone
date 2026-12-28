@@ -7,7 +7,7 @@ layer Street = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Std
 
 linear struct House { w: Worker, h: Hall, desk: Desk, lounge: Lounge, listener: i32, port: u16 }
 
-fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, Secp, Signing } fails { std.sys.IoError, NoSecp, Refused } {
+fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, Secp, Signing } fails { std.sys.IoError, NoSecp, Refused } {
     let members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
     let listener = open_listener(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 0 })?
     let l = std.os.from_raw(listener)
@@ -17,7 +17,7 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
     let secp = SecpContext.open()?
     errdefer { SecpContext.close(move secp) }
     let (shelf, writer, _) = open_shelf("/d", test_keys())?
-    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1)
+    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1, c.waits)
     errdefer { Hall.close(move h) }
     let desk = Desk.open(listener, 0, h)?
     House {
@@ -184,7 +184,7 @@ fn open_config() -> Config needs { Secp, Signing } fails { Bad, NoSecp } {
 }
 
 test "pages" {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, MAX_HELD)?
         defer { House.close(move x) }
         assert x.ask("GET /health HTTP/1.1\r\nHost: a\r\n\r\n")?.starts_with("HTTP/1.1 200 ")
@@ -204,7 +204,7 @@ test "pages" {
 }
 
 test "conversations over connections" {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, MAX_HELD)?
         defer { House.close(move x) }
         let a = x.welcome(OWNER)?
@@ -243,7 +243,7 @@ test "conversations over connections" {
 }
 
 test "those who leave are forgotten" {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, MAX_HELD)?
         defer { House.close(move x) }
         for _i in 0..20 {
@@ -262,7 +262,7 @@ test "those who leave are forgotten" {
 }
 
 test "patience has an end" {
-    provide { Street, std.sys.Clock.Test } {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, MAX_HELD)?
         defer { House.close(move x) }
         x.wait(1000)?
@@ -303,7 +303,7 @@ test "patience has an end" {
 }
 
 test "too many connections" {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let c = test_config()?
         c.connections = Rate { back: 1, every: 3600 * NS, most: 3 }
         let x = House.open(c, 4, MAX_HELD)?
@@ -337,7 +337,7 @@ test "too many connections" {
 }
 
 test "whoever takes the most memory goes first" {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, 1000000)?
         defer { House.close(move x) }
         let good = x.welcome(OWNER)?
@@ -358,7 +358,7 @@ test "whoever takes the most memory goes first" {
 }
 
 test "strangers go before members" {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, 1000000)?
         defer { House.close(move x) }
         let good = x.welcome(OWNER)?
@@ -384,7 +384,7 @@ test "strangers go before members" {
 }
 
 test "random bytes from many" (seed: u64) {
-    provide { Street, std.sys.Clock.Live } {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(open_config()?, 100, MAX_HELD)?
         defer { House.close(move x) }
         let good = x.welcome(OWNER)?

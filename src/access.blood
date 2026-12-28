@@ -123,6 +123,13 @@ pub fn Limiter.allows(mut l: Limiter, who: u64, now: u64) -> bool {
     true
 }
 
+/// Counts what `who` did as `n` times more. At worst that is all that was left for now.
+pub fn Limiter.charge(mut l: Limiter, who: u64, n: u64) {
+    if n == 0 { return }
+    let count = l.used.get_cloned(who) ?? 0
+    l.used.insert(who, count + min_u64(n, l.most - min_u64(count, l.most)))
+}
+
 /// A range of addresses, like 10.0.0.0/8.
 @derive(Copy)
 pub struct Network { hi: u64, lo: u64, bits: u32 }
