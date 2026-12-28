@@ -91,6 +91,8 @@ Other proxies may refuse big uploads until they are told not to. For nginx that 
 
 Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd.
 
+On a Mac, don't turn on files for a public relay. macOS has little memory for connections, 256 MB on ours, and a proxy on the same Mac takes several MB for each download that a client starts but doesn't read. A few dozen of them can use it all up. Linux doesn't have this problem.
+
 `/health` answers as long as the relay runs. With `BLOODSTONE_METRICS_TOKEN` set, `/metrics` has numbers for [Prometheus](https://prometheus.io), for whoever sends the token.
 
 A private relay lets an address open 9 connections at once and then 3 every 5 minutes, as in Haven. Raise `PRIVATE_RELAY_CONNECTION_RATE_LIMITER_*` if your team shares one address.
@@ -175,15 +177,17 @@ Bloodstone reads its whole file at the start and keeps every index in memory. Re
 
 | | Bloodstone | Haven |
 | --- | ---: | ---: |
-| Downloads per second, 10 KB, 2,000 files stored | **27,200** | 1,480 |
-| Downloads per second, 1 MB | **7,930** | 5,770 |
-| Downloads per second, 100 MB | 121 | **135** |
+| Downloads per second, 10 KB, 2,000 files stored | **26,800** | 1,480 |
+| Downloads per second, 1 MB | 5,880 | 5,770 |
+| Downloads per second, 100 MB | 78 | **135** |
 | Uploads per second, 10 KB | 462 | **1,950** |
 | Uploads per second, 1 MB | 168 | **2,220** |
 | Uploads per second, 100 MB | 13 | **23** |
 | Memory while 8 clients upload 100 MB each | **6 MB** | 1,657 MB |
 
-Haven wins the uploads because it doesn't wait. It also keeps each file in memory until it has all of it, while Bloodstone writes it to the drive as it comes in. For a download, Haven goes through its list of files, so it gets slower with more of them: 12,100 per second with 200 files, 1,500 with 2,000.
+Haven wins the uploads because it doesn't wait. It also keeps each file in memory until it has all of it, while Bloodstone writes it to the drive as it comes in. On macOS, Bloodstone gives out files in small pieces, so that clients that stop reading take little memory. That costs speed with big files: without it, 1 MB and 100 MB were 7,940 and 128 per second. Linux doesn't need it.
+
+For a download, Haven goes through its list of files, so it gets slower with more of them: 12,100 per second with 200 files, 1,500 with 2,000.
 
 By default Bloodstone doesn't wait for the drive, so a power cut can cost the last events. `BLOODSTONE_WAIT_FOR_DISK=true` makes it wait, as in the first table.
 
