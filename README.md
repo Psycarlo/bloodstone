@@ -132,9 +132,11 @@ None of the three waits until the drive itself has an event, so a power cut can 
 
 ## Compatibility
 
-Supported: NIP-01, 09, 11, 40, 42, 45, 70, 77 and 86.
+Supported: NIP-01, 09, 11, 40, 42, 45, 50, 70, 77 and 86.
 
 With NIP-77, a client or another relay finds out which events either side is missing, without listing them all. That two copies of 300,000 events are the same takes one short message each way and 3 milliseconds.
+
+With NIP-50, clients can search. An event is found if it has all the words, in any order, and case and accents don't matter. People are found by the beginning of their name. The newest come first, not the best match.
 
 The same requests were sent to Haven's private relay and to Bloodstone and the answers compared. What differs is meant to:
 
@@ -152,7 +154,7 @@ Bloodstone is one relay, where Haven is four with an address each, and it has no
 
 An event is confirmed, and passed on to others, once it is in the file. If the program crashes or is killed, nothing is lost. The file is brought to the drive every second, so a power cut can cost about the last second. With `BLOODSTONE_WAIT_FOR_DISK=true` every event is on the drive before it is confirmed, which makes a client that waits for each answer about 130 times slower. Many clients at once are as fast as before.
 
-All indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 events take about 100 MB of memory and 0.7 seconds to start. That suits a team or a community, not an archive of all of Nostr.
+All indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 notes take about 160 MB of memory and 0.6 seconds to start, or 100 MB with `BLOODSTONE_SEARCH=false`. That suits a team or a community, not an archive of all of Nostr.
 
 Replaced and deleted events are cleared from the file from time to time.
 

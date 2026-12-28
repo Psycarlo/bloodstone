@@ -9,10 +9,15 @@ namespace bloodstone
 pub struct Key { hi: u64, lo: u32 }
 
 @derive(Copy)
-pub struct Keys { priv first: std.crypto.SipKey, priv second: std.crypto.SipKey }
+pub struct Keys {
+    priv first: std.crypto.SipKey,
+    priv second: std.crypto.SipKey,
+    /// Whether events are found by their words, too.
+    searches: bool,
+}
 
-pub fn Keys.random() -> Keys needs { std.sys.Random } fails { std.os.Errno } {
-    Keys { first: std.crypto.SipKey.random()?, second: std.crypto.SipKey.random()? }
+pub fn Keys.random(searches: bool) -> Keys needs { std.sys.Random } fails { std.os.Errno } {
+    Keys { first: std.crypto.SipKey.random()?, second: std.crypto.SipKey.random()?, searches: searches }
 }
 
 pub fn Keys.of(k: Keys, data: [u8]) -> Key {

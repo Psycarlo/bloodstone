@@ -1,0 +1,436 @@
+// Search (NIP-50): the words of an event, and an index from words to events. A search finds the
+// events that have all of its words, the newest first.
+namespace bloodstone
+
+/// More words of one event than this aren't kept, give or take: enough for a small book.
+const MOST_WORDS: u64 = 4096
+
+/// How many letters of a name are enough to find somebody: any number from two up to this.
+const BEGINNING: u64 = 20
+
+/// U+00C0 to U+017F without their accents, so that "cafe" finds "café". A dot stays what it is.
+const PLAIN: str = "aaaaaa.ceeeeiiii.nooooo.ouuuuy..aaaaaa.ceeeeiiii.nooooo.ouuuuy.yaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii..jjkk.llllllllllnnnnnn...oooooo..rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+
+/// Takes text apart into words.
+struct Harvest {
+    keys: Keys,
+    /// The hashes of the words so far.
+    found: Vec<u32>,
+    full: bool,
+    /// The word that is being read, in small letters.
+    word: std.bytes.Bytes,
+    /// The character before, if it is one of a script without spaces.
+    before: Option<u32>,
+    /// Whether the beginnings of words count as words.
+    begun: bool,
+}
+
+/// A word by 32 bits of its hash. Two words that share them are rare, and only make a search
+/// find a little too much.
+fn Keys.word(k: Keys, word: [u8]) -> u32 { (k.second.hash13(word) >> 32).to_u32() }
+
+fn Harvest.new(keys: Keys) -> Harvest {
+    Harvest { keys: keys, found: [], full: false, word: std.bytes.Bytes.new(), before: .None, begun: false }
+}
+
+fn sort_words(mut list: Vec<u32>) {
+    list.sort_unstable()
+    list.dedup()
+}
+
+fn Harvest.push(mut h: Harvest, word: u32) {
+    if h.full { return }
+    h.found.push(word)
+    if h.found.len() < 2 * MOST_WORDS { return }
+    sort_words(mut h.found)
+    h.full = h.found.len() >= MOST_WORDS
+}
+
+fn Harvest.end_word(mut h: Harvest) {
+    let len = h.word.len()
+    if len == 0 { return }
+    let whole = h.keys.word(h.word.view_of())
+    h.push(whole)
+    if h.begun {
+        let letters: u64 = 0
+        for i in 0..len {
+            // Where a character starts, `letters` of them have gone by.
+            if h.word.byte(i) & 192 == 128 { continue }
+            if letters > BEGINNING { break }
+            if letters >= 2 {
+                let part = h.keys.word(h.word.view_range(0, i))
+                h.push(part)
+            }
+            letters = letters + 1
+        }
+    }
+    h.word.clear()
+}
+
+/// Scripts that don't put spaces between words, and Korean, where what follows a word is written
+/// as a part of it.
+fn is_dense(c: u32) -> bool {
+    if c < 0x0e00 { return false }
+    c < 0x0f00                              // Thai, Lao
+        || (c >= 0x1000 && c < 0x10a0)      // Burmese
+        || (c >= 0x1780 && c < 0x1800)      // Khmer
+        || (c >= 0x3005 && c < 0x3100)      // Japanese
+        || (c >= 0x31f0 && c < 0x3200)
+        || (c >= 0x3400 && c < 0xa000)      // Chinese
+        || (c >= 0xac00 && c < 0xd7a4)      // Korean
+        || (c >= 0xf900 && c < 0xfb00)
+        || (c >= 0xff66 && c < 0xffa0)
+        || c >= 0x20000
+}
+
+/// What is written inside of words without being a letter: accents that stand alone, and
+/// characters that nobody sees.
+fn is_silent(c: u32) -> bool { (c >= 0x0300 && c < 0x0370) || c == 0xad || c == 0x200c || c == 0x200d || c == 0xfe0f }
+
+/// Reads the inside of a string in its canonical form. Whatever is escaped there isn't part of
+/// a word.
+fn Harvest.read(mut h: Harvest, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len {
+        let c = text[at]
+        if c < 128 {
+            at = at + 1
+            h.before = .None
+            if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+                h.word.push_byte(c)
+            } else if c >= 'A' && c <= 'Z' {
+                h.word.push_byte(c + 32)
+            } else {
+                h.end_word()
+                if c == '\\' && at < text.len { at = at + (if text[at] == 'u' { 5 } else { 1 }) }
+            }
+            continue
+        }
+        let next = std.bytes.decode_utf8_at(text, at) ?? break
+        at = at + next.len
+        h.read_other(next.c)
+    }
+    h.end_word()
+    h.before = .None
+}
+
+/// Takes a character that isn't in ASCII.
+fn Harvest.read_other(mut h: Harvest, char: std.text.Char) {
+    if is_silent(char) { return }
+    if !std.text.is_alphanumeric(char) {
+        h.end_word()
+        h.before = .None
+        return
+    }
+    let c: u32 = std.text.fold_char(char)
+    if is_dense(c) {
+        // Every character is a word, and so is every pair of neighbours.
+        h.end_word()
+        let text = std.bytes.Bytes.with_capacity(8)
+        if h.before is .Some(b) { text.push_scalar(b) }
+        let from = text.len()
+        text.push_scalar(c)
+        let one = h.keys.word(text.view_range(from, text.len()))
+        h.push(one)
+        if from > 0 {
+            let two = h.keys.word(text.view_of())
+            h.push(two)
+        }
+        h.before = .Some(c)
+        return
+    }
+    h.before = .None
+    if c >= 0xff10 && c < 0xff5b {
+        // The wide letters and digits of Japanese keyboards.
+        h.word.push_byte((c - 0xfee0).to_u8())
+    } else if c >= 0xc0 && c < 0x180 && PLAIN.byte((c - 0xc0).to_u64()) != '.' {
+        h.word.push_byte(PLAIN.byte((c - 0xc0).to_u64()))
+    } else {
+        let _ = h.word.push_scalar(c)
+    }
+}
+
+/// The hashes of all words, sorted.
+fn Harvest.finish(move h: Harvest) -> Vec<u32> {
+    let list = std.mem.replace(mut h.found, [])
+    sort_words(mut list)
+    list
+}
+
+/// Undoes the escapes of a string in its canonical form.
+fn unescaped(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len)
+    let at: u64 = 0
+    while at < text.len {
+        let to = text.find_byte(at, text.len, '\\')
+        out.push_bytes(text[at..to])
+        if to + 1 >= text.len { break }
+        let c = text[to + 1]
+        at = to + 2
+        match c {
+            'b' => out.push_byte(8),
+            't' => out.push_byte(9),
+            'n' => out.push_byte(10),
+            'f' => out.push_byte(12),
+            'r' => out.push_byte(13),
+            'u' => {
+                let unit = take_unit(text, mut at) ?? break
+                out.push_byte(unit.to_u8())
+            }
+            _ => out.push_byte(c),
+        }
+    }
+    out
+}
+
+/// Reads what people see of a profile: the content is JSON itself.
+fn Harvest.read_profile(mut h: Harvest, content: [u8]) fails { Bad } {
+    let raw = unescaped(content[1..content.len - 1])
+    let text = raw.view_of()
+    let at: u64 = 0
+    let name = std.bytes.Bytes.new()
+    let value = std.bytes.Bytes.new()
+    need_mark(text, mut at, '{', "not a profile")?
+    if take_mark(text, mut at, '}') { return }
+    loop {
+        name.clear()
+        take_string(text, mut at, mut name)?
+        need_mark(text, mut at, ':', "not a profile")?
+        let is_name = is_one_of(name.view_range(1, name.len() - 1), ["name", "display_name", "displayName", "nip05"])
+        skip_space(text, mut at)
+        if at < text.len && text[at] == '"' && (is_name || std.bytes.eq(name.view_of(), b"\"about\"")) {
+            value.clear()
+            take_string(text, mut at, mut value)?
+            h.begun = is_name
+            h.read(value.view_of())
+            h.begun = false
+        } else {
+            skip_value(text, mut at, 0)?
+        }
+        if take_mark(text, mut at, '}') { return }
+        need_mark(text, mut at, ',', "not a profile")?
+    }
+}
+
+fn is_one_of(name: [u8], names: [str]) -> bool {
+    for i in 0..names.len {
+        if std.bytes.eq(name, std.bytes.of_str(names[i])) { return true }
+    }
+    false
+}
+
+/// Whether there is something to read in events of a kind. Not in what is encrypted or a list for
+/// programs, and not in what only repeats another event or points to one.
+fn is_readable(kind: u64) -> bool {
+    if is_sealed(kind) || (kind >= 10000 && kind < 20000) { return false }
+    !(kind == 3 || kind == DELETION || kind == 6 || kind == 7 || kind == 13 || kind == 16 || kind == 9734 || kind == 9735 || kind == 30078)
+}
+
+/// The words that an event is found by, sorted.
+fn Keys.words_of(k: Keys, e: Event) -> Vec<u32> {
+    if !k.searches || !is_readable(e.kind) { return [] }
+    let h = Harvest.new(k)
+    if e.kind == 0 {
+        // Of a broken one, what comes before the break.
+        try { h.read_profile(e.content_text())? } catch { Bad { .. } => () }
+    } else {
+        h.read(e.content_text())
+    }
+    let tags = e.tags_text()
+    let at: u64 = 0
+    while next_tag(tags, mut at) is .Some(tag) {
+        // Titles of articles, names of groups, hashtags.
+        if tag.items > 1 && is_one_of(cut(tags, tag.name), ["t", "title", "name", "subject", "summary", "about", "description"]) {
+            h.read(cut(tags, tag.value))
+        }
+    }
+    h.finish()
+}
+
+/// Whether a part of a search is `key:value`, which asks for something else than words.
+fn is_extension(part: [u8]) -> bool {
+    let n: u64 = 0
+    while n < part.len && ((part[n] >= 'a' && part[n] <= 'z') || part[n] == '_') { n = n + 1 }
+    if n == 0 || n + 1 >= part.len || part[n] != ':' { return false }
+    // Links and mentions look the same, but are words.
+    part[n + 1] != '/' && !std.bytes.eq(part[0..n], b"nostr")
+}
+
+/// The words of a search, sorted. `text` is a string's inside, still escaped. `None` when it asks
+/// for nothing; an empty list, when nothing in it is a word.
+fn Keys.words_in(k: Keys, text: [u8]) -> Option<Vec<u32>> {
+    let h = Harvest.new(k)
+    let any = false
+    let from: u64 = 0
+    while from < text.len {
+        let to = text.find_byte(from, text.len, ' ')
+        // Extensions that a relay doesn't have are to be ignored, and there are none here.
+        if to > from && !is_extension(text[from..to]) {
+            any = true
+            h.read(text[from..to])
+        }
+        from = to + 1
+    }
+    if any { .Some(h.finish()) } else { .None }
+}
+
+/// Whether a sorted list has the word.
+fn has_word(list: Vec<u32>, word: u32) -> bool {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid] == word { return true }
+        if list[mid] < word { low = mid + 1 } else { high = mid }
+    }
+    false
+}
+
+/// The index: one long sorted list in chunks, like the `Tree`, but only a number for each word of
+/// each event. The upper half is the word, the lower one the event's slot.
+pub struct Words {
+    chunks: Vec<Vec<u64>>,
+    /// While the file is read, words only go on these piles, by the first eight bits. When an
+    /// event is dropped its words are put there again: what is there twice, isn't there. A pile
+    /// is made of pieces as large as chunks, whose memory the chunks take over.
+    piles: Vec<Vec<Vec<u64>>>,
+}
+
+/// How full chunks are at the start, to have some room.
+const FILLED: u64 = CHUNK / 8 * 7
+
+fn Words.new() -> Words { Words { chunks: [], piles: [] } }
+
+fn word_entry(word: u32, slot: u32) -> u64 { (word.to_u64() << 32) | slot.to_u64() }
+
+/// The first place of a number that isn't below `entry`.
+fn Words.place_of(w: Words, entry: u64) -> Place {
+    let low: u64 = 0
+    let high = w.chunks.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if w.chunks[mid][w.chunks[mid].len() - 1] < entry { low = mid + 1 } else { high = mid }
+    }
+    if low == w.chunks.len() { return Place { chunk: low, at: 0 } }
+    let first: u64 = 0
+    let last = w.chunks[low].len()
+    while first < last {
+        let mid = (first + last) / 2
+        if w.chunks[low][mid] < entry { first = mid + 1 } else { last = mid }
+    }
+    Place { chunk: low, at: first }
+}
+
+fn Words.has(w: Words, word: u32, slot: u32) -> bool {
+    let entry = word_entry(word, slot)
+    let p = w.place_of(entry)
+    p.chunk < w.chunks.len() && w.chunks[p.chunk][p.at] == entry
+}
+
+/// Adds a word that the event doesn't have yet.
+fn Words.add(mut w: Words, word: u32, slot: u32) {
+    let entry = word_entry(word, slot)
+    if w.piles.len() > 0 {
+        w.pile(entry)
+        return
+    }
+    let p = w.place_of(entry)
+    if p.chunk == w.chunks.len() {
+        // Behind everything: into the last chunk, or the first one ever.
+        if p.chunk == 0 { w.chunks.push(Vec.with_capacity(CHUNK)) } else { p.chunk = p.chunk - 1 }
+        p.at = w.chunks[p.chunk].len()
+    }
+    if w.chunks[p.chunk].len() == CHUNK {
+        let half = CHUNK / 2
+        let upper: Vec<u64> = Vec.with_capacity(CHUNK)
+        for i in half..CHUNK { upper.push(w.chunks[p.chunk][i]) }
+        w.chunks[p.chunk].truncate(half)
+        w.chunks.insert(p.chunk + 1, move upper) ?? ()
+        if p.at > half { p = Place { chunk: p.chunk + 1, at: p.at - half } }
+    }
+    w.chunks[p.chunk].insert_copy(p.at, entry) ?? ()
+}
+
+/// Removes a word that the event has.
+fn Words.drop(mut w: Words, word: u32, slot: u32) {
+    let entry = word_entry(word, slot)
+    if w.piles.len() > 0 {
+        w.pile(entry)
+        return
+    }
+    let p = w.place_of(entry)
+    if p.chunk == w.chunks.len() || w.chunks[p.chunk][p.at] != entry { return }
+    let _ = w.chunks[p.chunk].remove_copy(p.at) ?? return
+    let left = w.chunks[p.chunk].len()
+    if left == 0 {
+        let _ = w.chunks.remove(p.chunk) ?? return
+    } else if left < CHUNK / 4 && p.chunk + 1 < w.chunks.len() && left + w.chunks[p.chunk + 1].len() <= CHUNK / 2 {
+        let next = w.chunks.remove(p.chunk + 1) ?? return
+        for i in 0..next.len() { w.chunks[p.chunk].push(next[i]) }
+    }
+}
+
+/// From here on until `settle`, nothing can be looked up, and adding is cheap.
+fn Words.pile_up(mut w: Words) { w.piles = [[] for _ in 0..256] }
+
+fn Words.pile(mut w: Words, entry: u64) {
+    let n = entry >> 56
+    let last = w.piles[n].len()
+    if last == 0 || w.piles[n][last - 1].len() == CHUNK {
+        w.piles[n].push(Vec.with_capacity(CHUNK))
+        last = last + 1
+    }
+    w.piles[n][last - 1].push(entry)
+}
+
+/// Makes the index out of the piles, a few of them at a time.
+fn Words.settle(mut w: Words) needs { std.tasks.Tasks } {
+    let piles = std.mem.replace(mut w.piles, [])
+    let few: Vec<Vec<u64>> = [[] for _ in 0..16]
+    let chunk: Vec<u64> = Vec.with_capacity(CHUNK)
+    let from: u64 = 0
+    while from < piles.len() {
+        for i in 0..few.len() {
+            few[i].clear()
+            for piece in move std.mem.take(mut piles[from + i]) { few[i].append_copy(piece) }
+        }
+        std.tasks.par_for_chunks_mut(mut few[0..few.len()], 1) { _, some => for pile in mut some { pile.sort_unstable() } }
+        for pile in few {
+            let i: u64 = 0
+            while i < pile.len() {
+                if i + 1 < pile.len() && pile[i] == pile[i + 1] {
+                    i = i + 2
+                    continue
+                }
+                if chunk.len() == FILLED { w.chunks.push(std.mem.replace(mut chunk, Vec.with_capacity(CHUNK))) }
+                chunk.push(pile[i])
+                i = i + 1
+            }
+        }
+        from = from + few.len()
+    }
+    if chunk.len() > 0 { w.chunks.push(move chunk) }
+}
+
+/// The events that have a word.
+fn Words.range(w: Words, word: u32) -> Range {
+    let from = w.place_of(word_entry(word, 0))
+    if word == 4294967295 { return Range { from: from, to: Place { chunk: w.chunks.len(), at: 0 } } }
+    Range { from: from, to: w.place_of(word_entry(word + 1, 0)) }
+}
+
+fn Words.count(w: Words, r: Range) -> u64 {
+    if r.from.chunk == r.to.chunk { return r.to.at - r.from.at }
+    let n = w.chunks[r.from.chunk].len() - r.from.at + r.to.at
+    for c in r.from.chunk + 1..r.to.chunk { n = n + w.chunks[c].len() }
+    n
+}
+
+/// Takes the first slot of a range off it.
+fn Words.next(w: Words, mut r: Range) -> Option<u32> {
+    if r.from == r.to { return .None }
+    let entry = w.chunks[r.from.chunk][r.from.at]
+    r.from.at = r.from.at + 1
+    if r.from.at == w.chunks[r.from.chunk].len() { r.from = Place { chunk: r.from.chunk + 1, at: 0 } }
+    .Some(entry.to_u32())
+}

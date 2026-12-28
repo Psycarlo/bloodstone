@@ -52,6 +52,14 @@ test "who gets in" {
         assert complaint("BLOODSTONE_PUBLIC_READ=$text") == "BLOODSTONE_PUBLIC_READ: \"$text\" is neither true nor false"
     }
     assert config_of("${head}BLOODSTONE_PUBLIC_READ=\"\"")?.is_private()
+    // Search is there unless it is turned off.
+    for on in ["", "BLOODSTONE_SEARCH=", "BLOODSTONE_SEARCH=true"] {
+        let c = config_of("$head$on")?
+        assert c.searches && c.info(Rules.new()).contains("[1,9,11,40,42,45,50,70,77,86]")
+    }
+    let off = config_of("${head}BLOODSTONE_SEARCH=false")?
+    assert !off.searches && off.info(Rules.new()).contains("[1,9,11,40,42,45,70,77,86]")
+    assert complaint("BLOODSTONE_SEARCH=no") == "BLOODSTONE_SEARCH: \"no\" is neither true nor false"
 }
 
 test "the environment wins" {

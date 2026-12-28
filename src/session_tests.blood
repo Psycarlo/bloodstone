@@ -662,7 +662,7 @@ test "messages that make no sense" {
         assert r.say(0, "[\"REQ\",\"${"é".repeat(64)}\",{}]")? == "EOSE ${"é".repeat(64)}"
         assert r.say(0, "[\"REQ\",\"${"é".repeat(65)}\",{}]")?.contains("invalid: a subscription's name has 1 to 64")
         assert r.say(0, r#"["REQ","a",{"ids":["xyz"]}]"#)?.starts_with("CLOSED a invalid: ")
-        assert r.say(0, r#"["REQ","a",{"search":"x"}]"#)?.starts_with("CLOSED a unsupported: ")
+        assert r.say(0, r#"["REQ","a",{"find":"x"}]"#)?.starts_with("CLOSED a unsupported: ")
         assert r.say(0, r#"["REQ","a",{}] "#)? == "EOSE a"
         assert r.say(0, r#"["REQ","a",{}]x"#)?.starts_with("CLOSED a invalid: ")
         for i in 0..MAX_SUBS { r.say(0, "[\"REQ\",\"n$i\",{\"limit\":0}]")? }
@@ -723,5 +723,30 @@ test "broken messages do no harm" (seed: u64) {
         assert r.log_in(0, OWNER)?.starts_with("true")
         assert r.publish(0, signed_by(OWNER, 1, 9, "[]", "fine")?)?.starts_with("true")
         assert r.say(0, r#"["REQ","z",{"since":9}]"#)?.contains("z fine")
+    }
+}
+
+test "searches go on" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        let r = Room.open(c, 2)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        assert r.publish(0, signed_by(OWNER, 1, 5, "[]", "Good morning")?)? == "true"
+        assert r.publish(0, signed_by(OWNER, 1, 6, "[]", "Good night")?)? == "true"
+        assert r.publish(0, signed_by(OWNER, 4, 7, tag_of(MEMBER)?, "good secret")?)? == "true"
+        for who in 0..2u64 {
+            assert r.say(who, r#"["REQ","s",{"search":"good"}]"#)? == "s Good night, s Good morning, EOSE s"
+            assert r.say(who, r#"["REQ","s",{"search":"GOOD","limit":1}]"#)? == "s Good night, EOSE s"
+            assert r.say(who, r#"["COUNT","c",{"search":"good"}]"#)? == "COUNT c {count:2}"
+            assert r.say(who, r#"["REQ","none",{"search":"!"}]"#)? == "EOSE none"
+        }
+        // What comes in later is searched as well.
+        assert r.publish(0, signed_by(OWNER, 1, 8, "[]", "good day")?)? == "true, s good day"
+        assert r.heard(1) == "s good day"
+        assert r.publish(0, signed_by(OWNER, 1, 9, "[]", "bad day")?)? == "true"
+        assert r.publish(0, signed_by(OWNER, 4, 9, tag_of(MEMBER)?, "good secret too")?)? == "true"
+        assert r.heard(1) == ""
     }
 }

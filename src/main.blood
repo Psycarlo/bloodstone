@@ -108,7 +108,7 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
     defer { std.sys.Fs.Lock.release(move lock) }
     let rules = read_rules(c.dir)?
     if has_id(rules.banned_keys, c.owner) { fail Bad { why: "the owner is banned in ${rules_path(c.dir)}" } }
-    let keys = Keys.random()?
+    let keys = Keys.random(c.searches)?
     let (shelf, w, loaded) = open_shelf(c.dir, keys)?
     let h = Hall.new(move shelf, move w, Gate.new(c, std.crypto.SipKey.random()?, std.sys.Clock.now()), c, members, rules)
     defer { Hall.close(move h) }

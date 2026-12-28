@@ -212,7 +212,7 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
             news.push(News { number: .None, line: event.line.clone(), facts: facts })
         } else {
             try {
-                match w.save(h.shelf, event)? {
+                match w.save_known(h.shelf, event, facts)? {
                     .New { number } => news.push(News { number: .Some(number), line: event.line.clone(), facts: facts }),
                     .Known => message = "duplicate: already have this event",
                     .Older => message = "duplicate: already have a newer version of this event",

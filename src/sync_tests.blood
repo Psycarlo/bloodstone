@@ -281,7 +281,7 @@ test "syncs" {
         assert r.say(0, r#"["NEG-OPEN","m",{},"zz"]"#)? == "NEG-ERR m invalid: expected hex"
         assert r.say(0, r#"["NEG-OPEN","m",{},""]"#)? == "NEG-ERR m invalid: not a negentropy message"
         assert r.say(0, r#"["NEG-OPEN","m",{}]"#)? == "NEG-ERR m invalid: the first message is missing"
-        assert r.say(0, r#"["NEG-OPEN","m",{"search":"x"},"61"]"#)?.starts_with("NEG-ERR m unsupported: ")
+        assert r.say(0, r#"["NEG-OPEN","m",{"find":"x"},"61"]"#)?.starts_with("NEG-ERR m unsupported: ")
         assert r.say(0, r#"["NEG-OPEN","",{},"61"]"#)? == "NEG-ERR  invalid: a subscription's name has 1 to 64 characters"
         assert r.people[0].syncs.len() == 0 && r.people[0].subs.len() == 1
         // One that nobody goes on with is over after a while.

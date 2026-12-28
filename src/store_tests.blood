@@ -13,9 +13,20 @@ priv fn Book.names(b: Book) -> Vec<str> {
 /// What is in a directory, as a new start sees it, and what the start says about it.
 priv fn look(dir: str) -> (Vec<str>, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let (shelf, writer, loaded) = open_shelf(dir, test_keys())?
+    defer { shelf.close() }
+    defer { writer.close() }
     let names = shelf.book.names()
-    writer.close()
-    shelf.close()
+    // The words are in the index, and no others.
+    let words: u64 = 0
+    for i in 0..shelf.book.slots.len() {
+        let slot = shelf.book.slots[i]
+        if slot.state != .Live { continue }
+        let e = with_file(shelf.log) { file => read_event(file, slot.at, slot.len.to_u64())? }?
+        let list = test_keys().words_of(e)
+        for k in 0..list.len() { assert shelf.book.words.has(list[k], i.to_u32()) }
+        words = words + list.len()
+    }
+    assert shelf.book.is_worded(words)
     (names, loaded)
 }
 

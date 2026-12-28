@@ -37,7 +37,7 @@ pub fn Effort.is_over(e: Effort) -> bool { e.spent > e.most }
 
 /// Which part of the filter the lists were picked by.
 @derive(Copy, Eq)
-enum Driver { All, Ids, Authors, Kinds, Pairs, Tag { n: u64 } }
+enum Driver { All, Ids, Authors, Kinds, Pairs, Tag { n: u64 }, Words }
 
 struct Plan { driver: Driver, ranges: Vec<Range>, cost: u64 }
 
@@ -173,11 +173,60 @@ fn Book.shows(b: Book, slot: u32, sight: Sight, mut effort: Effort) -> bool {
     }
 }
 
+/// Whether the event in `slot` has all of the words.
+fn Book.has_words(b: Book, slot: u32, words: Vec<u32>, mut effort: Effort) -> bool {
+    for i in 0..words.len() {
+        effort.add(START)
+        if !b.words.has(words[i], slot) { return false }
+    }
+    true
+}
+
+/// The events of the filter's time that have all of its words, the oldest first, if it is better
+/// to begin with them. For words that are in many events, `None`: going through the events of
+/// `plan` from the newest on, enough that have them turn up soon.
+fn Book.with_words(b: Book, f: Filter, words: Vec<u32>, plan: Plan, most: u64, mut effort: Effort) -> Option<Vec<Entry>> {
+    effort.add(START * words.len())
+    let least: u64 = MAX_NUMBER
+    let rarest: u64 = 0
+    for i in 0..words.len() {
+        let n = b.words.count(b.words.range(words[i]))
+        if n == 0 { return .Some([]) }
+        if n < least {
+            least = n
+            rarest = i
+        }
+    }
+    // If the words are spread evenly, one in `apart` events has them.
+    let apart = b.live / least + 1
+    let steps = if most < plan.cost / apart { most * apart } else { plan.cost }
+    if steps < least { return .None }
+    let others: Vec<u32> = [words[i] for i in 0..words.len() if i != rarest]
+    let all: Vec<Entry> = []
+    let r = b.words.range(words[rarest])
+    while !effort.is_over() && b.words.next(mut r) is .Some(slot) {
+        effort.add(1)
+        let time = b.slots[slot.to_u64()].time
+        if time < f.since || time > f.until || !b.has_words(slot, others, mut effort) { continue }
+        all.push(Entry { hi: 0, back: back_of(time), lo: 0, slot: slot })
+    }
+    all.sort_unstable_by { x, y => if is_before(x, y, b.slots) { .Greater } else { .Less } }
+    .Some(all)
+}
+
 /// Appends what the filter asks for, the newest first. Events that `seen` has are left out, and
 /// the others added to it. Gives up when that takes too much effort.
 fn Book.gather(b: Book, f: Filter, sight: Sight, most: u64, mut seen: Marks, mut found: Vec<Found>, mut effort: Effort) {
     if most == 0 { return }
     let plan = b.plan(f, mut effort)
+    let picked: Vec<Entry> = []
+    if f.words is .Some(words) {
+        if words.len() == 0 { return }
+        if b.with_words(f, words, plan, most, mut effort) is .Some(some) {
+            plan = Plan { driver: .Words, ranges: [], cost: 0 }
+            picked = move some
+        }
+    }
     let heap: Vec<Walk> = Vec.with_capacity(plan.ranges.len())
     for i in 0..plan.ranges.len() {
         let r = plan.ranges[i]
@@ -188,7 +237,8 @@ fn Book.gather(b: Book, f: Filter, sight: Sight, most: u64, mut seen: Marks, mut
     for _ in 0..f.tags.len() { marks.push(Marks.none()) }
     let n: u64 = 0
     let last: Option<u32> = .None
-    while !effort.is_over() && b.pull(mut heap) is .Some(e) {
+    while !effort.is_over() {
+        let e = picked.try_pop() ?? b.pull(mut heap) ?? break
         effort.add(1)
         // The same event under two values of a tag.
         if last == .Some(e.slot) { continue }
@@ -206,6 +256,7 @@ fn Book.gather(b: Book, f: Filter, sight: Sight, most: u64, mut seen: Marks, mut
             }
         }
         if !all || !b.shows(e.slot, sight, mut effort) { continue }
+        if plan.driver != .Words && f.words is .Some(words) && !b.has_words(e.slot, words, mut effort) { continue }
         let twice = false
         if !seen.is_none() {
             twice = seen.has(e.slot)
@@ -237,6 +288,7 @@ pub fn Book.count(b: Book, filters: Vec<Filter>, sight: Sight, mut effort: Effor
         if f.ids is .Some(_) { fields = fields + 1 }
         if f.authors is .Some(_) { fields = fields + 1 }
         if f.kinds is .Some(_) { fields = fields + 1 }
+        if f.words is .Some(_) { fields = fields + 1 }
         if plan.driver == .Pairs { fields = fields - 1 }
         if plan.ranges.len() == 0 { return 0 }
         if plan.ranges.len() == 1 && fields <= 1 && (fields == 0 || plan.driver != .All) { return b.tree.count(plan.ranges[0]) }

@@ -29,13 +29,14 @@ pub struct Book {
     slots: Vec<Slot>,
     free: Vec<u32>,
     tree: Tree,
+    words: Words,
     /// How many events there are to be found.
     live: u64,
     /// The size of their lines, line breaks included.
     live_bytes: u64,
 }
 
-pub fn Book.new(keys: Keys) -> Book { Book { keys: keys, slots: [], free: [], tree: Tree.new(), live: 0, live_bytes: 0 } }
+pub fn Book.new(keys: Keys) -> Book { Book { keys: keys, slots: [], free: [], tree: Tree.new(), words: Words.new(), live: 0, live_bytes: 0 } }
 
 /// What is to be done with an event that arrives.
 pub enum Verdict {
@@ -223,8 +224,7 @@ pub fn Book.targets_of(b: Book, e: Event, told: Told) -> (bool, bool) {
 }
 
 /// Every entry that leads to an event, its address last if it has one.
-fn Keys.entries_of(k: Keys, e: Event, slot: u32) -> Vec<Entry> {
-    let facts = Facts.of(e, k)
+fn Keys.entries_of(k: Keys, e: Event, facts: Facts, slot: u32) -> Vec<Entry> {
     let all: Vec<Entry> = Vec.with_capacity(facts.tags.len() + 8)
     all.push(entry_of(facts.id, e.time, slot))
     all.push(entry_of(k.all(), e.time, slot))
@@ -251,11 +251,8 @@ fn Keys.entries_of(k: Keys, e: Event, slot: u32) -> Vec<Entry> {
     all
 }
 
-/// Takes an event in whose line is at `at` in the file.
-pub fn Book.add(mut b: Book, e: Event, at: u64) { b.put(e, at, b.keys.entries_of(e, 0)) }
-
-/// The same with the event's entries, which still need their slot.
-fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>) {
+/// Adds an event whose line starts at `at`, with its entries, which still need their slot, and its words.
+fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) {
     let size = e.line.len() + 1
     let slot = Slot {
         id: e.id,
@@ -274,6 +271,7 @@ fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>) {
         b.slots.push(slot)
     }
     for i in 0..entries.len() { b.tree.add(Entry { slot: n, ..entries[i] }, b.slots) }
+    for i in 0..words.len() { b.words.add(words[i], n) }
     b.live = b.live + 1
     b.live_bytes = b.live_bytes + size
 }
@@ -282,16 +280,18 @@ fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>) {
 pub fn Book.drop(mut b: Book, slot: u32, e: Event) {
     let state = b.slots[slot.to_u64()].state
     if state == .Free { return }
-    let entries = b.keys.entries_of(e, slot)
+    let facts = Facts.of(e, b.keys)
+    let entries = b.keys.entries_of(e, facts, slot)
     // Of a spent event, only the address is left.
     let from = if state == .Live { 0 } else { entries.len() - 1 }
     for i in from..entries.len() { b.tree.drop(entries[i], b.slots) }
-    if state == .Live { b.forget(e) }
+    if state == .Live { b.forget(e, slot, facts.words) }
     b.slots[slot.to_u64()].state = .Free
     b.free.push(slot)
 }
 
-fn Book.forget(mut b: Book, e: Event) {
+fn Book.forget(mut b: Book, e: Event, slot: u32, words: Vec<u32>) {
+    for i in 0..words.len() { b.words.drop(words[i], slot) }
     b.live = b.live - 1
     b.live_bytes = b.live_bytes - e.line.len() - 1
 }
@@ -304,9 +304,10 @@ pub fn Book.expire(mut b: Book, slot: u32, e: Event) {
         return
     }
     if b.slots[slot.to_u64()].state != .Live { return }
-    let entries = b.keys.entries_of(e, slot)
+    let facts = Facts.of(e, b.keys)
+    let entries = b.keys.entries_of(e, facts, slot)
     for i in 0..entries.len() - 1 { b.tree.drop(entries[i], b.slots) }
-    b.forget(e)
+    b.forget(e, slot, facts.words)
     b.slots[slot.to_u64()].state = .Spent
 }
 
