@@ -101,21 +101,52 @@ Haven's `.env` works too. The way back is `./haven restore -r private team.jsonl
 
 ## Benchmark
 
-The same 20,000 events and the same clients on one machine, against [strfry](https://github.com/hoytech/strfry) (`1.1.4`), [nostr-rs-relay](https://github.com/scsibug/nostr-rs-relay) (`0.10.0`) and [Haven](https://github.com/Psycarlo/haven) (`8f05fd8`) with either of its databases.
+The same 20,000 events and the same clients on one machine. In each table all relays run in the same mode, so Bloodstone's own numbers differ from table to table.
 
-| | Bloodstone | strfry | nostr-rs-relay | Haven, Badger | Haven, LMDB |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Requests per second, 50 events each | **19,700** | 14,000 | 2,120 | 8,900 | 6,640 |
-| Requests per second, by tag | **40,800** | 27,700 | 580 | 18,500 | 12,500 |
-| Requests per second, newest 500 events | **2,390** | 1,700 | 1,810 | 1,000 | 920 |
-| Events written per second | **45,400** | 18,200 | 7,110 | 27,700 | 3,070 |
-| New event reaches 50 listeners | **0.20 ms** | 103 ms | 0.25 ms | 0.29 ms | 0.62 ms |
-| Memory with 1,000 connections, after all of the above | 111 MB | 98 MB | 173 MB | 1,044 MB | **77 MB** |
-| Start | 68 ms | 56 ms | **10 ms** | 162 ms | 16 ms |
+**[strfry](https://github.com/hoytech/strfry)** (`1.1.4`). Both public, and both wait until the drive has an event before they confirm it.
 
-strfry waits until the drive has an event before it confirms it. When Bloodstone does the same (`BLOODSTONE_WAIT_FOR_DISK=true`), it writes 43,300 events per second. By default it doesn't wait, like the others, so a power cut can cost the last events. strfry also collects new events for 100 ms before it sends them on, which is a choice and not a limit.
+| | Bloodstone | strfry |
+| --- | ---: | ---: |
+| Requests per second, 50 events each | **18,450** | 13,990 |
+| Requests per second, by tag | **36,990** | 27,700 |
+| Requests per second, newest 500 events | **2,220** | 1,700 |
+| Events written per second, 16 clients | **42,900** | 18,200 |
+| Events written per second, 1 client | **200** | 159 |
+| New event reaches 50 listeners | **4.1 ms** | 103 ms |
+| Memory at the end | 94 MB | 98 MB |
+| Start | 70 ms | **56 ms** |
 
-Relays that keep their index on disk start faster and can do with less memory. They also held fewer events at the end, 39,000 to 142,000 against 188,000, because they take fewer in the same time.
+strfry collects new events for 100 ms before it sends them on, which is a choice and not a limit. Only 15 MB of its memory is its own, against 91 MB for Bloodstone. The rest is its database file, and the system can take that back.
+
+**[nostr-rs-relay](https://github.com/scsibug/nostr-rs-relay)** (`0.10.0`). Both public, and neither waits for the drive.
+
+| | Bloodstone | nostr-rs-relay |
+| --- | ---: | ---: |
+| Requests per second, 50 events each | **18,300** | 2,120 |
+| Requests per second, by tag | **37,000** | 580 |
+| Requests per second, newest 500 events | **2,230** | 1,810 |
+| Events written per second, 16 clients | **42,500** | 7,110 |
+| Events written per second, 1 client | **16,600** | 5,510 |
+| New event reaches 50 listeners | 0.23 ms | 0.25 ms |
+| Memory at the end | **111 MB** | 173 MB |
+| Start | 68 ms | **10 ms** |
+
+**[Haven](https://github.com/Psycarlo/haven)** (`8f05fd8`), with either of its databases. Both private, every client logs in, and neither waits for the drive.
+
+| | Bloodstone | Haven, Badger | Haven, LMDB |
+| --- | ---: | ---: | ---: |
+| Requests per second, 50 events each | **19,700** | 8,900 | 6,640 |
+| Requests per second, by tag | **40,800** | 18,500 | 12,500 |
+| Requests per second, newest 500 events | **2,390** | 1,000 | 920 |
+| Events written per second, 16 clients | **45,400** | 27,700 | 3,070 |
+| Events written per second, 1 client | **26,600** | 12,700 | 3,200 |
+| New event reaches 50 listeners | **0.20 ms** | 0.29 ms | 0.62 ms |
+| Memory at the end | 111 MB | 1,044 MB | **77 MB** |
+| Start | 68 ms | 162 ms | **16 ms** |
+
+Bloodstone reads its whole file at the start and keeps every index in memory. Relays that keep their index on the drive start faster, and Haven with LMDB also needs less memory. It held fewer events at the end though, 39,000 against 188,000, because it takes fewer in the same time.
+
+By default Bloodstone doesn't wait for the drive, so a power cut can cost the last events. `BLOODSTONE_WAIT_FOR_DISK=true` makes it wait, as in the first table.
 
 <details>
 <summary>How this was measured</summary>
@@ -125,8 +156,8 @@ Relays that keep their index on disk start faster and can do with less memory. T
 - **Machine:** Apple M4, 10 cores, 16 GB, macOS. Client and relay on the same machine, one relay at a time. Median of 3 runs.
 - **Events:** generated, about 700 bytes each, all by members. They fit in memory, so a relay with millions of events will look different.
 - **Requests:** 16 clients that each ask again as soon as they have the answer. By tag, an answer has 20 events.
-- **Writing:** each of the 16 clients has 32 events on the way at any time. A single client that waits for each answer writes 26,600 events per second to Bloodstone, 159 to strfry, 5,510 to nostr-rs-relay, and 12,700 or 3,200 to Haven. If Bloodstone waits for the drive, it is 215. macOS is slow at this, so expect more on Linux.
-- **Bloodstone:** as a private relay, with clients that have logged in. As a public one without login it answered 18,300, 37,000 and 2,230 requests and wrote 42,500 events per second.
+- **Writing:** each of the 16 clients has 32 events on the way at any time. The single client waits for each answer. macOS is slow at bringing data to the drive, so the 200 and 159 should be higher on Linux.
+- **Memory:** with 1,000 connections, after all the other tests.
 - **strfry and nostr-rs-relay:** built from source with the settings they ship with, except that strfry was told to accept old events. nostr-rs-relay left 12 to 19 requests per run without an answer.
 - **Haven:** only its private relay was running (`RELAYS="private"`), with the default database settings. With `BADGER_PROFILE="low-memory"` it used 406 MB, started in 78 ms, read about 5% fewer events and wrote 13% fewer (one run).
 - **Not measured:** Linux, slow networks, and days of use.
