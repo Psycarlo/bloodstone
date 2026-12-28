@@ -187,9 +187,14 @@ pub fn Facts.of(e: Event, keys: Keys) -> Facts {
     Facts { id: keys.id(e.id), author: keys.author(e.author), kind: e.kind, time: e.time, tags: tags }
 }
 
+/// Whether a sorted list has the kind.
 fn has_kind(list: Vec<u64>, kind: u64) -> bool {
-    for i in 0..list.len() {
-        if list[i] == kind { return true }
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid] == kind { return true }
+        if list[mid] < kind { low = mid + 1 } else { high = mid }
     }
     false
 }
@@ -211,4 +216,38 @@ pub fn Filter.matches(f: Filter, e: Facts) -> bool {
         if !any { return false }
     }
     true
+}
+
+/// Direct messages and gift wraps (NIP-04, NIP-59). Unless the relay is private, only those they
+/// are from or for get to see them.
+fn is_sealed(kind: u64) -> bool { kind == 4 || kind == 1059 || kind == 21059 }
+
+/// Whether a filter asks for such a kind by name.
+fn Filter.names_sealed(f: Filter) -> bool {
+    if f.kinds is .Some(list) {
+        for i in 0..list.len() {
+            if is_sealed(list[i]) { return true }
+        }
+    }
+    false
+}
+
+/// Which of the sealed events somebody gets to see: those they wrote, and those with a `p` tag
+/// that names them.
+@derive(Copy)
+pub enum Sight { All, Nothing, Own { author: Key, tagged: Key } }
+
+fn Keys.sight_of(k: Keys, user: [u8; 32]) -> Sight {
+    let name = std.bytes.Bytes.with_capacity(64)
+    push_hex(mut name, user[0..32])
+    .Own { author: k.author(user[0..32]), tagged: k.tag('p', name.view_of()) }
+}
+
+fn Sight.includes(s: Sight, e: Facts) -> bool {
+    if !is_sealed(e.kind) { return true }
+    match s {
+        .All => true,
+        .Nothing => false,
+        .Own { author, tagged } => e.author == author || has_key(e.tags, tagged),
+    }
 }

@@ -11,7 +11,20 @@ pub const MAX_SUBS: u64 = 256
 
 const MAX_FILTERS: u64 = 100
 
-/// How many events of a client may be on their way to the disk before it has to wait.
+/// The same for those who aren't members, and how many events they get for each filter.
+const GUEST_SUBS: u64 = 32
+const GUEST_FILTERS: u64 = 10
+const GUEST_LIMIT: u64 = 1000
+
+/// How long an event of theirs may be, in bytes, and how far in the future, in seconds.
+const GUEST_EVENT: u64 = 131072
+const GUEST_AHEAD: u64 = 900
+
+/// A question of theirs counts once more for every so many entries of the index it goes through.
+/// That takes about as long as an ordinary question.
+const ENTRIES_PER_REQUEST: u64 = 10000
+
+/// How many events of a client may be on their way to the file before it has to wait.
 const MAX_PENDING: u64 = 64
 
 /// How many answers a client may have on their way before it has to wait.
@@ -53,6 +66,8 @@ struct Sub {
 pub struct Session {
     challenge: str,
     user: Option<[u8; 32]>,
+    /// The sealed events that this user is part of.
+    own: Sight,
     /// The number that the client's address is counted by.
     client: u64,
     subs: Vec<Sub>,
@@ -65,7 +80,7 @@ pub struct Session {
 }
 
 pub fn Session.new(move challenge: str, client: u64) -> Session {
-    Session { challenge: challenge, user: .None, client: client, subs: [], turn: 0, pending: 0, held: .None }
+    Session { challenge: challenge, user: .None, own: .Nothing, client: client, subs: [], turn: 0, pending: 0, held: .None }
 }
 
 /// How much memory the subscriptions take, with their answers and the news behind them, and the
@@ -156,11 +171,18 @@ fn chars_in(quoted: [u8]) -> u64 {
     n
 }
 
+/// Logged in as a member.
+fn Session.is_member(s: Session, members: Members) -> bool {
+    if s.user is .Some(user) { members.has(user) } else { false }
+}
+
+/// Which sealed events this client gets to see.
+fn Session.sight(s: Session, c: Config) -> Sight { if c.is_private() { .All } else { s.own } }
+
 /// Why this client may not read, if so.
-fn Session.reading_problem(s: Session, members: Members) -> Option<str> {
-    let .Some(user) = s.user else { return .Some("auth-required: you must be authenticated to query this relay") }
-    if !members.has(user) { return .Some("restricted: you must be whitelisted to query this relay") }
-    .None
+fn Session.reading_problem(s: Session, w: Worker) -> Option<str> {
+    if w.config.public_read || s.is_member(w.members) { return .None }
+    .Some(if s.user is .None { "auth-required: you must be authenticated to query this relay" } else { "restricted: you must be whitelisted to query this relay" })
 }
 
 /// A repost of an event that is only for the relays its author chose (NIP-70). The reposted event
@@ -178,6 +200,48 @@ fn embeds_protected(e: Event) -> bool {
 fn has_media(e: Event) -> bool {
     let raw = e.content_text()
     find_bytes(raw, b"data:image/", 0) is .Some(_) || find_bytes(raw, b"data:video/", 0) is .Some(_)
+}
+
+/// Whether an event has a `p` tag with a member's key.
+fn names_member(e: Event, members: Members) -> bool {
+    let text = e.tags_text()
+    let at: u64 = 0
+    while next_tag(text, mut at) is .Some(tag) {
+        if tag.items < 2 || tag.value.len != 64 || !is_word(cut(text, tag.name), "p") { continue }
+        let key: [u8; 32] = [0; 32]
+        // From the quote before it.
+        let from = tag.value.off.to_u64() - 1
+        let read = try {
+            take_hex(text, mut from, mut key[0..32])?
+            true
+        } catch { Bad { .. } => false }
+        if read && members.has(key) { return true }
+    }
+    false
+}
+
+/// Why an event is too much from somebody who isn't a member.
+fn excess_of(e: Event) -> Option<str> needs { std.sys.Clock } {
+    if e.line.len() > GUEST_EVENT { return .Some("invalid: event is longer than $GUEST_EVENT bytes") }
+    // It would stay on top of the newest events.
+    if e.time > seconds_now() + GUEST_AHEAD { return .Some("invalid: created_at is too far in the future") }
+    .None
+}
+
+/// Which events of others the relay admits to having when this client wants them deleted.
+fn Session.told(s: Session, w: Worker) -> Told {
+    if w.config.is_private() { return .All }
+    if s.reading_problem(w) is .None { .Unsealed } else { .Nothing }
+}
+
+/// Why somebody who isn't a member may not send an event by somebody else who isn't.
+fn Session.stranger_problem(s: Session, w: Worker, e: Event) -> Option<str> {
+    if !w.config.public_write {
+        return .Some(if s.user is .None { "auth-required: you must be authenticated to post to this relay" } else { "restricted: you must be whitelisted to post to this relay" })
+    }
+    // Nobody else could read it.
+    if !w.config.public_read && !names_member(e, w.members) { return .Some("restricted: only events that tag a member of this relay") }
+    .None
 }
 
 /// Why an event is refused, if it is.
@@ -208,16 +272,21 @@ fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> 
         if member { g.by_key.allows(std.crypto.SipKey.hash24(g.key, user[0..32]), now) } else { g.by_address.allows(s.client, now) }
     }
     if !allowed { return .Some("rate-limited: slow down, please") }
+    let guest = !member && !w.members.has(e.author)
+    if guest && w.config.public_write {
+        if excess_of(e) is .Some(why) { return .Some(why) }
+    }
     let others = false
     if e.kind == DELETION {
-        let (mine, theirs) = h.shelf.with { x => x.book.targets_of(e) }
+        let told = s.told(w)
+        let (mine, theirs) = h.shelf.with { x => x.book.targets_of(e, told) }
         // Whoever wrote something here may take it back, member or not.
         if mine && !theirs { return .None }
         others = theirs
     }
     // A member may also bring what others wrote, such as a gift wrap or a saved note.
-    if !member && !w.members.has(e.author) {
-        return .Some(if s.user is .None { "auth-required: you must be authenticated to post to this relay" } else { "restricted: you must be whitelisted to post to this relay" })
+    if guest {
+        if s.stranger_problem(w, e) is .Some(why) { return .Some(why) }
     }
     if others { return .Some("blocked: you are not the author of this event") }
     .None
@@ -249,14 +318,15 @@ fn Session.take_login(mut s: Session, w: Worker, h: Hall, e: Event, mut out: std
         return
     }
     s.user = .Some(e.author)
+    s.own = w.keys.sight_of(e.author)
     push_ok(mut out, e.id, true, "")
-    s.check_access(w.members, h.inboxes[w.server], mut out)
+    s.check_access(w, h.inboxes[w.server], mut out)
 }
 
 /// Ends the subscriptions of a client that may not read anymore.
-fn Session.check_access(mut s: Session, members: Members, inbox: std.sync.Mutex<Inbox>, mut out: std.bytes.Bytes) {
+fn Session.check_access(mut s: Session, w: Worker, inbox: std.sync.Mutex<Inbox>, mut out: std.bytes.Bytes) {
     if s.subs.len() == 0 { return }
-    let .Some(why) = s.reading_problem(members) else { return }
+    let .Some(why) = s.reading_problem(w) else { return }
     for i in 0..s.subs.len() { push_closed(mut out, s.subs[i].id.view_of(), why) }
     s.leave(inbox)
 }
@@ -277,11 +347,11 @@ fn Session.unsubscribe(mut s: Session, id: [u8], inbox: std.sync.Mutex<Inbox>) {
     }
 }
 
-/// The filters at the end of a message.
-fn take_filters(raw: [u8], mut at: u64, keys: Keys) -> Vec<Filter> fails { Bad } {
+/// The filters at the end of a message, `most` at most.
+fn take_filters(raw: [u8], mut at: u64, keys: Keys, most: u64) -> Vec<Filter> fails { Bad } {
     let all: Vec<Filter> = []
     while take_mark(raw, mut at, ',') {
-        if all.len() == MAX_FILTERS { fail Bad { why: "more than $MAX_FILTERS filters" } }
+        if all.len() == most { fail Bad { why: "more than $most filters" } }
         all.push(take_filter(raw, mut at, keys)?)
     }
     need_mark(raw, mut at, ']', "a message is a JSON list")?
@@ -290,28 +360,52 @@ fn take_filters(raw: [u8], mut at: u64, keys: Keys) -> Vec<Filter> fails { Bad }
     all
 }
 
+/// Lets a guest pay for a question that took long: everyone else had to wait meanwhile.
+fn Hall.charge(h: Hall, client: u64, looked: u64) {
+    if looked >= ENTRIES_PER_REQUEST { h.gate.with { mut g => g.requests.charge(client, looked / ENTRIES_PER_REQUEST) } }
+}
+
 /// Answers a REQ or COUNT, whose name is `id`. The filters start at `at`.
-fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes) {
+fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) {
     // A name that is used again is a new subscription.
     if !counts { s.unsubscribe(id.view_of(), h.inboxes[w.server]) }
     if chars_in(id.view_of()) == 0 || chars_in(id.view_of()) > MAX_SUB_ID {
         push_closed(mut out, id.view_of(), "invalid: a subscription's name has 1 to $MAX_SUB_ID characters")
         return
     }
-    if s.reading_problem(w.members) is .Some(why) {
+    if s.reading_problem(w) is .Some(why) {
         if why.starts_with("auth-required:") { s.push_challenge(mut out) }
         push_closed(mut out, id.view_of(), why)
         return
     }
+    let guest = !s.is_member(w.members)
+    if guest {
+        let allowed = h.gate.with { mut g => g.requests.allows(s.client, now) }
+        if !allowed {
+            push_closed(mut out, id.view_of(), "rate-limited: slow down, please")
+            return
+        }
+    }
     let from = at
-    let filters = try { take_filters(raw, mut from, w.keys)? } catch {
+    let filters = try { take_filters(raw, mut from, w.keys, if guest { GUEST_FILTERS } else { MAX_FILTERS })? } catch {
         Bad { why } => {
             push_closed(mut out, id.view_of(), if why.starts_with("unsupported:") { why } else { "invalid: $why" })
             return
         }
     }
+    let sight = s.sight(w.config)
+    if sight is .Nothing {
+        for i in 0..filters.len() {
+            if !filters[i].names_sealed() { continue }
+            s.push_challenge(mut out)
+            push_closed(mut out, id.view_of(), "auth-required: direct messages are only for those they are from or for")
+            return
+        }
+    }
     if counts {
-        let n = h.shelf.with { x => x.book.count(filters) }
+        let looked: u64 = 0
+        let n = h.shelf.with { x => x.book.count(filters, sight, mut looked) }
+        if guest { h.charge(s.client, looked) }
         let text = std.bytes.Bytes.new()
         text.push_str("[\"COUNT\",")
         text.push_bytes(id.view_of())
@@ -319,13 +413,18 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
         push_text(mut out, text)
         return
     }
-    if s.subs.len() == MAX_SUBS {
-        push_closed(mut out, id.view_of(), "blocked: more than $MAX_SUBS subscriptions")
+    let most = if guest { GUEST_SUBS } else { MAX_SUBS }
+    if s.subs.len() >= most {
+        push_closed(mut out, id.view_of(), "blocked: more than $most subscriptions")
         return
+    }
+    if guest {
+        for i in 0..filters.len() { filters[i].limit = .Some(min_u64(filters[i].limit ?? GUEST_LIMIT, GUEST_LIMIT)) }
     }
     // Before the search: what is saved after it has to come as news.
     h.inboxes[w.server].with { mut b => b.listeners = b.listeners + 1 }
-    let (answer, saves) = ask(h.shelf, mut w.pins, filters)
+    let (answer, saves) = ask(h.shelf, mut w.pins, filters, sight)
+    if guest { h.charge(s.client, answer.looked) }
     let size: u64 = 0
     for i in 0..filters.len() { size = size + filters[i].size() }
     s.subs.push(Sub { id: id, filters: filters, size: size, saves: saves, answer: .Some(answer), later: std.bytes.Bytes.new() })
@@ -360,7 +459,7 @@ fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw:
             copy.push_bytes(raw)
             s.held = .Some(copy)
         } else {
-            s.take_question(mut w, h, counts, move id, raw, at, mut out)
+            s.take_question(mut w, h, counts, move id, raw, at, mut out, now)
         }
     } catch { Bad { why } => push_notice(mut out, "invalid: $why") }
 }
@@ -418,7 +517,8 @@ fn Session.go_on(mut s: Session, w: Worker, h: Hall, mut out: std.bytes.Bytes) -
 }
 
 /// Passes an event on to the subscriptions that want it. False when none does.
-fn Session.tell(mut s: Session, news: News, mut out: std.bytes.Bytes) -> bool {
+fn Session.tell(mut s: Session, c: Config, news: News, mut out: std.bytes.Bytes) -> bool {
+    if !s.sight(c).includes(news.facts) { return false }
     let any = false
     for i in 0..s.subs.len() {
         if news.number is .Some(n) {

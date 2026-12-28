@@ -198,8 +198,12 @@ pub fn Book.judge(b: Book, e: Event) -> Verdict {
     .Keep { gone: gone }
 }
 
+/// Which events of others somebody may learn about by trying to delete them.
+@derive(Copy, Eq)
+pub enum Told { All, Unsealed, Nothing }
+
 /// Whether a deletion names stored events of its own author, and of others.
-pub fn Book.targets_of(b: Book, e: Event) -> (bool, bool) {
+pub fn Book.targets_of(b: Book, e: Event, told: Told) -> (bool, bool) {
     let own = false
     let others = false
     let author = b.keys.author(e.author).hi
@@ -208,42 +212,50 @@ pub fn Book.targets_of(b: Book, e: Event) -> (bool, bool) {
         let .Some(slot) = b.slot_of(e, targets[i]) else { continue }
         let old = b.slots[slot.to_u64()]
         if old.state != .Live || (targets[i] is .Address { .. } && old.time > e.time) { continue }
-        if old.author != author { others = true } else if old.kind.to_u64() != DELETION { own = true }
+        let kind = old.kind.to_u64()
+        if old.author == author {
+            if kind != DELETION { own = true }
+        } else if told == .All || (told == .Unsealed && !is_sealed(kind)) {
+            others = true
+        }
     }
     (own, others)
 }
 
 /// Every entry that leads to an event, its address last if it has one.
-fn Book.entries_of(b: Book, e: Event, slot: u32) -> Vec<Entry> {
-    let facts = Facts.of(e, b.keys)
+fn Keys.entries_of(k: Keys, e: Event, slot: u32) -> Vec<Entry> {
+    let facts = Facts.of(e, k)
     let all: Vec<Entry> = Vec.with_capacity(facts.tags.len() + 8)
     all.push(entry_of(facts.id, e.time, slot))
-    all.push(entry_of(b.keys.all(), e.time, slot))
+    all.push(entry_of(k.all(), e.time, slot))
     all.push(entry_of(facts.author, e.time, slot))
-    all.push(entry_of(b.keys.kind(e.kind), e.time, slot))
-    all.push(entry_of(b.keys.pair(facts.author, e.kind), e.time, slot))
+    all.push(entry_of(k.kind(e.kind), e.time, slot))
+    all.push(entry_of(k.pair(facts.author, e.kind), e.time, slot))
     for i in 0..facts.tags.len() { all.push(entry_of(facts.tags[i], e.time, slot)) }
-    if e.expires() is .Some(time) { all.push(entry_of(b.keys.expiry(), time, slot)) }
+    if e.expires() is .Some(time) { all.push(entry_of(k.expiry(), time, slot)) }
     let targets = e.targets()
     let deletions: Vec<Key> = []
     for i in 0..targets.len() {
         match targets[i] {
-            .Id { id } => deletions.push(b.keys.id_deletion(id, e.author)),
+            .Id { id } => deletions.push(k.id_deletion(id, e.author)),
             .Address { kind, author, d } => {
                 if std.bytes.eq(author, e.author) {
-                    deletions.push(b.keys.address_deletion(kind, author, cut(e.tags_text(), d)))
+                    deletions.push(k.address_deletion(kind, author, cut(e.tags_text(), d)))
                 }
             }
         }
     }
     sort_keys(mut deletions)
     for i in 0..deletions.len() { all.push(entry_of(deletions[i], e.time, slot)) }
-    if has_address(e.kind) { all.push(entry_of(b.keys.address(e.kind, e.author, e.d()), e.time, slot)) }
+    if has_address(e.kind) { all.push(entry_of(k.address(e.kind, e.author, e.d()), e.time, slot)) }
     all
 }
 
 /// Takes an event in whose line is at `at` in the file.
-pub fn Book.add(mut b: Book, e: Event, at: u64) {
+pub fn Book.add(mut b: Book, e: Event, at: u64) { b.put(e, at, b.keys.entries_of(e, 0)) }
+
+/// The same with the event's entries, which still need their slot.
+fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>) {
     let size = e.line.len() + 1
     let slot = Slot {
         id: e.id,
@@ -261,8 +273,7 @@ pub fn Book.add(mut b: Book, e: Event, at: u64) {
     } else {
         b.slots.push(slot)
     }
-    let entries = b.entries_of(e, n)
-    for i in 0..entries.len() { b.tree.add(entries[i], b.slots) }
+    for i in 0..entries.len() { b.tree.add(Entry { slot: n, ..entries[i] }, b.slots) }
     b.live = b.live + 1
     b.live_bytes = b.live_bytes + size
 }
@@ -271,7 +282,7 @@ pub fn Book.add(mut b: Book, e: Event, at: u64) {
 pub fn Book.drop(mut b: Book, slot: u32, e: Event) {
     let state = b.slots[slot.to_u64()].state
     if state == .Free { return }
-    let entries = b.entries_of(e, slot)
+    let entries = b.keys.entries_of(e, slot)
     // Of a spent event, only the address is left.
     let from = if state == .Live { 0 } else { entries.len() - 1 }
     for i in from..entries.len() { b.tree.drop(entries[i], b.slots) }
@@ -293,7 +304,7 @@ pub fn Book.expire(mut b: Book, slot: u32, e: Event) {
         return
     }
     if b.slots[slot.to_u64()].state != .Live { return }
-    let entries = b.entries_of(e, slot)
+    let entries = b.keys.entries_of(e, slot)
     for i in 0..entries.len() - 1 { b.tree.drop(entries[i], b.slots) }
     b.forget(e)
     b.slots[slot.to_u64()].state = .Spent

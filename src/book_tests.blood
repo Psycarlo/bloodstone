@@ -62,17 +62,23 @@ fn filters_of(text: str) -> Vec<Filter> fails { Bad } {
     all
 }
 
+fn Pile.count(s: Pile, filters: str) -> u64 fails { Bad } {
+    let looked: u64 = 0
+    s.book.count(filters_of(filters)?, .All, mut looked)
+}
+
 /// The contents of the events that filters find, in order.
 fn Pile.find(s: Pile, filters: str) -> str fails { Bad } {
     let all = filters_of(filters)?
-    let found = s.book.query(all)
+    let looked: u64 = 0
+    let found = s.book.query(all, .All, mut looked)
     let out = ""
     for i in 0..found.len() {
         let e = parse_event(s.file.view_range(found[i].at, found[i].at + found[i].len.to_u64()))?
         if i > 0 { out.push(" ") }
         out.push(std.text.from_utf8_lossy(e.content_text()).replace("\"", ""))
     }
-    let count = s.book.count(all)
+    let count = s.book.count(all, .All, mut looked)
     // Limits don't matter to counts.
     if filters.contains("limit") { assert count >= found.len() } else { assert count == found.len() }
     out
@@ -116,6 +122,18 @@ test "events are found by all they have" {
     assert s.find("{\"kinds\":[7]},{\"authors\":[\"${author(1)}\"]}")? == "b a"
 }
 
+test "kinds are found in lists of any order" {
+    let text = b"[7,1,65535,7,30023,0,4,1059,3]"
+    let at: u64 = 0
+    let list = take_kinds(text, mut at)?
+    assert list.len() == 8
+    for kind in 0..70000u64 {
+        let wanted = kind == 0 || kind == 1 || kind == 3 || kind == 4 || kind == 7 || kind == 1059 || kind == 30023 || kind == 65535
+        assert has_kind(list, kind) == wanted
+    }
+    assert !has_kind([], 1)
+}
+
 test "deleted events stay deleted" {
     let s = Pile.new()
     let note = made(1, 1, 100, "[]", "note")?
@@ -138,16 +156,23 @@ test "others cannot delete" {
     assert s.offer(note)? == "kept"
     assert s.offer(card)? == "kept"
     let theirs = made(2, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"],[\"a\",\"30302:${author(1)}:x\"]]", "theirs")?
-    assert s.book.targets_of(theirs) == (false, true)
+    assert s.book.targets_of(theirs, .All) == (false, true)
+    assert s.book.targets_of(theirs, .Unsealed) == (false, true)
+    assert s.book.targets_of(theirs, .Nothing) == (false, false)
     assert s.offer(theirs)? == "kept"
     assert s.find("{}")? == "theirs note card" || s.find("{}")? == "theirs card note"
     assert s.offer(note)? == "known"
     assert s.offer(made(1, 30302, 101, "[[\"d\",\"x\"]]", "card2")?)? == "kept"
-    assert s.book.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?) == (true, false)
+    assert s.book.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?, .Nothing) == (true, false)
     // A deletion can't be deleted, and is no reason to let a stranger write.
-    assert s.book.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?) == (false, false)
+    assert s.book.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?, .All) == (false, false)
     assert s.offer(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "no")?)? == "kept"
     assert s.find("{\"ids\":[\"${hex_of(theirs.id)}\"]}")? == "theirs"
+    let letter = made(1, 1059, 100, "[]", "letter")?
+    assert s.offer(letter)? == "kept"
+    let nosy = made(2, 5, 300, "[[\"e\",\"${hex_of(letter.id)}\"]]", "nosy")?
+    assert s.book.targets_of(nosy, .All) == (false, true)
+    assert s.book.targets_of(nosy, .Unsealed) == (false, false)
 }
 
 test "one version is kept" {
@@ -179,14 +204,14 @@ test "addresses are deleted up to the deletion's time" {
     assert s.offer(made(1, 30302, 100, "[]", "none")?)? == "kept"
     assert s.offer(made(1, 5, 110, "[[\"a\",\"30302:${author(1)}:card-1\"]]", "d")?)? == "kept"
     assert s.find("{\"kinds\":[30302],\"#d\":[\"card-10\"]}")? == "ten"
-    assert s.book.count(filters_of("{\"kinds\":[30302]}")?) == 2
+    assert s.count("{\"kinds\":[30302]}")? == 2
     assert s.offer(made(1, 30302, 110, "[[\"d\",\"card-1\"]]", "one")?)? == "deleted"
     assert s.offer(made(1, 30302, 111, "[[\"d\",\"card-1\"]]", "new")?)? == "kept"
     assert s.offer(made(1, 5, 110, "[[\"a\",\"30302:${author(1)}:card-1\"]]", "d again")?)? == "kept"
     assert s.find("{\"#d\":[\"card-1\"]}")? == "new"
     // Without a `d` tag, the address ends in nothing.
     assert s.offer(made(1, 5, 112, "[[\"a\",\"30302:${author(1)}:\"]]", "d")?)? == "kept"
-    assert s.book.count(filters_of("{\"kinds\":[30302]}")?) == 2
+    assert s.count("{\"kinds\":[30302]}")? == 2
     let odd = [
         "30302:${author(1)}", "30302", "", ":::", "1:${author(1)}:card-1", "x:${author(1)}:card-1", ":${author(1)}:card-1",
         "300000302:${author(1)}:card-1", "30302:${author(1).replace("0", "X")}:card-1", "30302:abc:card-1",
@@ -225,7 +250,7 @@ test "expired events go, and don't let older versions back in" {
     let slot = s.book.expired(1000, 10)[0]
     s.book.expire(slot, last)
     let deletion = made(2, 5, 200, "[[\"a\",\"30023:${author(2)}:x\"]]", "d")?
-    assert s.book.targets_of(deletion) == (false, false)
+    assert s.book.targets_of(deletion, .All) == (false, false)
     assert s.offer(deletion)? == "kept"
     assert s.offer(last)? == "deleted"
 }
@@ -252,9 +277,9 @@ test "random events and filters" (seed: u64) {
     let state = seed * 7919 + 1
     let s = Pile.new()
     let all: Vec<Event> = []
-    let kinds: [u64; 5] = [1, 7, 0, 30023, 5]
+    let kinds: [u64; 7] = [1, 7, 0, 30023, 5, 4, 1059]
     for n in 0..1500 {
-        let kind = kinds[roll(mut state, 5)]
+        let kind = kinds[roll(mut state, 7)]
         let tags = "["
         for t in 0..roll(mut state, 4) {
             if t > 0 { tags.push(",") }
@@ -288,7 +313,7 @@ test "random events and filters" (seed: u64) {
     let facts: Vec<Facts> = [Facts.of(e, keys) for e in left]
     for _ in 0..300 {
         let parts: Vec<str> = []
-        if roll(mut state, 2) == 0 { parts.push("\"kinds\":${pick_list(mut state, 3) { n => "${[1u64, 7, 0, 30023, 5][n % 5]}" }}") }
+        if roll(mut state, 2) == 0 { parts.push("\"kinds\":${pick_list(mut state, 3) { n => "${[1u64, 7, 0, 30023, 5, 4, 1059][n % 7]}" }}") }
         if roll(mut state, 2) == 0 { parts.push("\"authors\":${pick_list(mut state, 3) { n => "\"${author((n % 5).to_u8())}\"" }}") }
         if roll(mut state, 2) == 0 { parts.push("\"#t\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
         if roll(mut state, 3) == 0 { parts.push("\"#p\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
@@ -303,14 +328,23 @@ test "random events and filters" (seed: u64) {
         let limit = roll(mut state, 20) + 1
         let full = filters_of("$text}")?
         let want: Vec<u64> = []
-        for i in 0..left.len() {
-            if full[0].matches(facts[i]) { want.push(i) }
+        // For everybody, for nobody in particular, and for one of the authors, whom tags call "v3".
+        let sight: Sight = match roll(mut state, 3) {
+            0 => .All,
+            1 => .Nothing,
+            _ => .Own { author: keys.author([roll(mut state, 4).to_u8(); 32]), tagged: keys.tag('p', b"v3") },
         }
-        assert s.book.count(full) == want.len()
+        for i in 0..left.len() {
+            if full[0].matches(facts[i]) && sight.includes(facts[i]) { want.push(i) }
+        }
+        let looked: u64 = 0
+        assert s.book.count(full, sight, mut looked) == want.len()
         if parts.len() > 0 { text.push(",") }
         text.push("\"limit\":$limit}")
-        let found = s.book.query(filters_of(text)?)
+        looked = 0
+        let found = s.book.query(filters_of(text)?, sight, mut looked)
         assert found.len() == (if want.len() < limit { want.len() } else { limit })
+        assert looked >= found.len()
         for i in 0..found.len() {
             let line = s.file.view_range(found[i].at, found[i].at + found[i].len.to_u64())
             assert std.bytes.eq(line, left[want[i]].line.view_of())

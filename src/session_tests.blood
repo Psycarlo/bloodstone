@@ -66,13 +66,13 @@ fn test_config() -> Config needs { Secp, Signing } fails { Bad, NoSecp } {
 
 linear struct Room { w: Worker, h: Hall, people: Vec<Session>, out: Vec<std.bytes.Bytes> }
 
-fn Room.open(c: Config, clients: u64) -> Room needs { std.sys.Fs, std.sys.Clock, Secp, Signing } fails { std.sys.IoError, NoSecp } {
+fn Room.open(c: Config, clients: u64) -> Room needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, Secp, Signing } fails { std.sys.IoError, NoSecp } {
     let members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
     let secp = SecpContext.open()?
     errdefer { SecpContext.close(move secp) }
     std.sys.Fs.make_dir_all("/d")?
     let (shelf, writer, _) = open_shelf("/d", test_keys())?
-    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1)
+    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1, c.waits)
     let w = Worker { server: 0, config: c.clone(), keys: test_keys(), members: members, pins: Pins.new(), secp: move secp }
     Room {
         w: move w,
@@ -99,7 +99,7 @@ fn Room.settle(mut r: Room) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Se
             push_ok(mut r.out[who], d.id, d.accepted, d.message)
         }
         for n in 0..news.len() {
-            for i in 0..r.people.len() { r.people[i].tell(news[n], mut r.out[i]) }
+            for i in 0..r.people.len() { r.people[i].tell(r.w.config, news[n], mut r.out[i]) }
         }
         let more = false
         for i in 0..r.people.len() {
@@ -114,7 +114,7 @@ fn Room.settle(mut r: Room) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Se
 /// What happens to a client when the members change.
 fn Room.recheck(mut r: Room, who: u64) { recheck_one(mut r.people[who], r.w, r.h, mut r.out[who]) }
 
-fn recheck_one(mut s: Session, w: Worker, h: Hall, mut out: std.bytes.Bytes) { s.check_access(w.members, h.inboxes[0], mut out) }
+fn recheck_one(mut s: Session, w: Worker, h: Hall, mut out: std.bytes.Bytes) { s.check_access(w, h.inboxes[0], mut out) }
 
 /// A client says something, and nothing else happens yet.
 fn Room.tell(mut r: Room, who: u64, text: str) needs { std.sys.Clock, Secp } {
@@ -210,7 +210,7 @@ const TO_POST: str = "auth-required: you must be authenticated to post to this r
 const NOT_TO_POST: str = "restricted: you must be whitelisted to post to this relay"
 
 test "strangers learn nothing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 3)?
         defer { Room.close(move r) }
         assert r.log_in(0, MEMBER)? == "true"
@@ -237,8 +237,254 @@ test "strangers learn nothing" {
     }
 }
 
+const SEALED: str = "auth-required: direct messages are only for those they are from or for"
+
+/// A tag that names somebody.
+fn tag_of(by: u8) -> str needs { Secp, Signing } fails { NoSecp } { "[[\"p\",\"${hex_of(key_of(by)?)}\"]]" }
+
+test "anyone may read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        let r = Room.open(c, 4)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true" && r.log_in(2, 9)? == "true"
+        assert r.publish(0, signed_by(OWNER, 1, 1, "[]", "hello")?)? == "true"
+        for who in 0..4 { assert r.say(who, r#"["REQ","a",{}]"#)? == "a hello, EOSE a" }
+        // But not write.
+        assert r.publish(3, signed_by(9, 1, 2, "[]", "spam")?)? == "AUTH challenge3, false $TO_POST"
+        assert r.publish(2, signed_by(9, 1, 2, "[]", "spam")?)? == "false $NOT_TO_POST"
+        // From the owner to number 9: nobody else hears of it, not even another member.
+        let message = signed_by(OWNER, 4, 3, tag_of(9)?, "psst")?
+        assert r.publish(0, message)? == "true, a psst"
+        assert r.heard(1) == "" && r.heard(2) == "a psst" && r.heard(3) == ""
+        // Gift wraps don't say who they are from. One that isn't kept comes the same way.
+        assert r.publish(0, signed_by(8, 1059, 4, tag_of(MEMBER)?, "wrapped")?)? == "true"
+        assert r.publish(0, signed_by(8, 21059, 5, tag_of(MEMBER)?, "typing")?)? == "true"
+        assert r.heard(1) == "a wrapped, a typing" && r.heard(2) == "" && r.heard(3) == ""
+        let answers = ["b psst, b hello, EOSE b", "b wrapped, b hello, EOSE b", "b psst, b hello, EOSE b", "b hello, EOSE b"]
+        for who in 0..4 {
+            assert r.say(who, r#"["REQ","b",{}]"#)? == answers[who]
+            assert r.say(who, r#"["COUNT","b",{}]"#)? == "COUNT b {count:${if who == 3 { 1u64 } else { 2 }}}"
+            // However one asks for it.
+            let found = who == 0 || who == 2
+            assert r.say(who, "[\"REQ\",\"b\",{\"ids\":[\"${hex_of(message.id)}\"]}]")? == (if found { "b psst, EOSE b" } else { "EOSE b" })
+            assert r.say(who, "[\"COUNT\",\"b\",{\"#p\":[\"${hex_of(key_of(9)?)}\"]}]")? == "COUNT b {count:${if found { 1u64 } else { 0 }}}"
+            assert r.say(who, "[\"COUNT\",\"b\",{\"authors\":[\"${hex_of(key_of(8)?)}\"]}]")? == "COUNT b {count:${if who == 1 { 1u64 } else { 0 }}}"
+            for kinds in ["[4]", "[1059]", "[1,4,1059]", "[21059]"] {
+                let count = if kinds == "[21059]" { 0u64 } else { (if found && kinds != "[1059]" { 1u64 } else { 0 }) + (if who == 1 && kinds != "[4]" { 1u64 } else { 0 }) + (if kinds.contains("[1,") { 1u64 } else { 0 }) }
+                let want = if who == 3 { "AUTH challenge3, CLOSED b $SEALED" } else { "COUNT b {count:$count}" }
+                assert r.say(who, "[\"COUNT\",\"b\",{\"kinds\":$kinds}]")? == want
+                assert r.say(who, "[\"COUNT\",\"b\",{\"kinds\":$kinds},{\"kinds\":[7]}]")? == want
+            }
+        }
+        // In the second filter as well, and without a login there is no such subscription.
+        assert r.say(3, r#"["REQ","b",{"kinds":[1]},{"kinds":[4]}]"#)? == "AUTH challenge3, CLOSED b $SEALED"
+        // Who logs in as somebody else sees what is for them.
+        assert r.log_in(3, MEMBER)? == "true"
+        assert r.say(3, r#"["REQ","b",{"kinds":[4,1059]}]"#)? == "b wrapped, EOSE b"
+        // Whoever isn't a member anymore may go on reading.
+        r.w.members = Members.of([key_of(OWNER)?])
+        r.recheck(1)
+        assert r.heard(1) == ""
+        assert r.publish(0, signed_by(OWNER, 1, 6, "[]", "still")?)? == "true, a still"
+        assert r.heard(1) == "a still"
+        assert r.publish(1, signed_by(MEMBER, 1, 7, "[]", "me too")?)? == "false $NOT_TO_POST"
+    }
+}
+
+fn messages(heard: str) -> u64 {
+    let n: u64 = 1
+    let at: u64 = 0
+    while find_bytes(std.bytes.of_str(heard), b", ", at) is .Some(next) {
+        n = n + 1
+        at = next + 2
+    }
+    n
+}
+
+test "guests get less than members" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        c.by_key = Rate { back: 1, every: NS, most: 5000 }
+        c.requests = Rate { back: 1, every: NS, most: 50 }
+        let r = Room.open(c, 2)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        for i in 0..GUEST_LIMIT + 5 { assert r.publish(0, signed_by(OWNER, 1 + i % 2, i, "[]", "")?)? == "true" }
+        let all = GUEST_LIMIT + 5
+        assert messages(r.say(0, r#"["REQ","a",{}]"#)?) == all + 1
+        assert messages(r.say(1, r#"["REQ","a",{}]"#)?) == GUEST_LIMIT + 1
+        assert messages(r.say(1, r#"["REQ","a",{"limit":1004}]"#)?) == GUEST_LIMIT + 1
+        assert messages(r.say(1, r#"["REQ","a",{"limit":3}]"#)?) == 4
+        // For each filter.
+        assert messages(r.say(1, r#"["REQ","a",{"kinds":[1]},{"kinds":[2]}]"#)?) == all + 1
+        assert r.say(1, r#"["COUNT","a",{}]"#)? == "COUNT a {count:$all}"
+        let ten = joined(["{\"kinds\":[7]}" for _i in 0..GUEST_FILTERS], ",")
+        assert r.say(1, "[\"REQ\",\"a\",$ten]")? == "EOSE a"
+        assert r.say(1, "[\"REQ\",\"a\",$ten,{}]")? == "CLOSED a invalid: more than 10 filters"
+        assert r.say(0, "[\"REQ\",\"a\",$ten,{\"kinds\":[7]}]")? == "EOSE a"
+        for i in 0..GUEST_SUBS { assert r.say(1, "[\"REQ\",\"n$i\",{\"limit\":0}]")? == "EOSE n$i" }
+        assert r.say(1, r#"["REQ","more",{"limit":0}]"#)? == "CLOSED more blocked: more than 32 subscriptions"
+        // By now 40 of 50 questions. This one goes through 10,050 events, so it counts twice.
+        let long = joined(["{}" for _i in 0..GUEST_FILTERS], ",")
+        assert r.say(1, "[\"COUNT\",\"a\",$long]")? == "COUNT a {count:$all}"
+        for _i in 0..8 { assert r.say(1, r#"["COUNT","a",{"kinds":[7]}]"#)? == "COUNT a {count:0}" }
+        assert r.say(1, r#"["COUNT","a",{}]"#)? == "CLOSED a rate-limited: slow down, please"
+        assert r.say(1, r#"["REQ","n0",{}]"#)? == "CLOSED n0 rate-limited: slow down, please"
+        assert r.say(0, r#"["COUNT","a",{"kinds":[7]}]"#)? == "COUNT a {count:0}"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000000 })
+        assert r.say(1, r#"["COUNT","a",{"kinds":[7]}]"#)? == "COUNT a {count:0}"
+        assert r.say(1, r#"["COUNT","a",{"kinds":[7]}]"#)? == "CLOSED a rate-limited: slow down, please"
+    }
+}
+
+test "anyone may write to members" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 500 * 1000000000 })
+        let c = test_config()?
+        c.public_write = true
+        c.by_address = Rate { back: 1, every: NS, most: 12 }
+        let r = Room.open(c, 4)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true" && r.log_in(2, 9)? == "true"
+        assert r.say(0, r#"["REQ","a",{}]"#)? == "EOSE a" && r.say(1, r#"["REQ","a",{}]"#)? == "EOSE a"
+        // But not read.
+        assert r.say(3, r#"["REQ","a",{}]"#)? == "AUTH challenge3, CLOSED a $TO_READ"
+        assert r.say(2, r#"["COUNT","a",{}]"#)? == "CLOSED a $NOT_TO_READ"
+        let to = tag_of(MEMBER)?
+        let untagged = "false restricted: only events that tag a member of this relay"
+        assert r.publish(3, signed_by(9, 1, 5, "[]", "spam")?)? == untagged
+        assert r.publish(2, signed_by(9, 1, 5, tag_of(8)?, "spam")?)? == untagged
+        // What looks like it, but isn't.
+        assert r.publish(3, signed_by(9, 1, 5, to.replace("\"p\"", "\"e\""), "spam")?)? == untagged
+        assert r.publish(3, signed_by(9, 1, 5, to.replace("\"p\",\"", "\"p\",\"0"), "spam")?)? == untagged
+        assert r.publish(3, signed_by(9, 1, 5, "[[\"p\"],[\"p\",\"${"zz".repeat(32)}\"]]", "spam")?)? == untagged
+        assert r.publish(3, signed_by(9, 1, 5, to, "hi")?)? == "true"
+        assert r.heard(0) == "a hi" && r.heard(1) == "a hi"
+        // After others, too.
+        assert r.publish(2, signed_by(9, 1, 6, "[[\"p\",\"\"],[\"p\",\"${author(3)}\"],${to.replace("[[", "[")}", "ho")?)? == "true"
+        assert r.heard(0) == "a ho" && r.heard(1) == "a ho"
+        // A message is for one of them alone.
+        assert r.publish(3, signed_by(8, 1059, 7, to, "wrapped")?)? == "true"
+        assert r.heard(0) == "" && r.heard(1) == "a wrapped"
+        assert r.say(0, r#"["COUNT","b",{"kinds":[1059]}]"#)? == "COUNT b {count:0}"
+        assert r.say(1, r#"["COUNT","b",{"kinds":[1059]}]"#)? == "COUNT b {count:1}"
+        // Too long, and from too far ahead. Neither is a matter for members.
+        let long = "x".repeat(GUEST_EVENT)
+        assert r.publish(3, signed_by(9, 1, 8, to, long)?)? == "false invalid: event is longer than 131072 bytes"
+        assert r.publish(3, signed_by(9, 1, 1401, to, "")?)? == "false invalid: created_at is too far in the future"
+        assert r.publish(3, signed_by(9, 1, 1400, to, "soon")?)? == "true"
+        assert r.heard(0) == "a soon"
+        assert r.publish(0, signed_by(OWNER, 1, 1401, "[]", long)?)?.starts_with("true, a xxx")
+        assert r.heard(1).starts_with("a soon, a xxx")
+        // Client 3 has sent nine, and one of its own to take back.
+        assert r.publish(3, signed_by(9, 5, 9, "[[\"e\",\"${hex_of(signed_by(9, 1, 5, to, "hi")?.id)}\"]]", "")?)? == "true"
+        assert r.publish(3, signed_by(9, 1, 5, to, "hi")?)? == "false blocked: this event has been deleted"
+        assert r.publish(3, signed_by(9, 1, 10, to, "again")?)? == "true"
+        assert r.publish(3, signed_by(9, 1, 11, to, "again")?)? == "false rate-limited: slow down, please"
+    }
+}
+
+test "anyone may do anything" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        c.public_write = true
+        let r = Room.open(c, 2)?
+        defer { Room.close(move r) }
+        assert r.say(0, r#"["REQ","a",{}]"#)? == "EOSE a"
+        assert r.publish(1, signed_by(9, 1, 5, "[]", "hi")?)? == "true"
+        assert r.heard(0) == "a hi"
+        // Those who are in no way involved may bring a message, but not read it.
+        assert r.publish(1, signed_by(8, 1059, 5, tag_of(9)?, "wrapped")?)? == "true"
+        assert r.heard(0) == ""
+        assert r.say(0, r#"["REQ","b",{}]"#)? == "b hi, EOSE b"
+        assert r.log_in(0, 9)? == "true"
+        assert r.say(0, r#"["REQ","b",{}]"#)?.contains("b wrapped")
+        // Rules that aren't about who somebody is stay.
+        assert r.publish(1, signed_by(9, 1, 5, "[[\"-\"]]", "mine")?)? == "AUTH challenge1, false auth-required: must be published by authenticated event author"
+        assert r.publish(1, signed_by(8, 5, 6, "[[\"e\",\"${hex_of(signed_by(9, 1, 5, "[]", "hi")?.id)}\"]]", "")?)? == "false blocked: you are not the author of this event"
+    }
+}
+
+/// A deletion of one event, with more tags after it.
+fn deletion_of(e: Event, by: u8, time: u64, more: str) -> Event needs { Secp, Signing } fails { Bad, NoSecp } {
+    signed_by(by, 5, time, "[[\"e\",\"${hex_of(e.id)}\"]$more]", "")?
+}
+
+test "a deletion doesn't reveal what is hidden" {
+    let blocked = "false blocked: you are not the author of this event"
+    for open in 0..3u64 {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+            let c = test_config()?
+            c.public_read = open != 0
+            c.public_write = open != 1
+            let r = Room.open(c, 3)?
+            defer { Room.close(move r) }
+            assert r.log_in(0, OWNER)? == "true"
+            let note = signed_by(OWNER, 1, 5, "[]", "note")?
+            let card = signed_by(OWNER, 30302, 5, "[[\"d\",\"x\"]]", "card")?
+            let letter = signed_by(8, 1059, 5, tag_of(MEMBER)?, "letter")?
+            let never = signed_by(8, 1, 6, "[]", "never sent")?
+            assert r.publish(0, note)? == "true" && r.publish(0, card)? == "true" && r.publish(0, letter)? == "true"
+            let to = ",${tag_of(MEMBER)?.replace("[[", "[").replace("]]", "]")}"
+            let address = ",[\"a\",\"30302:${hex_of(key_of(OWNER)?)}:x\"]"
+            if open == 0 {
+                // Strangers only write: whatever they name, the answer is the same.
+                assert r.publish(1, deletion_of(never, 9, 10, to)?)? == "true"
+                assert r.publish(1, deletion_of(note, 9, 10, to)?)? == "true"
+                assert r.publish(1, deletion_of(letter, 9, 10, to)?)? == "true"
+                assert r.publish(1, deletion_of(never, 9, 11, "$address$to")?)? == "true"
+                let untagged = "false restricted: only events that tag a member of this relay"
+                assert r.publish(1, deletion_of(never, 9, 12, "")?)? == untagged
+                assert r.publish(1, deletion_of(note, 9, 12, "")?)? == untagged
+                // Nor does an event of their own help.
+                let mine = signed_by(9, 1, 5, tag_of(MEMBER)?, "mine")?
+                assert r.publish(1, mine)? == "true"
+                assert r.publish(1, deletion_of(mine, 9, 13, address)?)? == "true"
+            } else if open == 1 {
+                let login = "AUTH challenge1, false auth-required: you must be authenticated to post to this relay"
+                assert r.publish(1, deletion_of(never, 9, 10, to)?)? == login
+                assert r.publish(1, deletion_of(note, 9, 10, to)?)? == login
+            } else {
+                // What everybody can read is no secret.
+                assert r.publish(1, deletion_of(note, 9, 10, "")?)? == blocked
+                assert r.publish(1, deletion_of(never, 9, 10, address)?)? == blocked
+                assert r.publish(1, deletion_of(never, 9, 10, "")?)? == "true"
+                assert r.publish(1, deletion_of(letter, 9, 10, "")?)? == "true"
+            }
+            // Members see everything but messages between others.
+            assert r.log_in(2, MEMBER)? == "true"
+            assert r.publish(2, deletion_of(note, MEMBER, 20, "")?)? == blocked
+            assert r.publish(2, deletion_of(letter, MEMBER, 20, "")?)? == "true"
+            // Nothing of it is gone.
+            assert r.say(0, r#"["COUNT","a",{"kinds":[1,30302],"authors":["OWNER"]}]"#.replace("OWNER", hex_of(key_of(OWNER)?)))? == "COUNT a {count:2}"
+            assert r.say(2, r#"["COUNT","a",{"kinds":[1059]}]"#)? == "COUNT a {count:1}"
+        }
+    }
+}
+
+test "strangers' deletions have the same limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_write = true
+        let r = Room.open(c, 2)?
+        defer { Room.close(move r) }
+        let mine = signed_by(9, 1, 5, tag_of(MEMBER)?, "mine")?
+        assert r.publish(0, mine)? == "true"
+        let e = "[[\"e\",\"${hex_of(mine.id)}\"]]"
+        assert r.publish(0, signed_by(9, 5, 6, e, "x".repeat(GUEST_EVENT))?)? == "false invalid: event is longer than 131072 bytes"
+        assert r.publish(0, signed_by(9, 5, 4000000000, e, "")?)? == "false invalid: created_at is too far in the future"
+        assert r.log_in(1, OWNER)? == "true"
+        assert r.say(1, r#"["COUNT","a",{}]"#)? == "COUNT a {count:1}"
+        assert r.publish(0, signed_by(9, 5, 6, e, "")?)? == "true"
+    }
+}
+
 test "logins go wrong" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 2)?
         defer { Room.close(move r) }
         // Another client's.
@@ -256,7 +502,7 @@ test "logins go wrong" {
 }
 
 test "members come and go" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 2)?
         defer { Room.close(move r) }
         assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true"
@@ -273,7 +519,7 @@ test "members come and go" {
 }
 
 test "what is new comes once, and after what is stored" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 2)?
         defer { Room.close(move r) }
         assert r.log_in(0, OWNER)? == "true" && r.log_in(1, MEMBER)? == "true"
@@ -308,7 +554,7 @@ test "what is new comes once, and after what is stored" {
 }
 
 test "a question waits for the client's own events" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 1)?
         defer { Room.close(move r) }
         assert r.log_in(0, OWNER)? == "true"
@@ -321,7 +567,7 @@ test "a question waits for the client's own events" {
 }
 
 test "what a client asks for counts as its memory" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 1)?
         defer { Room.close(move r) }
         assert r.log_in(0, OWNER)? == "true" && r.people[0].size() == 0
@@ -339,7 +585,7 @@ test "what a client asks for counts as its memory" {
 }
 
 test "events that are refused" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 100000000000 })
         let r = Room.open(test_config()?, 3)?
         defer { Room.close(move r) }
@@ -372,7 +618,7 @@ test "events that are refused" {
 }
 
 test "messages that make no sense" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 1)?
         defer { Room.close(move r) }
         assert r.log_in(0, OWNER)? == "true"
@@ -393,7 +639,7 @@ test "messages that make no sense" {
 }
 
 test "there is a limit to how much one may post" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let c = test_config()?
         c.by_key = Rate { back: 1, every: NS, most: 3 }
         c.by_address = Rate { back: 1, every: NS, most: 1 }
@@ -413,7 +659,7 @@ test "there is a limit to how much one may post" {
 }
 
 test "broken messages do no harm" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let c = test_config()?
         c.by_key = Rate { back: 1, every: 1, most: 1000000 }
         let r = Room.open(c, 1)?

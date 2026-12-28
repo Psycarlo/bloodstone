@@ -1,6 +1,8 @@
 // What the server threads share, and the thread that writes. An event travels from a server
 // thread, which has checked it, to the writer, and comes back as an answer for whoever sent it and
-// as news for everybody else. Both only leave when the event is safe on the disk.
+// as news for everybody else. By then it is in the file, which nothing but a loss of power or of
+// the whole system can undo. The file is brought to the disk once a second, or, for those who want
+// to be sure, before every answer.
 namespace bloodstone
 
 /// How many events are brought to the disk together, at most.
@@ -36,13 +38,14 @@ pub struct Inbox {
 linear struct Ear { server: u64, waker: std.sys.Waker }
 
 /// How often clients may do things.
-pub struct Gate { connections: Limiter, by_address: Limiter, by_key: Limiter, key: std.crypto.SipKey }
+pub struct Gate { connections: Limiter, by_address: Limiter, by_key: Limiter, requests: Limiter, key: std.crypto.SipKey }
 
 pub fn Gate.new(c: Config, key: std.crypto.SipKey, now: u64) -> Gate {
     Gate {
         connections: Limiter.new(c.connections.back, c.connections.every, c.connections.most, now),
         by_address: Limiter.new(c.by_address.back, c.by_address.every, c.by_address.most, now),
         by_key: Limiter.new(c.by_key.back, c.by_key.every, c.by_key.most, now),
+        requests: Limiter.new(c.requests.back, c.requests.every, c.requests.most, now),
         key: key,
     }
 }
@@ -53,6 +56,8 @@ pub struct Hall {
     /// Only for the thread that writes.
     writer: std.sync.Mutex<Writer>,
     gate: std.sync.Mutex<Gate>,
+    /// Whether answers and news have to wait until the event is safe from a loss of power.
+    waits: bool,
     orders: std.sync.Channel<Order>,
     /// How many bytes of events are in `orders`.
     waiting: std.sync.Atomic<u64>,
@@ -61,13 +66,14 @@ pub struct Hall {
     ears: std.sync.Mutex<Vec<Ear>>,
 }
 
-pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, servers: u64) -> Hall {
+pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, servers: u64, waits: bool) -> Hall {
     let inboxes: Vec<std.sync.Mutex<Inbox>> = []
     for _i in 0..servers { inboxes.push(std.sync.Mutex.new(Inbox { done: [], news: [], listeners: 0, members: .None })) }
     Hall {
         shelf: std.sync.Mutex.new(move shelf),
         writer: std.sync.Mutex.new(move writer),
         gate: std.sync.Mutex.new(move gate),
+        waits: waits,
         orders: std.sync.Channel.new(0),
         waiting: std.sync.Atomic.new(0),
         inboxes: move inboxes,
@@ -76,7 +82,7 @@ pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, servers
 }
 
 pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
-    let Hall { shelf, writer, gate, orders, waiting, inboxes, ears } = move h
+    let Hall { shelf, writer, gate, waits: _, orders, waiting, inboxes, ears } = move h
     Shelf.close(std.sync.Mutex.into_inner(move shelf))
     Writer.close(std.sync.Mutex.into_inner(move writer))
     let _ = std.sync.Mutex.into_inner(move gate)
@@ -122,7 +128,7 @@ fn Hall.order(h: Hall, move o: Order) -> bool {
     }
 }
 
-/// Saves some events and tells everybody who should know, once they are safe.
+/// Saves some events and tells everybody who should know.
 fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let news: Vec<News> = []
     let done: Vec<Vec<Done>> = [[] for _i in 0..h.inboxes.len()]
@@ -155,7 +161,7 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
         }
         done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message })
     }
-    w.sync()?
+    if h.waits { w.sync()? }
     for i in 0..h.inboxes.len() {
         let mine = std.mem.replace(mut done[i], [])
         let any = h.inboxes[i].with { mut b =>
@@ -216,14 +222,16 @@ fn take_orders(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, st
     true
 }
 
-/// The writer: takes orders until the channel is closed.
+/// The writer: takes orders until the channel is closed, and does once a second what else there is.
 pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Halt } {
     let looked = std.sys.Clock.now()
+    let now = looked
     let tidied = Tidied { at: looked, failed: false }
-    while take_orders(h, mut w, NS)? {
-        let now = std.sys.Clock.now()
+    while take_orders(h, mut w, looked + NS - now)? {
+        now = std.sys.Clock.now()
         if now < looked + NS { continue }
         looked = now
+        w.sync()?
         try { w.sweep(h.shelf, seconds_now())? } catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("can't look for expired events: ${kind.message()} ($path)")

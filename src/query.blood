@@ -34,29 +34,32 @@ struct Plan { driver: Driver, ranges: Vec<Range>, cost: u64 }
 /// More pairs of author and kind than this aren't looked at one by one.
 const MOST_PAIRS: u64 = 2048
 
+/// Starting to walk a list costs about as much as reading so many entries.
+const START: u64 = 4
+
 /// Up to so many values of a tag, each event is looked up under every one of them.
 const FEW: u64 = 8
 
-fn Book.consider(b: Book, mut best: Plan, driver: Driver, wanted: Vec<Key>, f: Filter) {
+fn Book.consider(b: Book, mut best: Plan, driver: Driver, wanted: Vec<Key>, f: Filter, mut looked: u64) {
+    looked = looked + START * wanted.len()
     let ranges: Vec<Range> = Vec.with_capacity(wanted.len())
-    // Starting to walk a list costs about as much as reading a few entries.
     let cost: u64 = 0
     for i in 0..wanted.len() {
         let r = b.tree.range(wanted[i], f.since, f.until)
         if r.from == r.to { continue }
-        cost = cost + 4 + b.tree.count(r)
+        cost = cost + START + b.tree.count(r)
         if cost >= best.cost { return }
         ranges.push(r)
     }
     best = Plan { driver: driver, ranges: ranges, cost: cost }
 }
 
-fn Book.plan(b: Book, f: Filter) -> Plan {
+fn Book.plan(b: Book, f: Filter, mut looked: u64) -> Plan {
     let all = b.tree.range(b.keys.all(), f.since, f.until)
-    let best = Plan { driver: .All, ranges: [], cost: 4 + b.tree.count(all) }
+    let best = Plan { driver: .All, ranges: [], cost: START + b.tree.count(all) }
     if all.from != all.to { best.ranges.push(all) }
-    if f.ids is .Some(ids) { b.consider(mut best, .Ids, ids, f) }
-    for i in 0..f.tags.len() { b.consider(mut best, .Tag { n: i }, f.tags[i], f) }
+    if f.ids is .Some(ids) { b.consider(mut best, .Ids, ids, f, mut looked) }
+    for i in 0..f.tags.len() { b.consider(mut best, .Tag { n: i }, f.tags[i], f, mut looked) }
     if f.authors is .Some(authors) {
         if f.kinds is .Some(kinds) && authors.len() * kinds.len() <= MOST_PAIRS {
             let pairs: Vec<Key> = Vec.with_capacity(authors.len() * kinds.len())
@@ -65,9 +68,9 @@ fn Book.plan(b: Book, f: Filter) -> Plan {
                     if kinds[k] < 65536 { pairs.push(b.keys.pair(authors[a], kinds[k])) }
                 }
             }
-            b.consider(mut best, .Pairs, pairs, f)
+            b.consider(mut best, .Pairs, pairs, f, mut looked)
         } else {
-            b.consider(mut best, .Authors, authors, f)
+            b.consider(mut best, .Authors, authors, f, mut looked)
         }
     }
     if f.kinds is .Some(kinds) {
@@ -75,7 +78,7 @@ fn Book.plan(b: Book, f: Filter) -> Plan {
         for k in 0..kinds.len() {
             if kinds[k] < 65536 { wanted.push(b.keys.kind(kinds[k])) }
         }
-        b.consider(mut best, .Kinds, wanted, f)
+        b.consider(mut best, .Kinds, wanted, f, mut looked)
     }
     best
 }
@@ -125,7 +128,7 @@ fn has_author(list: Vec<Key>, author: u64) -> bool {
 
 /// Whether the event in `slot` has one of the values. For a long list of values, `marks` gets
 /// every event that has one, the first time that it matters.
-fn Book.has_value(b: Book, slot: u32, values: Vec<Key>, f: Filter, mut marks: Marks) -> bool {
+fn Book.has_value(b: Book, slot: u32, values: Vec<Key>, f: Filter, mut marks: Marks, mut looked: u64) -> bool {
     if values.len() <= FEW {
         let time = b.slots[slot.to_u64()].time
         for i in 0..values.len() {
@@ -137,17 +140,29 @@ fn Book.has_value(b: Book, slot: u32, values: Vec<Key>, f: Filter, mut marks: Ma
         marks = Marks.new(b.slots.len())
         for i in 0..values.len() {
             let r = b.tree.range(values[i], f.since, f.until)
+            looked = looked + START + b.tree.count(r)
             while b.tree.next(mut r) is .Some(e) { marks.set(e.slot) }
         }
     }
     marks.has(slot)
 }
 
+/// Whether the event in `slot` may be shown.
+fn Book.shows(b: Book, slot: u32, sight: Sight) -> bool {
+    let s = b.slots[slot.to_u64()]
+    if !is_sealed(s.kind.to_u64()) { return true }
+    match sight {
+        .All => true,
+        .Nothing => false,
+        .Own { author, tagged } => s.author == author.hi || b.tree.has(entry_of(tagged, s.time, slot), b.slots),
+    }
+}
+
 /// Appends what the filter asks for, the newest first. Events that `seen` has are left out, and
-/// the others added to it.
-fn Book.gather(b: Book, f: Filter, most: u64, mut seen: Marks, mut found: Vec<Found>) {
+/// the others added to it. `looked` counts the entries of the index that this took.
+fn Book.gather(b: Book, f: Filter, sight: Sight, most: u64, mut seen: Marks, mut found: Vec<Found>, mut looked: u64) {
     if most == 0 { return }
-    let plan = b.plan(f)
+    let plan = b.plan(f, mut looked)
     let heap: Vec<Walk> = Vec.with_capacity(plan.ranges.len())
     for i in 0..plan.ranges.len() {
         let r = plan.ranges[i]
@@ -159,6 +174,7 @@ fn Book.gather(b: Book, f: Filter, most: u64, mut seen: Marks, mut found: Vec<Fo
     let n: u64 = 0
     let last: Option<u32> = .None
     while b.pull(mut heap) is .Some(e) {
+        looked = looked + 1
         // The same event under two values of a tag.
         if last == .Some(e.slot) { continue }
         last = .Some(e.slot)
@@ -169,12 +185,12 @@ fn Book.gather(b: Book, f: Filter, most: u64, mut seen: Marks, mut found: Vec<Fo
         let all = true
         for i in 0..f.tags.len() {
             if plan.driver == (Driver.Tag { n: i }) { continue }
-            if !b.has_value(e.slot, f.tags[i], f, mut marks[i]) {
+            if !b.has_value(e.slot, f.tags[i], f, mut marks[i], mut looked) {
                 all = false
                 break
             }
         }
-        if !all { continue }
+        if !all || !b.shows(e.slot, sight) { continue }
         let twice = false
         if !seen.is_none() {
             twice = seen.has(e.slot)
@@ -187,19 +203,21 @@ fn Book.gather(b: Book, f: Filter, most: u64, mut seen: Marks, mut found: Vec<Fo
 }
 
 /// The stored events that any of the filters asks for, each one once.
-pub fn Book.query(b: Book, filters: Vec<Filter>) -> Vec<Found> {
+pub fn Book.query(b: Book, filters: Vec<Filter>, sight: Sight, mut looked: u64) -> Vec<Found> {
     let found: Vec<Found> = []
     let seen = if filters.len() > 1 { Marks.new(b.slots.len()) } else { Marks.none() }
-    for i in 0..filters.len() { b.gather(filters[i], filters[i].limit ?? MAX_NUMBER, mut seen, mut found) }
+    for i in 0..filters.len() { b.gather(filters[i], sight, filters[i].limit ?? MAX_NUMBER, mut seen, mut found, mut looked) }
     found
 }
 
 /// How many stored events the filters ask for, whatever their limits.
-pub fn Book.count(b: Book, filters: Vec<Filter>) -> u64 {
-    if filters.len() == 1 {
+pub fn Book.count(b: Book, filters: Vec<Filter>, sight: Sight, mut looked: u64) -> u64 {
+    // Whether some of the events may have to be left out.
+    let veiled = !(sight is .All) && (filters[0].kinds is .None || filters[0].names_sealed())
+    if filters.len() == 1 && !veiled {
         let f = filters[0]
         // One list, and nothing else to check: its length is known.
-        let plan = b.plan(f)
+        let plan = b.plan(f, mut looked)
         let fields = f.tags.len()
         if f.ids is .Some(_) { fields = fields + 1 }
         if f.authors is .Some(_) { fields = fields + 1 }
@@ -210,6 +228,6 @@ pub fn Book.count(b: Book, filters: Vec<Filter>) -> u64 {
     }
     let found: Vec<Found> = []
     let seen = if filters.len() > 1 { Marks.new(b.slots.len()) } else { Marks.none() }
-    for i in 0..filters.len() { b.gather(filters[i], MAX_NUMBER, mut seen, mut found) }
+    for i in 0..filters.len() { b.gather(filters[i], sight, MAX_NUMBER, mut seen, mut found, mut looked) }
     found.len()
 }

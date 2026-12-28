@@ -38,7 +38,7 @@ pub struct Range { from: Place, to: Place }
 
 pub struct Tree { chunks: Vec<Vec<Entry>> }
 
-const CHUNK: u64 = 1024
+const CHUNK: u64 = 512
 
 pub fn Tree.new() -> Tree { Tree { chunks: [] } }
 
