@@ -2,7 +2,17 @@ Package {
     name: "bloodstone"
     version: "0.1.0"
     entry: "bloodstone.main"
-    deps: [Dep { name: "zip", source: .Blood }]
+    // A commit, since `.Blood` ties package.lock to a single version of Blood.
+    deps: [
+        Dep {
+            name: "zip"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+                path: "pkg/zip"
+            }
+        }
+    ]
     ffi: Ffi {
         symbols: [
             "secp256k1_context_create",

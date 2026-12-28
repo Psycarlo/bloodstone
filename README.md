@@ -16,7 +16,7 @@ It answers like the private relay of [Haven](https://github.com/barrydeen/haven)
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.23
+- [Blood](https://github.com/anomalyco/blood) 0.0.23 or newer (tested up to 0.0.26)
 - [libsecp256k1](https://github.com/bitcoin-core/secp256k1) with Schnorr signatures: `brew install secp256k1`, or on Ubuntu `sudo apt install clang lld libsecp256k1-dev`
 
 ### 1. Build
