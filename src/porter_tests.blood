@@ -40,7 +40,7 @@ fn House.uploads(mut x: House, by: u8, text: str) -> str needs { std.sys.Fs, std
 fn House.is_tidy(mut x: House) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError, Halt } {
     for _i in 0..5 { x.round()? }
     let none = x.h.files[0].traffic.with { t => t.running == 0 && t.clients.len() == 0 }
-    let still = x.h.files[0].cellar.with { c => c.coming == 0 }
+    let still = x.h.files[0].cellar.with { c => c.berths.len() == 0 }
     let parts: u64 = 0
     for e in std.sys.Fs.list("/d/files")? { if e.name.ends_with(".part") { parts = parts + 1 } }
     none && still && parts == 0
@@ -106,6 +106,24 @@ test "uploads that aren't welcome" {
         assert x.uploads(MEMBER, big)? == "200"
         assert x.is_tidy()?
         assert x.h.files[0].cellar.with { c => c.files.len() == 1 && c.bytes == 5000000 }
+    }
+}
+
+test "one member can't take all the room" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let body = noise(3000000, 1)
+        let ask = "HEAD /upload HTTP/1.1\r\nX-SHA-256: ${sum_for("one").text()}\r\nX-Content-Type: text/plain\r\nX-Content-Length: 1000001\r\n"
+        let mine = "$ask${pass_to(MEMBER, "upload", sum_for("one"))?}\r\n"
+        let g = x.begin(MEMBER, body, 5, "")?
+        defer { Guest.leave(move g) }
+        assert gist(x.ask(mine)?) == "429 (too much is on its way from you, try again later)"
+        assert gist(x.ask(mine.replace("1000001", "1000000"))?).starts_with("200 ")
+        assert gist(x.ask("$ask${pass_to(OWNER, "upload", sum_for("one"))?}\r\n")?).starts_with("200 ")
+        x.send(mut g, body.view_range(5, 3000000))?
+        assert x.listen(mut g)?.starts_with("201 ")
+        assert gist(x.ask(mine)?).starts_with("200 ")
     }
 }
 

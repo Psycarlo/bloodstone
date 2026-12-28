@@ -51,9 +51,9 @@ fn Worker.welcome(w: Worker, f: Files, client: u64, r: Request, spot: Spot) -> S
     }
     let brings = r.method == "PUT"
     if brings && f.admit(client) is .Some((status, why)) { return told(spot.answer(status, why)) }
-    if !f.has_room(offer.size, offer.hashes, brings) {
+    if f.reserve(offer, !brings) is .Some((status, why)) {
         if brings { f.release(client) }
-        return told(spot.answer(507, "there is no room left"))
+        return told(spot.answer(status, why))
     }
     if !brings { return told(spot.answer(200, "welcome")) }
     .Carry { client: client, job: .Take { offer: move offer, spot: spot, eager: r.about.expects } }

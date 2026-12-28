@@ -122,7 +122,7 @@ fn Haul.say(mut x: Haul, r: Reply) {
 /// The upload comes to nothing.
 fn Haul.drop_upload(mut x: Haul, f: Files) needs { std.sys.Fs } {
     x.close_file()
-    if x.offer is .Some(_) { f.give_up(part_path(f.dir, x.serial), x.to) }
+    if x.offer is .Some(o) { f.give_up(part_path(f.dir, x.serial), o.key, o.size) }
     x.offer = .None
 }
 
@@ -216,7 +216,7 @@ fn Haul.hand_in(mut x: Haul, f: Files, fd: i32) needs { std.sys.Fs, std.sys.Cloc
     let .Some(o) = std.mem.replace(mut x.offer, .None) else { return }
     if !o.hashes.contains(hash) {
         x.close_file()
-        f.give_up(part_path(f.dir, x.serial), o.size)
+        f.give_up(part_path(f.dir, x.serial), o.key, o.size)
         x.say(if o.named { x.spot.answer(409, "these bytes have another hash") } else { x.spot.answer(401, "the token is for another file") })
         return
     }
@@ -227,7 +227,7 @@ fn Haul.hand_in(mut x: Haul, f: Files, fd: i32) needs { std.sys.Fs, std.sys.Cloc
     if f.send(.Keep { arrival: move arrival, haul: x.serial, fd: fd }) {
         x.stage = .Keeping
     } else {
-        f.give_up(part, size)
+        f.give_up(part, o.key, size)
         x.say(x.spot.answer(503, "the relay is stopping"))
     }
 }

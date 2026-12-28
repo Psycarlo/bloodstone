@@ -25,16 +25,39 @@ fn Sum.text(s: Sum) -> str { std.enc.hex_32(s.bytes) }
 /// A file that is there. It stays as long as one of the members who uploaded it wants it.
 pub struct Kept { size: u64, kind: str, since: u64, owners: Vec<[u8; 32]> }
 
+/// Room that is set aside for an upload.
+struct Berth { owner: [u8; 32], size: u64 }
+
 /// What there is to know about the files without the disk.
 pub struct Cellar {
     files: Map<Sum, Kept>,
     /// The size of all of them.
     bytes: u64,
-    /// The size of those that are on their way.
-    coming: u64,
+    /// One for each upload that is on its way.
+    berths: Vec<Berth>,
 }
 
-pub fn Cellar.new() -> Cellar { Cellar { files: Map.new(), bytes: 0, coming: 0 } }
+pub fn Cellar.new() -> Cellar { Cellar { files: Map.new(), bytes: 0, berths: [] } }
+
+fn Cellar.set_aside(mut c: Cellar, owner: [u8; 32], size: u64) { c.berths.push(Berth { owner: owner, size: size }) }
+
+/// The upload has arrived, or never will.
+fn Cellar.clear_berth(mut c: Cellar, owner: [u8; 32], size: u64) {
+    if c.berths.find_index({ b => b.size == size && b.owner == owner }) is .Some(i) {
+        let _ = c.berths.swap_remove(i) ?? return
+    }
+}
+
+/// How much is on its way, from everybody and from `owner`.
+fn Cellar.coming(c: Cellar, owner: [u8; 32]) -> (u64, u64) {
+    let all: u64 = 0
+    let own: u64 = 0
+    for b in c.berths {
+        all = all + b.size
+        if b.owner == owner { own = own + b.size }
+    }
+    (all, own)
+}
 
 /// Changes the files. Only one thread has it.
 pub struct Keeper {
@@ -313,7 +336,7 @@ pub fn Keeper.keep(mut k: Keeper, state: std.sync.Mutex<Cellar>, all: Vec<Arriva
     }
     state.with { mut c =>
         for i in 0..all.len() {
-            c.coming = c.coming - all[i].size
+            c.clear_berth(all[i].owner, all[i].size)
             if !(outcomes[i] is .Failed { .. }) { c.add(all[i].hash, all[i].size, all[i].kind, all[i].owner, all[i].time) }
         }
     }

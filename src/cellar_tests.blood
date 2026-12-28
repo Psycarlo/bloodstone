@@ -58,7 +58,7 @@ fn carry_in(mut k: Keeper, state: std.sync.Mutex<Cellar>, some: Vec<(u8, str)>) 
     for i in 0..some.len() {
         let (who, text) = some[i]
         std.sys.Fs.write(part_path("/d", i), std.bytes.of_str(text))?
-        state.with { mut c => c.coming = c.coming + text.len() }
+        state.with { mut c => c.set_aside([who; 32], text.len()) }
         all.push(Arrival { part: part_path("/d", i), hash: sum_for(text), size: text.len(), kind: "text/plain", owner: [who; 32], time: 100 + i })
     }
     k.keep(state, all)
@@ -123,7 +123,7 @@ test "what comes of an upload and of a deletion" {
         defer { k.close() }
         assert carry_in(mut k, state, [(1, "one"), (2, "two")])? == [.New, .New]
         assert carry_in(mut k, state, [(2, "one"), (1, "three"), (1, "one")])? == [.Known, .New, .Known]
-        assert state.with { c => c.coming } == 0 && state.with { c => c.bytes } == 11
+        assert state.with { c => c.berths.len() } == 0 && state.with { c => c.bytes } == 11
         assert k.discard(state, sum_for("four"), [1; 32], true) == .Absent
         assert k.discard(state, sum_for("two"), [1; 32], false) == .NotYours
         assert k.discard(state, sum_for("one"), [1; 32], false) == .Shared
@@ -188,7 +188,7 @@ test "no room for another file" {
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: k.size + 20 })
         let size = k.size
         assert carry_in(mut k, state, [(1, "two")])? == [.Failed { status: 507 }]
-        assert !k.broken && k.size == size && state.with { c => c.coming } == 0
+        assert !k.broken && k.size == size && state.with { c => c.berths.len() } == 0
         assert !std.sys.Fs.exists(file_path("/d", sum_for("two")))?
         assert k.discard(state, sum_for("one"), [1; 32], false) == .Failed { status: 507 }
         assert state.with { c => claims_of(c) } == ["one 1"]

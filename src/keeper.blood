@@ -112,24 +112,27 @@ fn Hall.purge_files(h: Hall, key: [u8; 32]) {
     for i in 0..h.files.len() { h.files[i].send(.Purge { key: key }) }
 }
 
-/// Whether there is room for an upload, which will have one of these hashes. If it is `coming`,
-/// nobody else gets that room.
-fn Files.has_room(f: Files, size: u64, hashes: Vec<Sum>, coming: bool) -> bool needs { System } {
+/// Sets room aside for an upload, or says why not. Whoever only `asks` gets the same answer, but
+/// no room.
+fn Files.reserve(f: Files, o: Offer, asks: bool) -> Option<(u32, str)> needs { System } {
     let free = free_room(files_dir(f.dir))
     f.cellar.with { mut c =>
+        let (all, own) = c.coming(o.key)
         // A file that is there already takes no more room in the end.
         let known = true
-        for hash in hashes { if !c.files.contains(hash) { known = false } }
-        let fits = (known || c.bytes + c.coming + size <= f.most) && c.coming + size + SPARE_ROOM <= free
-        if fits && coming { c.coming = c.coming + size }
-        fits
+        for hash in o.hashes { if !c.files.contains(hash) { known = false } }
+        if !known && c.bytes + all + o.size > f.most || all + o.size + SPARE_ROOM > free { return .Some((507, "there is no room left")) }
+        // One member can't take all of it with uploads that never end.
+        if own > 0 && own + o.size > f.most / 2 { return .Some((429, "too much is on its way from you, try again later")) }
+        if !asks { c.set_aside(o.key, o.size) }
+        .None
     }
 }
 
 /// Forgets an upload that comes to nothing.
-fn Files.give_up(f: Files, part: str, size: u64) needs { std.sys.Fs } {
+fn Files.give_up(f: Files, part: str, owner: [u8; 32], size: u64) needs { std.sys.Fs } {
     std.sys.Fs.remove(part) ?? ()
-    f.cellar.with { mut c => c.coming = c.coming - size }
+    f.cellar.with { mut c => c.clear_berth(owner, size) }
 }
 
 /// Wakes the porter, whose ear comes after those of the server threads.
@@ -165,7 +168,7 @@ fn save_uploads(h: Hall, f: Files, mut k: Keeper, move all: Vec<Errand>) needs {
             arrivals.push(move arrival)
             from.push((haul, fd))
         } else {
-            f.give_up(arrival.part, arrival.size)
+            f.give_up(arrival.part, arrival.owner, arrival.size)
             receipts.push(Receipt { haul: haul, fd: fd, reply: Spot.Upload.answer(403, "only members may upload here") })
         }
     }

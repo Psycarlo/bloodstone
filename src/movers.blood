@@ -68,7 +68,7 @@ fn copy_file(from: str, to: str) -> (u64, Sum) needs { std.sys.Fs } fails { std.
 /// Has the keeper take in what was copied. False when that didn't work, and the reason was told.
 fn unload(mut k: Keeper, state: std.sync.Mutex<Cellar>, mut load: Vec<Arrival>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let all = std.mem.replace(mut load, [])
-    state.with { mut c => for a in all { c.coming = c.coming + a.size } }
+    state.with { mut c => for a in all { c.set_aside(a.owner, a.size) } }
     !k.keep(state, all).any({ o => o is .Failed { .. } })
 }
 
