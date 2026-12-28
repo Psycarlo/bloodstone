@@ -197,6 +197,45 @@ test "no room for another file" {
     }
 }
 
+test "a file that vanished comes back with the next upload" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (c, k, _) = open_cellar("/d")?
+        let state = std.sync.Mutex.new(move c)
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        defer { k.close() }
+        assert carry_in(mut k, state, [(1, "one"), (1, "two")])? == [.New, .New]
+        std.sys.Fs.remove(file_path("/d", sum_for("one")))?
+        std.sys.Fs.write(file_path("/d", sum_for("two")), b"tw")?
+        assert carry_in(mut k, state, [(1, "one"), (2, "two")])? == [.New, .New]
+        let (claims, odd) = look_below()?
+        assert claims == ["one 1", "two 1", "two 2"] && odd.missing.len() == 0
+        assert state.with { c => c.bytes } == 6
+    }
+}
+
+test "a log with holes deletes nothing" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        let done: u64 = 0
+        make_moves([.Bring { all: [(1, "one"), (1, "two")] }, .Discard { who: 1, text: "one" }], mut done)?
+        let log = std.text.from_utf8_lossy(std.sys.Fs.read("/d/files.jsonl")?.view_of())
+        // The file came back, and the line that says so was damaged.
+        std.sys.Fs.write(file_path("/d", sum_for("one")), b"one")?
+        std.sys.Fs.write("/d/files.jsonl", std.bytes.of_str("$log{\"sha256\":\n"))?
+        assert look_below()?.1.unknown == 1 && std.sys.Fs.exists(file_path("/d", sum_for("one")))?
+        // Without such a line, it was left by a crash.
+        std.sys.Fs.write("/d/files.jsonl", std.bytes.of_str(log))?
+        assert look_below()?.1.unknown == 0 && !std.sys.Fs.exists(file_path("/d", sum_for("one")))?
+        // Sizes that no file has.
+        let out = std.bytes.Bytes.new()
+        for i in 0u8..3 { push_upload(mut out, sum_for("$i"), 18446744073709551615, "", [1; 32], 1) }
+        std.sys.Fs.write("/d/files.jsonl", std.bytes.of_str("$log${std.text.from_utf8_lossy(out.view_of())}"))?
+        let (claims, odd) = look_below()?
+        assert claims == ["two 1"] && odd.damaged == 3
+    }
+}
+
 test "what is odd is said and left alone" {
     provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/d")?

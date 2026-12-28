@@ -4,6 +4,9 @@
 // only leave a file too many.
 namespace bloodstone
 
+/// No file is bigger than this, whatever the log says, in bytes.
+const HUGE: u64 = 1000000000000
+
 /// The SHA-256 of a file.
 @derive(Copy, Eq)
 pub struct Sum { bytes: [u8; 32] }
@@ -114,9 +117,11 @@ fn note_of(line: [u8]) -> Option<Note> {
         if c.opt_str("deleted")? is .Some(text) {
             return .Some(.Delete { hash: sum_of(text) ?? return .None, owner: owner })
         }
+        let size = c.field("size")?.as_u64()?
+        if size > HUGE { return .None }
         .Some(.Upload {
             hash: sum_of(c.field("sha256")?.as_str()?) ?? return .None,
-            size: c.field("size")?.as_u64()?,
+            size: size,
             kind: c.field("type")?.as_str()?,
             owner: owner ?? return .None,
             time: c.field("time")?.as_u64()?,
@@ -203,7 +208,8 @@ pub fn open_cellar(dir: str) -> (Cellar, Keeper, Oddities) needs { std.sys.Fs } 
         }
         let known = false
         if sum_of(entry.name) is .Some(hash) {
-            if deleted.contains(hash) {
+            // Unless a line that nobody can read says that it came back.
+            if deleted.contains(hash) && odd.damaged == 0 {
                 std.sys.Fs.remove(path)?
                 continue
             }
@@ -277,7 +283,7 @@ pub fn Keeper.keep(mut k: Keeper, state: std.sync.Mutex<Cellar>, all: Vec<Arriva
         let outcome: Outcome = .New
         if k.broken {
             outcome = .Failed { status: 500 }
-        } else if (state.with { c => c.files.contains(a.hash) }) {
+        } else if (state.with { c => c.files.contains(a.hash) }) && (is_whole(file_path(k.dir, a.hash), a.size) ?? true) {
             outcome = .Known
         } else {
             try {
