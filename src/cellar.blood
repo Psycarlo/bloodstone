@@ -306,6 +306,14 @@ fn Keeper.note(mut k: Keeper, lines: [u8]) needs { std.sys.Fs } fails { std.sys.
     }
 }
 
+/// Tells the owner of the relay that the log couldn't be written, and gives the status for whoever
+/// asked.
+fn Keeper.own_up(k: Keeper, kind: std.sys.IoKind, what: str) -> u32 needs { std.sys.Stdio } {
+    let status = complain(kind, what)
+    if k.broken { std.sys.Stdio.eprintln("bloodstone: no file can be uploaded or deleted until the relay is started again") }
+    status
+}
+
 /// Gives the bytes of an upload the name of the file.
 fn Keeper.put(k: Keeper, a: Arrival) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(a.part, .ReadWrite)?
@@ -343,7 +351,7 @@ pub fn Keeper.keep(mut k: Keeper, state: std.sync.Mutex<Cellar>, all: Vec<Arriva
         if lines.len() > 0 { k.note(lines.view_of())? }
     } catch {
         std.sys.IoError { kind, path: _ } => {
-            let status = complain(kind, "can't keep files")
+            let status = k.own_up(kind, "can't keep files")
             for i in 0..all.len() {
                 // With a broken log, the next start decides.
                 if outcomes[i] == .New && !k.broken { std.sys.Fs.remove(file_path(k.dir, all[i].hash)) ?? () }
@@ -366,7 +374,7 @@ fn Keeper.delete(mut k: Keeper, state: std.sync.Mutex<Cellar>, hashes: Vec<Sum>,
     let lines = std.bytes.Bytes.new()
     for hash in hashes { push_delete(mut lines, hash, owner) }
     try { k.note(lines.view_of())? } catch {
-        std.sys.IoError { kind, path: _ } => return .Failed { status: complain(kind, "can't delete files") },
+        std.sys.IoError { kind, path: _ } => return .Failed { status: k.own_up(kind, "can't delete files") },
     }
     let outcome: Outcome = .Shared
     for hash in hashes {
@@ -397,5 +405,11 @@ pub fn Keeper.purge(mut k: Keeper, state: std.sync.Mutex<Cellar>, key: [u8; 32])
     let hashes: Vec<Sum> = []
     state.with { c => c.files.for_each { hash, f => if f.owners.contains(key) { hashes.push(hash) } } }
     if hashes.len() == 0 { return .Absent }
-    k.delete(state, hashes, .Some(key))
+    let outcome = k.delete(state, hashes, .Some(key))
+    if outcome is .Failed { .. } {
+        // The ban counts all the same. While it lasts, every start tries this again.
+        state.with { mut c => for hash in hashes { let _ = c.drop(hash, .Some(key)) } }
+        std.sys.Stdio.eprintln("bloodstone: files of somebody who is banned are still on the disk, but nobody gets them. The next start deletes them")
+    }
+    outcome
 }

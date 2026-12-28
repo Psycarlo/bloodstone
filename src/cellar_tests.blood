@@ -329,6 +329,25 @@ test "a start without tidying up" {
     }
 }
 
+test "a ban counts when the log can't say so" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        for broken in [false, true] {
+            let (c, k, _) = open_cellar("/d")?
+            let state = std.sync.Mutex.new(move c)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            defer { k.close() }
+            let _ = carry_in(mut k, state, [(1, "one"), (1, "two"), (2, "two")])?
+            if broken { k.broken = true } else { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 }) }
+            assert k.purge(state, [1; 32]) is .Failed { .. }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert state.with { c => claims_of(c) } == ["two 2"] && state.with { c => c.bytes } == 3
+            // The log still knows, so the next start can finish it.
+            assert look_below()?.0 == ["one 1", "two 1", "two 2"]
+        }
+    }
+}
+
 test "lines of the log" (seed: u64) {
     let out = std.bytes.Bytes.new()
     push_upload(mut out, sum_for("x"), 7, "text/\"plain\"\\", [3; 32], 99)
