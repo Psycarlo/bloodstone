@@ -191,28 +191,29 @@ fn delete_one(h: Hall, f: Files, mut k: Keeper, seat: Seat, hash: Sum, who: [u8;
     h.wake(seat.server)
 }
 
-/// Waits up to `wait` nanoseconds for errands, and does those that are there, in their order.
-/// False when the channel is closed.
+/// Waits up to `wait` nanoseconds for errands, and does those that are there. Uploads go first, as
+/// many of them cost hardly more than one. False when the channel is closed.
 fn take_errands(h: Hall, f: Files, mut k: Keeper, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let uploads: Vec<Errand> = []
+    let others: Vec<Errand> = []
     let first = std.sync.Channel.recv_timeout(f.errands, wait)
     if first is .Err(.Closed) { return false }
     let next: Option<Errand> = if move first is .Ok(e) { .Some(move e) } else { .None }
     while move next is .Some(e) {
-        if e is .Keep { .. } {
-            uploads.push(move e)
-        } else {
-            if uploads.len() > 0 { save_uploads(h, f, mut k, std.mem.replace(mut uploads, [])) }
-            match e {
-                .Delete { seat, hash, who } => delete_one(h, f, mut k, seat, hash, who),
-                .Purge { key } => k.purge(f.cellar, key),
-                .Keep { .. } => (),
-            }
-        }
-        if uploads.len() == BUNDLE { break }
+        // Nothing that comes after a ban may be done before it.
+        let last = e is .Purge { .. }
+        if e is .Keep { .. } { uploads.push(move e) } else { others.push(move e) }
+        if last || uploads.len() + others.len() == BUNDLE { break }
         next = if std.sync.Channel.try_recv(f.errands) is .Ok(e) { .Some(move e) } else { .None }
     }
     if uploads.len() > 0 { save_uploads(h, f, mut k, move uploads) }
+    for e in move others {
+        match e {
+            .Delete { seat, hash, who } => delete_one(h, f, mut k, seat, hash, who),
+            .Purge { key } => k.purge(f.cellar, key),
+            .Keep { .. } => (),
+        }
+    }
     true
 }
 
