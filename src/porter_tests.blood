@@ -274,6 +274,47 @@ test "clients that leave or wait too long" {
     }
 }
 
+test "uploads that only drip" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let body = noise(300000, 1)
+        let slow = x.begin(MEMBER, body, 5, "")?
+        defer { Guest.leave(move slow) }
+        let steady = x.begin(MEMBER, noise(300000, 2), 5, "")?
+        defer { Guest.leave(move steady) }
+        x.wait(50)?
+        x.send(mut slow, body.view_range(5, 6))?
+        x.send(mut steady, noise(300000, 2).view_range(5, 60000))?
+        x.rounds(5)?
+        x.wait(50)?
+        // Both had something lately, but one of them would take for ever.
+        slow.read()
+        steady.read()
+        assert slow.over && !steady.over
+        x.send(mut steady, noise(300000, 2).view_range(60000, 300000))?
+        assert x.listen(mut steady)?.starts_with("201 ")
+    }
+}
+
+test "one member can't take all the ways in" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let guests: Vec<Guest> = []
+        defer { leave_all(move guests) }
+        for i in 0..25 { guests.push(x.begin(MEMBER, noise(1000, i), 5, "")?) }
+        let ask = "HEAD /upload HTTP/1.1\r\nX-SHA-256: ${sum_for("one").text()}\r\nX-Content-Type: text/plain\r\nX-Content-Length: 3\r\n"
+        let mine = "$ask${pass_to(MEMBER, "upload", sum_for("one"))?}\r\n"
+        assert gist(x.ask(mine)?) == "429 (too many files are on their way from you, try again later)"
+        assert x.uploads(MEMBER, "one")? == "429"
+        assert x.uploads(OWNER, "one")? == "201"
+        Guest.leave(guests.pop()?)
+        x.rounds(5)?
+        assert gist(x.ask(mine)?).starts_with("200 ")
+    }
+}
+
 test "files of those who are banned" {
     provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let x = House.open(files_config()?, 100, MAX_HELD)?

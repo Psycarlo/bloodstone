@@ -48,15 +48,19 @@ fn Cellar.clear_berth(mut c: Cellar, owner: [u8; 32], size: u64) {
     }
 }
 
-/// How much is on its way, from everybody and from `owner`.
-fn Cellar.coming(c: Cellar, owner: [u8; 32]) -> (u64, u64) {
+/// How much is on its way, from everybody and from `owner`, and in how many files of theirs.
+fn Cellar.coming(c: Cellar, owner: [u8; 32]) -> (u64, u64, u64) {
     let all: u64 = 0
     let own: u64 = 0
+    let count: u64 = 0
     for b in c.berths {
         all = all + b.size
-        if b.owner == owner { own = own + b.size }
+        if b.owner == owner {
+            own = own + b.size
+            count = count + 1
+        }
     }
-    (all, own)
+    (all, own, count)
 }
 
 /// Changes the files. Only one thread has it.

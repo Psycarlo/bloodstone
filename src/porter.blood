@@ -11,6 +11,10 @@ const ROUND: u64 = 1048576
 /// How long a client may take until some of the bytes have moved, in seconds.
 const STALL_TIME: u64 = 60
 
+/// After that time, an upload must have had at least this many bytes per second. One that only
+/// drips would hold its room for good.
+const SLOWEST: u64 = 1000
+
 enum Job {
     /// An upload. The room for it is set aside. `eager` clients want to hear that it is welcome
     /// before they send it.
@@ -47,6 +51,7 @@ struct Haul {
     client: u64,
     stage: Stage,
     watch: Watch,
+    begun: u64,
     /// When something moved the last time.
     since: u64,
     out: std.bytes.Bytes,
@@ -142,6 +147,7 @@ fn Porter.begin(mut p: Porter, f: Files, move parcel: Parcel, now: u64) needs { 
         client: client,
         stage: .Giving,
         watch: .Nothing,
+        begun: now,
         since: now,
         out: std.bytes.Bytes.new(),
         sent: 0,
@@ -348,7 +354,8 @@ fn Porter.sweep(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.sys.N
     let due: Vec<i32> = []
     p.hauls.for_each { fd, x =>
         let most = if x.stage == .Parting { GOODBYE_TIME } else { STALL_TIME }
-        if x.stage != .Keeping && now > x.since + most * NS { due.push(fd) }
+        let drips = x.stage == .Taking && now > x.begun + (STALL_TIME + x.at / SLOWEST) * NS
+        if x.stage != .Keeping && (drips || now > x.since + most * NS) { due.push(fd) }
     }
     for fd in due {
         if p.hauls.remove(fd) is .Some(x) { p.finish(f, fd, move x) }

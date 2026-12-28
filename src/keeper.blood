@@ -12,6 +12,9 @@ const SPARE_ROOM: u64 = 1000000000
 /// once.
 const MAX_HAULS: u64 = 256
 
+/// How many uploads of one member may be on their way, at most, from however many addresses.
+const MAX_UPLOADS: u64 = 64
+
 /// What the keeper does.
 pub enum Errand {
     /// Takes in an upload. `haul` is the porter's number for it.
@@ -117,7 +120,7 @@ fn Hall.purge_files(h: Hall, key: [u8; 32]) {
 fn Files.reserve(f: Files, o: Offer, asks: bool) -> Option<(u32, str)> needs { System } {
     let free = free_room(files_dir(f.dir))
     f.cellar.with { mut c =>
-        let (all, own) = c.coming(o.key)
+        let (all, own, count) = c.coming(o.key)
         // A file that is there already takes no more room in the end.
         let known = true
         for hash in o.hashes {
@@ -125,6 +128,7 @@ fn Files.reserve(f: Files, o: Offer, asks: bool) -> Option<(u32, str)> needs { S
             if !(match c.files.get_view(hash) { .Some(k) => k.size == o.size, .None => false }) { known = false }
         }
         if !known && c.bytes + all + o.size > f.most || all + o.size + SPARE_ROOM > free { return .Some((507, "there is no room left")) }
+        if count >= min_u64(MAX_UPLOADS, f.most_hauls / 4) { return .Some((429, "too many files are on their way from you, try again later")) }
         // One member can't take all of it with uploads that never end.
         if own > 0 && own + o.size > f.most / 2 { return .Some((429, "too much is on its way from you, try again later")) }
         if !asks { c.set_aside(o.key, o.size) }

@@ -73,7 +73,7 @@ With `BLOODSTONE_BLOSSOM=true`, Bloodstone is also a [Blossom](https://github.co
 > [!CAUTION]
 > Anyone who has the link to a file can open it, on a private relay as well. The link can't be guessed, since the file's SHA-256 is in it.
 
-One file may have up to 110 MB, and all of them 10 GB together. [Both can be changed](.env.example). When it's full, uploads are refused and nothing is deleted.
+One file may have up to 110 MB, and all of them 10 GB together. [Both can be changed](.env.example). When it's full, uploads are refused and nothing is deleted. A member can have up to 64 uploads on their way at once.
 
 Whoever uploaded a file can delete it, and the owner can delete any. A ban also deletes the files of whoever is banned, while those of members who are only taken off the list stay.
 
