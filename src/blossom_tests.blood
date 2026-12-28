@@ -68,9 +68,12 @@ test "names in addresses" {
 test "types" {
     for kind in ["image/webp", "text/plain; charset=utf-8", "IMAGE/PNG", "application/vnd.a+b;c=\"d\""] { assert clean_type(kind) == kind }
     for kind in ["", "image", "/webp", "image/", "a/b/c", "image/we bp", "text/plain; é", "text/html\n", "a/${"b".repeat(127)}"] { assert clean_type(kind) == ANY_TYPE }
+    // A browser would take the last of these for the type.
+    for kind in ["image/png,text/html", "image/png;a=,text/html", "image/png ; a=\", text/html\""] { assert clean_type(kind) == if kind.contains(";") { "image/png" } else { ANY_TYPE } }
+    assert clean_type("video/mp4; codecs=\"avc1, mp4a\"") == "video/mp4"
     assert ending_of("IMAGE/jpeg ; q=1") == "jpg" && ending_of("image/webp") == "webp" && ending_of("what/ever") == "bin"
     assert is_harmless("image/webp") && is_harmless("Video/mp4") && is_harmless(ANY_TYPE)
-    assert !is_harmless("image/svg+xml") && !is_harmless("IMAGE/SVG+XML; a=b") && !is_harmless("text/html") && !is_harmless("application/xhtml+xml")
+    assert !is_harmless("image/svg+xml") && !is_harmless("IMAGE/SVG+XML; a=b") && !is_harmless("text/html") && !is_harmless("application/xhtml+xml") && !is_harmless("video/a+xml")
     let hex = sum_for("a").text()
     assert descriptor("wss://a.b", sum_for("a"), 5, "text/plain; charset=\"utf-8\"", 7) == "{\"url\":\"https://a.b/$hex.txt\",\"sha256\":\"$hex\",\"size\":5,\"type\":\"text/plain; charset=\\\"utf-8\\\"\",\"uploaded\":7}\n"
 }

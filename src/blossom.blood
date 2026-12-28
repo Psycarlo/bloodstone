@@ -134,6 +134,7 @@ fn pass_of(header: str, verb: str, url: str, now: u64, secp: SecpContext) -> Pas
 }
 
 /// The type of a file as it is kept. It goes into a header again, so it has to look like one.
+/// Browsers split that header at commas and take the last part, so what has any is cut off.
 fn clean_type(text: str) -> str {
     let raw = std.bytes.of_str(text)
     if raw.len() > MAX_TYPE { return ANY_TYPE }
@@ -146,6 +147,7 @@ fn clean_type(text: str) -> str {
     }
     for c in raw.view_of() {
         if c < 32 || c > 126 { return ANY_TYPE }
+        if c == ',' { return std.text.from_utf8_lossy(name) }
     }
     text.clone()
 }
@@ -197,7 +199,8 @@ fn ending_of(kind: str) -> str {
 /// A browser that opens such a file runs nothing in it. For all others, it is told not to.
 fn is_harmless(kind: str) -> bool {
     let name = bare_type(kind)
-    if name == "image/svg+xml" { return false }
+    // XML in any disguise can have scripts, not just SVG.
+    if name.contains("+") { return false }
     name.starts_with("image/") || name.starts_with("video/") || name.starts_with("audio/") || name == "application/pdf" || name == "text/plain" || name == ANY_TYPE
 }
 
