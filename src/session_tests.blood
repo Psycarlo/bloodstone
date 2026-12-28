@@ -73,7 +73,7 @@ fn Room.open(c: Config, clients: u64) -> Room needs { std.sys.Fs, std.tasks.Task
     std.sys.Fs.make_dir_all("/d")?
     let (shelf, writer, _) = open_shelf("/d", test_keys())?
     let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), c, members, Rules.new())
-    let w = Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp }
+    let w = Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new() }
     Room {
         w: move w,
         h: move h,
@@ -105,7 +105,7 @@ fn Room.settle(mut r: Room) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Se
         for i in 0..r.people.len() {
             let seat = Seat { server: 0, fd: i.to_i32(), serial: i }
             if r.people[i].take_held(seat, mut r.w, r.h, mut r.out[i], std.sys.Clock.now()) { more = true }
-            if r.people[i].go_on(r.w, r.h, mut r.out[i]) { more = true }
+            if r.people[i].go_on(mut r.w, r.h, mut r.out[i]) { more = true }
         }
         if !more { return }
     }

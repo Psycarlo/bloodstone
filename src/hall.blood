@@ -89,6 +89,8 @@ pub struct Hall {
     /// One for each server thread.
     inboxes: Vec<std.sync.Mutex<Inbox>>,
     ears: std.sync.Mutex<Vec<Ear>>,
+    /// What each server thread has counted, as of a second ago at most.
+    tallies: std.sync.Mutex<Vec<Tally>>,
 }
 
 /// For a relay with the settings `c`. `listed` are the members in them.
@@ -106,17 +108,19 @@ pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, c: Conf
         waiting: std.sync.Atomic.new(0),
         inboxes: move inboxes,
         ears: std.sync.Mutex.new([]),
+        tallies: std.sync.Mutex.new([Tally.new() for _i in 0..c.threads]),
     }
 }
 
 pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
-    let Hall { shelf, writer, gate, owner: _, policy, waits: _, tasks, waiting, inboxes, ears } = move h
+    let Hall { shelf, writer, gate, owner: _, policy, waits: _, tasks, waiting, inboxes, ears, tallies } = move h
     Shelf.close(std.sync.Mutex.into_inner(move shelf))
     Writer.close(std.sync.Mutex.into_inner(move writer))
     let _ = std.sync.Mutex.into_inner(move gate)
     let _ = std.sync.Mutex.into_inner(move policy)
     std.sync.Channel.close_drain(move tasks) { move _t => () }
     let _ = std.sync.Atomic.into_inner(move waiting)
+    let _ = std.sync.Mutex.into_inner(move tallies)
     for inbox in move inboxes { let _ = std.sync.Mutex.into_inner(move inbox) }
     for ear in move std.sync.Mutex.into_inner(move ears) {
         let Ear { server: _, waker } = move ear

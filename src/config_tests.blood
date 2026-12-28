@@ -60,6 +60,10 @@ test "who gets in" {
     let off = config_of("${head}BLOODSTONE_SEARCH=false")?
     assert !off.searches && off.info(Rules.new()).contains("[1,9,11,40,42,45,70,77,86]")
     assert complaint("BLOODSTONE_SEARCH=no") == "BLOODSTONE_SEARCH: \"no\" is neither true nor false"
+    // The token is a secret that shouldn't be easy to guess, nor end up in the log.
+    assert off.metrics_token == "" && config_of("${head}BLOODSTONE_METRICS_TOKEN=\"  \"")?.metrics_token == ""
+    assert config_of("${head}BLOODSTONE_METRICS_TOKEN=\" 1234567890123456 \"")?.metrics_token == "1234567890123456"
+    assert complaint("BLOODSTONE_METRICS_TOKEN=123456789012345") == "BLOODSTONE_METRICS_TOKEN: must have at least 16 characters"
 }
 
 test "the environment wins" {

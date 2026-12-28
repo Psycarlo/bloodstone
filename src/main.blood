@@ -78,7 +78,7 @@ fn watch_members(c: Config, h: Hall, first: Option<Look>) needs { std.sys.Fs, st
 
 fn run_server(server: u64, listener: i32, most: u64, c: Config, keys: Keys, h: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, Secp, System } {
     try {
-        let w = Worker { server: server, config: c.clone(), keys: keys, standing: h.standing(), pins: Pins.new(), secp: SecpContext.open()? }
+        let w = Worker { server: server, config: c.clone(), keys: keys, standing: h.standing(), pins: Pins.new(), secp: SecpContext.open()?, tally: Tally.new() }
         defer { Worker.close(move w) }
         serve(listener, most, mut w, h)?
     } catch {

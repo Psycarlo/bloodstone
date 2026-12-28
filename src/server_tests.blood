@@ -21,7 +21,7 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
     errdefer { Hall.close(move h) }
     let desk = Desk.open(listener, 0, h)?
     House {
-        w: Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp },
+        w: Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new() },
         h: move h,
         desk: move desk,
         lounge: Lounge.new(most, most_held),

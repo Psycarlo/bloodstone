@@ -211,6 +211,7 @@ pub fn push_reply(mut out: std.bytes.Bytes, r: Reply, bodyless: bool) {
     // Web clients on other sites read the description and manage the relay. A star doesn't stand
     // for "authorization".
     out.push_str("access-control-allow-origin: *\r\naccess-control-allow-headers: *, authorization\r\naccess-control-allow-methods: GET, HEAD, POST, OPTIONS\r\n")
+    if r.status == 401 { out.push_str("www-authenticate: Nostr, Bearer\r\n") }
     if r.status == 426 { out.push_str("sec-websocket-version: 13\r\n") }
     out.push_str("connection: close\r\ncontent-length: ${r.body.len()}\r\n\r\n")
     if !bodyless { out.push_str(r.body) }

@@ -33,6 +33,8 @@ pub struct Config {
     waits: bool,
     /// Whether events are found by their words, too.
     searches: bool,
+    /// What it takes to see the numbers about the relay. Nobody does when it is empty.
+    metrics_token: str,
     /// Settings that ask for what isn't there, for the log.
     ignored: Vec<str>,
 }
@@ -212,6 +214,9 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
     // Strangers are let in more often when there is something for them, and write less when it counts.
     let written: u64 = if public_write { 10 } else { 50 }
     let (opened, minutes, most) = if public_read || public_write { (10u64, 1u64, 100u64) } else { (3u64, 5u64, 9u64) }
+    let token = std.text.from_utf8_lossy(trimmed(std.bytes.of_str(setting(file, "BLOODSTONE_METRICS_TOKEN") ?? "")))
+    // It is a secret, so it isn't repeated.
+    if token != "" && token.len() < MIN_TOKEN { fail Bad { why: "BLOODSTONE_METRICS_TOKEN: must have at least $MIN_TOKEN characters" } }
     Config {
         owner: owner,
         url: url_setting(setting(file, "RELAY_URL") ?? fail Bad { why: "RELAY_URL is not set" })?,
@@ -233,6 +238,7 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
         threads: threads,
         waits: yes_setting(file, "BLOODSTONE_WAIT_FOR_DISK", false)?,
         searches: yes_setting(file, "BLOODSTONE_SEARCH", true)?,
+        metrics_token: token,
         ignored: move ignored,
     }
 }
