@@ -10,18 +10,19 @@ By default only members can read, and an event is kept only if a member wrote it
 It answers like the private relay of [Haven](https://github.com/barrydeen/haven) and reads the same settings and backups.
 
 > [!WARNING]
-> This is an experiment. Blood is pre-alpha, nobody has audited this code, and it has only run on macOS so far. Keep backups, and don't make it the only home of data you can't lose.
+> This is an experiment. Blood is pre-alpha, nobody has audited this code, and it has only been tested for short times, on macOS and Linux. Keep backups, and don't make it the only home of data you can't lose.
 
 ## Getting started
 
 ### Requirements
 
 - [Blood](https://github.com/anomalyco/blood) 0.0.23
-- [libsecp256k1](https://github.com/bitcoin-core/secp256k1) with Schnorr signatures: `brew install secp256k1`
+- [libsecp256k1](https://github.com/bitcoin-core/secp256k1) with Schnorr signatures: `brew install secp256k1`, or on Ubuntu `sudo apt install clang lld libsecp256k1-dev`
 
 ### 1. Build
 
 ```bash
+blood pkg fetch
 blood build --release -o bloodstone
 ```
 
@@ -122,7 +123,7 @@ strfry collects new events for 100 ms before it sends them on, which is a choice
 
 | | Bloodstone | nostr-rs-relay |
 | --- | ---: | ---: |
-| Requests per second, 50 events each | **18,300** | 2,120 |
+| Requests per second, 50 events each | **18,300** | 2,380 |
 | Requests per second, by tag | **37,000** | 580 |
 | Requests per second, newest 500 events | **2,230** | 1,810 |
 | Events written per second, 16 clients | **42,500** | 7,110 |
@@ -158,9 +159,9 @@ By default Bloodstone doesn't wait for the drive, so a power cut can cost the la
 - **Requests:** 16 clients that each ask again as soon as they have the answer. By tag, an answer has 20 events.
 - **Writing:** each of the 16 clients has 32 events on the way at any time. The single client waits for each answer. macOS is slow at bringing data to the drive, so the 200 and 159 should be higher on Linux.
 - **Memory:** with 1,000 connections, after all the other tests.
-- **strfry and nostr-rs-relay:** built from source with the settings they ship with, except that strfry was told to accept old events. nostr-rs-relay left 12 to 19 requests per run without an answer.
+- **strfry and nostr-rs-relay:** built from source with the settings they ship with, except that strfry was told to accept old events. nostr-rs-relay left 11 to 19 requests per run without an answer. Its requests per second for 50 events change a lot from run to run (2,050 to 3,020), so that number is the median of 17 runs.
 - **Haven:** only its private relay was running (`RELAYS="private"`), with the default database settings. With `BADGER_PROFILE="low-memory"` it used 406 MB, started in 78 ms, read about 5% fewer events and wrote 13% fewer (one run).
-- **Not measured:** Linux, slow networks, and days of use.
+- **Not measured:** speed on Linux, slow networks, and days of use.
 
 </details>
 
