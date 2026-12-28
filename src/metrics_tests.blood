@@ -1,0 +1,131 @@
+namespace bloodstone
+
+const TOKEN: str = "a-token-for-tests"
+
+/// The value of a number, by its name with the labels.
+priv fn number_in(page: str, name: str) -> str {
+    for line in page.split("\n") {
+        if line.starts_with("bloodstone_$name ") { return line.replace("bloodstone_$name ", "") }
+    }
+    "nothing"
+}
+
+test "who sees the numbers" {
+    for good in ["Bearer $TOKEN", "bearer   $TOKEN ", "BEARER $TOKEN"] { assert has_token(good, TOKEN) }
+    for bad in ["", "Bearer", "Bearer ", TOKEN, "Bearer a-token-for-test", "Bearer ${TOKEN}s", "Bearer b-token-for-tests", "Basic $TOKEN", "Bearer$TOKEN"] {
+        assert !has_token(bad, TOKEN)
+    }
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let closed = House.open(open_config()?, 100, MAX_HELD)?
+        defer { House.close(move closed) }
+        // Without a token in the settings, there is nothing to see, whatever is asked.
+        for head in ["", "Authorization: Bearer \r\n", "Authorization: Bearer $TOKEN\r\n"] {
+            assert closed.ask("GET /metrics HTTP/1.1\r\nHost: a\r\n$head\r\n")?.starts_with("HTTP/1.1 404 ")
+        }
+    }
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let c = open_config()?
+        c.metrics_token = TOKEN
+        let x = House.open(c, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        for head in ["", "Authorization: Bearer \r\n", "Authorization: Bearer wrong\r\n"] {
+            let page = x.ask("GET /metrics HTTP/1.1\r\nHost: a\r\n$head\r\n")?
+            assert page.starts_with("HTTP/1.1 401 ") && page.contains("www-authenticate: ") && !page.contains("bloodstone_") && !page.contains(TOKEN)
+        }
+        assert x.ask("GET /metrics HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer $TOKEN\r\n\r\n")?.starts_with("HTTP/1.1 200 ")
+        assert !x.ask("GET / HTTP/1.1\r\nHost: a\r\nAccept: application/nostr+json\r\n\r\n")?.contains(TOKEN)
+    }
+}
+
+test "the numbers are right" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let c = open_config()?
+        c.metrics_token = TOKEN
+        let x = House.open(c, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        x.wait(1000)?
+        let a = x.welcome(OWNER)?
+        defer { Guest.leave(move a) }
+        let b = x.welcome(MEMBER)?
+        defer { Guest.leave(move b) }
+        assert x.say(mut b, r#"["REQ","one",{"kinds":[1]}]"#, 1)? == "EOSE one"
+        assert x.say(mut b, r#"["REQ","two",{}]"#, 1)? == "EOSE two"
+        let first = "[\"EVENT\",${wire(signed_by(OWNER, 1, 5, "[]", "hello")?)}]"
+        assert x.say(mut a, first, 1)? == "true"
+        assert x.hear(mut b, 2)? == "one hello, two hello"
+        assert x.say(mut a, first, 1)?.starts_with("true")
+        assert x.say(mut a, badly_signed(first), 1)?.starts_with("false")
+        // It isn't stored, but passed on.
+        assert x.say(mut a, "[\"EVENT\",${wire(signed_by(OWNER, 20001, 6, "[]", "soon gone")?)}]", 1)? == "true"
+        assert x.hear(mut b, 1)? == "two soon gone"
+        assert x.say(mut a, r#"["REQ","all",{}]"#, 2)? == "all hello, EOSE all"
+        assert x.say(mut a, r#"["COUNT","all",{}]"#, 1)? == "COUNT all {count:1}"
+        let _ = x.say(mut a, r#"["HELLO"]"#, 1)?
+        let goodbye = std.bytes.Bytes.new()
+        push_masked(mut goodbye, 0x81, b"[\"CLOSE\",\"one\"]")
+        x.send(mut b, goodbye.view_of())?
+        x.wait(2)?
+        let page = x.ask("GET /metrics HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer $TOKEN\r\n\r\n")?
+        assert page.contains("\r\ncontent-type: text/plain; version=0.0.4; charset=utf-8\r\n")
+        let wanted: Vec<(str, str)> = [
+            ("info{version=\"$VERSION\"}", "1"),
+            ("events", "1"),
+            ("members", "2"),
+            ("connections", "2"),
+            ("subscriptions", "2"),
+            ("waiting_bytes", "0"),
+            ("websockets_total", "2"),
+            ("messages_total{type=\"EVENT\"}", "4"),
+            ("messages_total{type=\"REQ\"}", "3"),
+            ("messages_total{type=\"COUNT\"}", "1"),
+            ("messages_total{type=\"CLOSE\"}", "1"),
+            ("messages_total{type=\"AUTH\"}", "2"),
+            ("messages_total{type=\"NEG-OPEN\"}", "0"),
+            ("messages_total{type=\"other\"}", "1"),
+            ("events_received_total{result=\"accepted\"}", "2"),
+            ("events_received_total{result=\"duplicate\"}", "1"),
+            ("events_received_total{result=\"refused\"}", "1"),
+            ("events_sent_total{type=\"stored\"}", "1"),
+            ("events_sent_total{type=\"new\"}", "3"),
+        ]
+        for (name, value) in wanted { assert "$name ${number_in(page, name)}" == "$name $value" }
+        assert (decimal(std.bytes.of_str(number_in(page, "events_bytes"))) ?? 0) > 200
+        // Every number says what it is.
+        let kinds = page.split("# TYPE ").len()
+        assert kinds == 13 && page.split("# HELP ").len() == kinds
+    }
+}
+
+test "a question that waits counts once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks, Secp, Signing } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        r.log_in(0, OWNER)?
+        r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 5, "[]", "hello")?)}]")
+        r.tell(0, r#"["REQ","all",{}]"#)
+        assert r.people[0].is_busy() && r.w.tally.messages[1] == 0
+        r.settle()?
+        assert r.w.tally.messages[1] == 1 && r.w.tally.messages[0] == 1 && r.w.tally.stored == 1
+    }
+}
+
+test "threads add up" {
+    let a = Tally.new()
+    let b = Tally.new()
+    for i in 0..9u64 { b.count_message(std.bytes.of_str("\"${MESSAGES[i]}\"")) }
+    for odd in ["\"event\"", "\"EVENTS\"", "\"\"", "\"EVEN\""] { b.count_message(std.bytes.of_str(odd)) }
+    assert b.messages == [1, 1, 1, 1, 1, 1, 1, 1, 5]
+    b.opened = 1
+    b.accepted = 2
+    b.known = 3
+    b.refused = 4
+    b.stored = 5
+    b.news = 6
+    b.connections = 7
+    b.subscriptions = 8
+    b.held = 9
+    a.add(b)
+    a.add(b)
+    assert a.messages == [2, 2, 2, 2, 2, 2, 2, 2, 10]
+    assert [a.opened, a.accepted, a.known, a.refused, a.stored, a.news, a.connections, a.subscriptions, a.held] == [2, 4, 6, 8, 10, 12, 14, 16, 18]
+}

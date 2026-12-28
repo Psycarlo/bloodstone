@@ -1,6 +1,7 @@
 // Keeps the events in one file, `events.jsonl`: a line of JSON for each, in the order they came.
 // The file only grows until it is compacted. Reading it from the start through the same rules
-// gives back the same state, so nothing else is written, and any text tool can read it.
+// gives back the same state, so nothing else is written, and any text tool can read it. When the
+// owner bans something, a line says what is removed at this point.
 //
 // One thread writes. The others look things up in the `Shelf`, under its lock, and then read the
 // lines without it.
@@ -33,6 +34,10 @@ pub linear struct Shelf {
 /// Something that makes it impossible to go on without losing events.
 pub struct Halt { why: str }
 
+/// Where a line is.
+@derive(Copy)
+pub struct Line { at: u64, len: u32 }
+
 /// What reading the file came to.
 pub struct Loaded {
     /// The end of the last whole line.
@@ -40,7 +45,7 @@ pub struct Loaded {
     /// What is after that: a line that was being written when the power went.
     torn: u64,
     /// Lines that aren't events, or not the ones they were.
-    damaged: Vec<Found>,
+    damaged: Vec<Line>,
 }
 
 fn events_path(dir: str) -> str { "$dir/events.jsonl" }
@@ -84,14 +89,14 @@ fn read_event(file: std.os.Fd, at: u64, len: u64) -> Event needs { std.sys.Fs } 
 }
 
 /// Does with an event what was done when it came.
-fn Book.replay(mut b: Book, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Book.replay(mut b: Book, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Keep { gone } = b.judge(e) else { return }
     for i in 0..gone.len() {
         let slot = b.slots[gone[i].to_u64()]
         let old = read_event(file, slot.at, slot.len.to_u64())?
         b.drop(gone[i], old)
     }
-    b.put(e, at, entries)
+    b.put(e, at, entries, words)
 }
 
 /// How many lines a thread takes at least.
@@ -113,32 +118,95 @@ fn shares(count: u64) -> Vec<Share> needs { std.tasks.Tasks } {
     all
 }
 
-/// What a line of the file holds. Without an event it is damaged.
-struct Checked { event: Option<Event>, entries: Vec<Entry> }
+/// What is removed from the file by whoever runs the relay.
+@derive(Copy, Eq)
+pub enum Marker {
+    Event { id: [u8; 32] }
+    /// All that somebody wrote so far.
+    Author { key: [u8; 32] }
+}
+
+const DROP_EVENT: str = "{\"drop_event\":\""
+const DROP_AUTHOR: str = "{\"drop_author\":\""
+
+/// The line for it, without a line break.
+fn Marker.line(m: Marker) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let (name, id) = match m {
+        .Event { id } => (DROP_EVENT, id),
+        .Author { key } => (DROP_AUTHOR, key),
+    }
+    out.push_str(name)
+    push_hex(mut out, id[0..32])
+    out.push_str("\"}")
+    out
+}
+
+/// What is between `name` and the end of a line that `Marker.line` wrote.
+fn marked(line: [u8], name: str) -> Option<[u8; 32]> {
+    let from = name.len()
+    if line.len != from + 66 || !std.bytes.eq(line[0..from], std.bytes.of_str(name)) || !std.bytes.eq(line[from + 64..line.len], b"\"}") { return .None }
+    hex_id(line[from..from + 64])
+}
+
+fn marker_of(line: [u8]) -> Option<Marker> {
+    if marked(line, DROP_EVENT) is .Some(id) { return .Some(.Event { id: id }) }
+    if marked(line, DROP_AUTHOR) is .Some(key) { return .Some(.Author { key: key }) }
+    .None
+}
+
+/// Up to `most` of the events that a marker is about.
+fn Book.meant_by(b: Book, m: Marker, most: u64) -> Vec<u32> {
+    match m {
+        .Event { id } => if b.find(id) is .Some(slot) { [slot] } else { [] },
+        .Author { key } => b.written_by(key, most),
+    }
+}
+
+/// How many events are removed at once.
+const REMOVED: u64 = 256
+
+/// Removes what was removed when the line was written.
+fn Book.replay_marker(mut b: Book, file: std.os.Fd, m: Marker) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let slots = b.meant_by(m, REMOVED)
+        if slots.len() == 0 { return }
+        for n in slots {
+            let slot = b.slots[n.to_u64()]
+            let old = read_event(file, slot.at, slot.len.to_u64())?
+            b.drop(n, old)
+        }
+    }
+}
+
+/// What a line of the file holds. With neither an event nor a marker it is damaged.
+struct Checked { event: Option<Event>, entries: Vec<Entry>, words: Vec<u32>, marker: Option<Marker> }
 
 fn check_line(line: [u8], keys: Keys) -> Checked {
-    let event = event_of(line)
-    let entries: Vec<Entry> = if event is .Some(e) { keys.entries_of(e, 0) } else { [] }
-    Checked { event: move event, entries: move entries }
+    let .Some(e) = event_of(line) else { return Checked { event: .None, entries: [], words: [], marker: marker_of(line) } }
+    let facts = Facts.of(e, keys)
+    let entries = keys.entries_of(e, facts, 0)
+    Checked { event: .Some(move e), entries: move entries, words: facts.words.clone(), marker: .None }
 }
 
 /// Fills an empty book from the file, without changing the file. Checking the lines is most of the
 /// work and takes all threads. The rules then get them one by one, in the order of the file.
 pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let damaged: Vec<Found> = []
+    let damaged: Vec<Line> = []
     let raw = std.bytes.Bytes.with_capacity(BLOCK * 2)
     // Where in the file `raw` starts.
     let base: u64 = 0
     let more = true
+    b.words.pile_up()
     while more {
         let known = raw.len()
         more = std.sys.Fs.read_at(file, base + raw.len(), BLOCK, mut raw)? > 0
-        let lines: Vec<Found> = []
+        let lines: Vec<Line> = []
         let from: u64 = 0
         // What was left of the last round has no line break.
         let end = raw.view_of().find_byte(known, raw.len(), '\n')
         while end < raw.len() {
-            lines.push(Found { at: from, len: (end - from).to_u32() })
+            lines.push(Line { at: from, len: (end - from).to_u32() })
             from = end + 1
             end = raw.view_of().find_byte(from, raw.len(), '\n')
         }
@@ -151,13 +219,20 @@ pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std
         for some in move checked {
             for c in move some {
                 let at = base + lines[n].at
-                if c.event is .Some(e) { b.replay(file, e, at, c.entries)? } else { damaged.push(Found { at: at, len: lines[n].len }) }
+                if c.event is .Some(e) {
+                    b.replay(file, e, at, c.entries, c.words)?
+                } else if c.marker is .Some(m) {
+                    b.replay_marker(file, m)?
+                } else {
+                    damaged.push(Line { at: at, len: lines[n].len })
+                }
                 n = n + 1
             }
         }
         raw.consume(from)
         base = base + from
     }
+    b.words.settle()
     Loaded { size: base, torn: raw.len(), damaged: move damaged }
 }
 
@@ -181,7 +256,7 @@ fn let_go(move log: std.sync.Shared<Log>) needs { std.sys.Fs } {
 }
 
 /// Copies damaged lines to a file of their own, for someone to look at.
-fn put_aside(dir: str, file: std.os.Fd, damaged: Vec<Found>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn put_aside(dir: str, file: std.os.Fd, damaged: Vec<Line>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let aside = std.sys.Fs.open(damaged_path(dir), .Append)?
     defer { std.sys.Fs.close_quiet(move aside) }
     for i in 0..damaged.len() {
@@ -241,18 +316,10 @@ fn Writer.read_slots(w: Writer, state: std.sync.Mutex<Shelf>, slots: Vec<u32>) -
     all
 }
 
-/// Writes the event if the rules want it. When this fails with an `IoError`, nothing was changed.
-pub fn Writer.save(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
-    let verdict = state.with { s => s.book.judge(e) }
-    let gone = match move verdict {
-        .Known => return .Known,
-        .Older => return .Older,
-        .Deleted => return .Deleted,
-        .Keep { gone } => gone,
-    }
-    let old = w.read_slots(state, gone)?
-    let line = std.bytes.Bytes.with_capacity(e.line.len() + 1)
-    line.push_bytes(e.line.view_of())
+/// Appends a line, and gives where it is. When this fails with an `IoError`, nothing was changed.
+fn Writer.append(mut w: Writer, text: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let line = std.bytes.Bytes.with_capacity(text.len + 1)
+    line.push_bytes(text)
     line.push_byte('\n')
     let at = w.size
     try { with_file(w.log) { file => write_whole(file, at, line.view_of())? }? } catch {
@@ -266,13 +333,59 @@ pub fn Writer.save(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event) -> Sav
     }
     w.size = at + line.len()
     w.unsynced = true
+    at
+}
+
+/// Writes the event if the rules want it. When this fails with an `IoError`, nothing was changed.
+pub fn Writer.save(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    w.save_known(state, e, Facts.of(e, state.with { s => s.book.keys }))?
+}
+
+/// The same when the event's facts are known already.
+pub fn Writer.save_known(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event, facts: Facts) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let (verdict, keys) = state.with { s => (s.book.judge(e), s.book.keys) }
+    let gone = match move verdict {
+        .Known => return .Known,
+        .Older => return .Older,
+        .Deleted => return .Deleted,
+        .Keep { gone } => gone,
+    }
+    let old = w.read_slots(state, gone)?
+    let at = w.append(e.line.view_of())?
+    let entries = keys.entries_of(e, facts, 0)
     let number = state.with { mut s =>
         for i in 0..gone.len() { s.book.drop(gone[i], old[i]) }
-        s.book.add(e, at)
+        s.book.put(e, at, entries, facts.words)
         s.saves = s.saves + 1
         s.saves
     }
     .New { number: number }
+}
+
+/// Removes the events that a marker is about, and gives how many. After an `IoError`, some may
+/// still be there. Their text stays in the file until it is written anew.
+pub fn Writer.remove(mut w: Writer, state: std.sync.Mutex<Shelf>, m: Marker) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let n: u64 = 0
+    loop {
+        let slots = state.with { s => s.book.meant_by(m, REMOVED) }
+        if slots.len() == 0 { return n }
+        let old = w.read_slots(state, slots)?
+        if n == 0 { w.append(m.line().view_of())? }
+        state.with { mut s => for i in 0..slots.len() { s.book.drop(slots[i], old[i]) } }
+        n = n + slots.len()
+    }
+}
+
+/// Removes what is banned and still there, as after a crash in the middle of it.
+pub fn Writer.enforce(mut w: Writer, state: std.sync.Mutex<Shelf>, r: Rules) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let n: u64 = 0
+    for text in r.banned_keys.keys_view() {
+        if hex_id(std.bytes.of_str(text)) is .Some(key) { n = n + w.remove(state, .Author { key: key })? }
+    }
+    for text in r.banned_events.keys_view() {
+        if hex_id(std.bytes.of_str(text)) is .Some(id) { n = n + w.remove(state, .Event { id: id })? }
+    }
+    n
 }
 
 /// Returns when all that was written is safe from a loss of power.

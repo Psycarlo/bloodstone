@@ -55,6 +55,16 @@ As soon as one of them is on, direct messages are shown only to those they are f
 > [!CAUTION]
 > `BLOODSTONE_PUBLIC_READ` opens everything that is already stored, except direct messages, and nobody can take back what others have copied.
 
+### 5. Manage it while it runs
+
+The owner can ban and allow people, events and kinds, block addresses and rename the relay with any client that speaks NIP-86, for example [nak](https://github.com/fiatjaf/nak):
+
+```bash
+nak admin banpubkey --pubkey <hex> --reason "spam" --prompt-sec wss://relay.example.com
+```
+
+A ban applies at once, also deletes what is stored, and holds for backups that are imported later. The rules are kept in `rules.json` in the data directory. They aren't part of an export. Once a kind is allowed, all others are refused; to undo that, empty `allowed_kinds` in the file and restart.
+
 ### Putting it online
 
 Bloodstone speaks no TLS, so put a proxy in front. With [Caddy](https://caddyserver.com) this is all it takes:
@@ -66,6 +76,8 @@ relay.example.com {
 ```
 
 Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd.
+
+`/health` answers as long as the relay runs. With `BLOODSTONE_METRICS_TOKEN` set, `/metrics` has numbers for [Prometheus](https://prometheus.io), for whoever sends the token.
 
 A private relay lets an address open 9 connections at once and then 3 every 5 minutes, as in Haven. Raise `PRIVATE_RELAY_CONNECTION_RATE_LIMITER_*` if your team shares one address.
 
@@ -89,22 +101,21 @@ Haven's `.env` works too. The way back is `./haven restore -r private team.jsonl
 
 ## Benchmark
 
-Compared with [Haven](https://github.com/Psycarlo/haven) (`8f05fd8`) on the same machine with the same 20,000 events. Badger is Haven's default database, LMDB the other one it offers.
+The same 20,000 events and the same clients on one machine, against [strfry](https://github.com/hoytech/strfry) (`1.1.4`), [nostr-rs-relay](https://github.com/scsibug/nostr-rs-relay) (`0.10.0`) and [Haven](https://github.com/Psycarlo/haven) (`8f05fd8`) with either of its databases.
 
-| | Haven, Badger | Haven, LMDB | Bloodstone |
-| --- | ---: | ---: | ---: |
-| Requests per second, 50 events each | 8,890 | 6,870 | **19,700** |
-| Requests per second, by tag | 18,700 | 12,700 | **41,000** |
-| Requests per second, newest 500 events | 961 | 911 | **2,400** |
-| Events written per second, 16 busy clients | 27,500 | 3,140 | **43,700** |
-| Events written per second, one client that waits for each answer | 12,800 | 3,270 | **27,600** |
-| New event reaches 50 listeners | 0.28 ms | 0.62 ms | **0.20 ms** |
-| Memory with 1,000 connections, after all of the above | 1,054 MB | **77 MB** | 88 MB |
-| Start | 159 ms | **16 ms** | 62 ms |
+| | Bloodstone | strfry | nostr-rs-relay | Haven, Badger | Haven, LMDB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Requests per second, 50 events each | **19,700** | 14,000 | 2,120 | 8,900 | 6,640 |
+| Requests per second, by tag | **40,800** | 27,700 | 580 | 18,500 | 12,500 |
+| Requests per second, newest 500 events | **2,390** | 1,700 | 1,810 | 1,000 | 920 |
+| Events written per second | **45,400** | 18,200 | 7,110 | 27,700 | 3,070 |
+| New event reaches 50 listeners | **0.20 ms** | 103 ms | 0.25 ms | 0.29 ms | 0.62 ms |
+| Memory with 1,000 connections, after all of the above | 111 MB | 98 MB | 173 MB | 1,044 MB | **77 MB** |
+| Start | 68 ms | 56 ms | **10 ms** | 162 ms | 16 ms |
 
-Haven with LMDB starts faster, since its index is already on disk, and uses a little less memory. It also held fewer events by then, 40,000 against 188,000, because it takes fewer in the same time.
+strfry waits until the drive has an event before it confirms it. When Bloodstone does the same (`BLOODSTONE_WAIT_FOR_DISK=true`), it writes 43,300 events per second. By default it doesn't wait, like the others, so a power cut can cost the last events. strfry also collects new events for 100 ms before it sends them on, which is a choice and not a limit.
 
-None of the three waits until the drive itself has an event, so a power cut can cost the last ones. LMDB at least hands each one over to the drive, which is part of why it writes more slowly.
+Relays that keep their index on disk start faster and can do with less memory. They also held fewer events at the end, 39,000 to 142,000 against 188,000, because they take fewer in the same time.
 
 <details>
 <summary>How this was measured</summary>
@@ -114,7 +125,9 @@ None of the three waits until the drive itself has an event, so a power cut can 
 - **Machine:** Apple M4, 10 cores, 16 GB, macOS. Client and relay on the same machine, one relay at a time. Median of 3 runs.
 - **Events:** generated, about 700 bytes each, all by members. They fit in memory, so a relay with millions of events will look different.
 - **Requests:** 16 clients that each ask again as soon as they have the answer. By tag, an answer has 20 events.
-- **Writing:** each of the 16 clients has 32 events on the way at any time.
+- **Writing:** each of the 16 clients has 32 events on the way at any time. A single client that waits for each answer writes 26,600 events per second to Bloodstone, 159 to strfry, 5,510 to nostr-rs-relay, and 12,700 or 3,200 to Haven. If Bloodstone waits for the drive, it is 215. macOS is slow at this, so expect more on Linux.
+- **Bloodstone:** as a private relay, with clients that have logged in. As a public one without login it answered 18,300, 37,000 and 2,230 requests and wrote 42,500 events per second.
+- **strfry and nostr-rs-relay:** built from source with the settings they ship with, except that strfry was told to accept old events. nostr-rs-relay left 12 to 19 requests per run without an answer.
 - **Haven:** only its private relay was running (`RELAYS="private"`), with the default database settings. With `BADGER_PROFILE="low-memory"` it used 406 MB, started in 78 ms, read about 5% fewer events and wrote 13% fewer (one run).
 - **Not measured:** Linux, slow networks, and days of use.
 
@@ -122,7 +135,11 @@ None of the three waits until the drive itself has an event, so a power cut can 
 
 ## Compatibility
 
-Supported: NIP-01, 09, 11, 40, 42, 45 and 70.
+Supported: NIP-01, 09, 11, 40, 42, 45, 50, 70, 77 and 86.
+
+With NIP-77, a client or another relay finds out which events either side is missing, without listing them all. That two copies of 300,000 events are the same takes one short message each way and 3 milliseconds.
+
+With NIP-50, clients can search. An event is found if it has all the words, in any order, and case and accents don't matter. People are found by the beginning of their name. The newest come first, not the best match.
 
 The same requests were sent to Haven's private relay and to Bloodstone and the answers compared. What differs is meant to:
 
@@ -138,9 +155,9 @@ Bloodstone is one relay, where Haven is four with an address each, and it has no
 
 ## How it works
 
-An event is confirmed, and passed on to others, once it is in the file. If the program crashes or is killed, nothing is lost. The file is brought to the drive every second, so a power cut can cost about the last second. With `BLOODSTONE_WAIT_FOR_DISK=true` every event is on the drive before it is confirmed, which makes a client that waits for each answer about 130 times slower. Many clients at once are as fast as before.
+An event is confirmed, and passed on to others, once it is in the file. If the program crashes or is killed, nothing is lost. The file is brought to the drive every second, so a power cut can cost about the last second. With `BLOODSTONE_WAIT_FOR_DISK=true` every event is on the drive before it is confirmed, which makes a client that waits for each answer about 120 times slower. Many clients at once are almost as fast as before.
 
-All indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 events take about 100 MB of memory and 0.7 seconds to start. That suits a team or a community, not an archive of all of Nostr.
+All indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 notes take about 160 MB of memory and 0.6 seconds to start, or 100 MB with `BLOODSTONE_SEARCH=false`. That suits a team or a community, not an archive of all of Nostr.
 
 Replaced and deleted events are cleared from the file from time to time.
 

@@ -1,18 +1,18 @@
 namespace bloodstone
 
 /// A relay's file, and what it takes to put events into it.
-linear struct Vault { shelf: std.sync.Mutex<Shelf>, w: Writer, secp: SecpContext }
+linear struct Vault { shelf: std.sync.Mutex<Shelf>, w: Writer, rules: Rules, secp: SecpContext }
 
 fn Vault.open(dir: str) -> Vault needs { std.sys.Fs, std.tasks.Tasks, Secp } fails { std.sys.IoError, NoSecp } {
     std.sys.Fs.make_dir_all(dir)?
     let secp = SecpContext.open()?
     errdefer { SecpContext.close(move secp) }
     let (shelf, w, _) = open_shelf(dir, test_keys())?
-    Vault { shelf: std.sync.Mutex.new(move shelf), w: move w, secp: move secp }
+    Vault { shelf: std.sync.Mutex.new(move shelf), w: move w, rules: Rules.new(), secp: move secp }
 }
 
 fn Vault.close(move v: Vault) needs { std.sys.Fs, Secp } {
-    let Vault { shelf, w, secp } = move v
+    let Vault { shelf, w, rules: _, secp } = move v
     Shelf.close(std.sync.Mutex.into_inner(move shelf))
     Writer.close(move w)
     SecpContext.close(move secp)
@@ -20,7 +20,7 @@ fn Vault.close(move v: Vault) needs { std.sys.Fs, Secp } {
 
 /// Takes in lines, and gives how many were new, skipped and refused.
 fn Vault.import(mut v: Vault, text: str, now: u64) -> str needs { std.sys.Fs, std.sys.Stdio, Secp } fails { std.sys.IoError, Halt } {
-    let sum = import_lines(std.bytes.of_str(text), v.shelf, mut v.w, v.secp, now)?
+    let sum = import_lines(std.bytes.of_str(text), v.shelf, mut v.w, v.rules, v.secp, now)?
     "${sum.new} ${sum.skipped} ${sum.refused}"
 }
 
@@ -175,5 +175,20 @@ test "files, bare and zipped" {
             false
         } catch { Refused { why } => why == "there are no events in /nowhere", _ => ? }
         assert !std.sys.Fs.exists("/z.zip")?
+    }
+}
+
+test "what is banned is not taken from a backup" {
+    provide { Archive, std.tasks.PoolTasks } {
+        let a = Vault.open("/a")?
+        defer { Vault.close(move a) }
+        let (one, two, three) = (signed_by(OWNER, 1, 5, "[]", "one")?, signed_by(MEMBER, 1, 6, "[]", "two")?, signed_by(OWNER, 7, 7, "[]", "three")?)
+        a.rules.banned_keys.insert(hex_of(two.author), "")
+        a.rules.denied_kinds.push(7)
+        assert a.import("${wire(one)}\n${wire(two)}\n${wire(three)}\n", 100)? == "1 2 0"
+        // Nor does a backup have what was removed.
+        let _ = a.w.remove(a.shelf, .Event { id: one.id })?
+        a.w.sync()?
+        assert exported("/a", 100)? == ""
     }
 }

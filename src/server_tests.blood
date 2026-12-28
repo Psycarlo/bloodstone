@@ -17,11 +17,11 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
     let secp = SecpContext.open()?
     errdefer { SecpContext.close(move secp) }
     let (shelf, writer, _) = open_shelf("/d", test_keys())?
-    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), 1, c.waits)
+    let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), c, members, Rules.new())
     errdefer { Hall.close(move h) }
     let desk = Desk.open(listener, 0, h)?
     House {
-        w: Worker { server: 0, config: c.clone(), keys: test_keys(), members: members, pins: Pins.new(), secp: move secp },
+        w: Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new() },
         h: move h,
         desk: move desk,
         lounge: Lounge.new(most, most_held),
@@ -42,7 +42,7 @@ fn House.close(move x: House) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, Sec
 /// Everybody has a turn.
 fn House.round(mut x: House) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError, Halt } {
     x.lounge.go_round(mut x.desk, mut x.w, x.h, 500000)?
-    let _ = x.h.writer.with { mut w => take_orders(x.h, mut w, 0)? }
+    let _ = x.h.writer.with { mut w => take_tasks(x.h, mut w, 0)? }
 }
 
 /// Lets some time pass, for clients as well.
@@ -411,5 +411,24 @@ test "random bytes from many" (seed: u64) {
         for _i in 0..50 { x.round()? }
         assert x.lounge.conns.len() == 1
         assert x.say(mut good, r#"["COUNT","n",{}]"#, 1)? == "COUNT n {count:0}"
+    }
+}
+
+test "a sync that the client forgot" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let x = House.open(open_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        x.wait(1000)?
+        let member = x.welcome(MEMBER)?
+        defer { Guest.leave(move member) }
+        assert x.say(mut member, "[\"NEG-OPEN\",\"a\",{},\"61000000\"]", 1)? == "NEG-MSG a 61"
+        x.wait(31)?
+        assert x.hear(mut member, 1)? == "ping "
+        x.wait(28)?
+        member.read()
+        assert member.got.len() == 0
+        x.wait(2)?
+        assert x.hear(mut member, 1)? == "NEG-ERR a closed: you took too long to respond!"
+        assert x.say(mut member, "[\"NEG-MSG\",\"a\",\"61000000\"]", 1)? == "NEG-ERR a closed: there is no sync with this name"
     }
 }

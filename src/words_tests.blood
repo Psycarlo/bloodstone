@@ -1,0 +1,209 @@
+namespace bloodstone
+
+/// Whether a search finds an event, both among what is stored and as it comes in.
+fn Event.is_found(e: Event, search: str) -> bool fails { Bad } {
+    let s = Pile.new()
+    assert s.offer(e)? == "kept"
+    let filter = "{\"search\":\"$search\"}"
+    let stored = s.count(filter)? == 1
+    assert filters_of(filter)?[0].matches(Facts.of(e, test_keys())) == stored
+    stored
+}
+
+fn finds(content: str, search: str) -> bool fails { Bad } { made(1, 1, 100, "[]", content)?.is_found(search)? }
+
+/// All that the index has.
+fn Words.all(w: Words) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..w.chunks.len() {
+        assert w.chunks[i].len() > 0 && w.chunks[i].len() <= CHUNK
+        for k in 0..w.chunks[i].len() { all.push(w.chunks[i][k]) }
+    }
+    for i in 1..all.len() { assert all[i - 1] < all[i] }
+    all
+}
+
+/// Whether the index has every word of every live event, and nothing else.
+fn Book.is_worded(b: Book, words: u64) -> bool { b.words.piles.len() == 0 && b.words.all().len() == words }
+
+test "a search needs every word" {
+    let text = "Buy bitcoin, NOW! It's 21,000,000 (and\\nnot\\tmore) snake_case \\\"quoted\\\"\\u0001end"
+    for yes in ["bitcoin", "BITCOIN", "now buy", "bitcoin bitcoin", "It's", "21 000", "21,000,000", "not", "more", "snake", "quoted", "end", "  buy  ", "!buy?", "\\\"now\\\"", "buy\\nnow"] {
+        assert finds(text, yes)?
+    }
+    for no in ["bit", "bitcoins", "buy nothing", "nnot", "tmore", "u0001", "0001", "nn", "its"] { assert !finds(text, no)? }
+}
+
+test "letters of the world" {
+    let same: [(str, str); 29] = [
+        ("Café com açúcar, não há pão", "cafe ACUCAR nao ha pao"),
+        ("cafe com acucar", "Café açúcar"),
+        ("cafe\u{301}", "café"),
+        ("Łódź Øresund İstanbul", "lodz oresund istanbul"),
+        ("Биткоин и ЛОГОС", "биткоин логос"),
+        ("ΛΌΓΟΣ", "λόγος"),
+        ("ビットコインを買う", "ビットコイン"),
+        ("ビットコインを買う", "コイン 買う"),
+        ("比特币很好", "比特币"),
+        ("今日はbitcoinを買う", "bitcoin 今日"),
+        ("비트코인을 사다", "비트코인"),
+        ("สวัสดีครับ", "สวัสดี"),
+        ("ＢＩＴ１２", "bit12"),
+        ("bit12", "ＢＩＴ１２"),
+        ("to the🚀moon", "moon the"),
+        ("co\u{ad}ope\u{200d}rate", "cooperate"),
+        // One character or two, with an accent or without.
+        ("Vi\u{1ec7}t Nam", "vie\u{323}\u{302}t"),
+        ("Vi\u{1ec7}t Nam", "viet nam"),
+        ("\u{1ea4}m \u{1b0}\u{1a1}ng", "am uong"),
+        ("Bucure\u{219}ti", "bucures\u{326}ti"),
+        ("\u{386}\u{3bb}\u{3c6}\u{3b1}", "\u{3b1}\u{301}\u{3bb}\u{3c6}\u{3b1}"),
+        ("\u{3b1}\u{3bb}\u{3c6}\u{3b1}", "\u{3ac}\u{3bb}\u{3c6}\u{3b1}"),
+        ("\u{419}\u{43e}\u{433}\u{430}", "\u{438}\u{306}\u{43e}\u{433}\u{430}"),
+        // Vowels that are mostly left out: Arabic and Hebrew.
+        ("\u{645}\u{64f}\u{62d}\u{64e}\u{645}\u{651}\u{64e}\u{62f}", "\u{645}\u{62d}\u{645}\u{62f}"),
+        ("\u{623}\u{62d}\u{645}\u{62f}", "\u{627}\u{62d}\u{645}\u{640}\u{640}\u{62f}"),
+        ("\u{5e9}\u{5c1}\u{5b8}\u{5dc}\u{5d5}\u{5b9}\u{5dd}", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}"),
+        ("हिन्दी बिल्ली", "बिल्ली"),
+        ("हिन्दी", "हिन्दी"),
+        ("ไม้ไผ่", "ไม้"),
+    ]
+    for i in 0..same.len { assert finds(same[i].0, same[i].1)? }
+    let other: [(str, str); 11] = [
+        ("ビットコインを買う", "売る"),
+        ("ビットコインを買う", "コビ"),
+        ("比特币很好", "币特"),
+        ("カ キ", "カキ"),
+        ("カ、キ", "カキ"),
+        ("カbキ", "カキ"),
+        ("दी हिन", "हिन्दी"),
+        ("बिल्ली", "ली"),
+        ("\u{5e9}\u{5be}\u{5dc}", "\u{5e9}\u{5dc}"),
+        ("ไม้", "ไม่"),
+        ("\u{1000}\u{103a}", "\u{1000}\u{1037}"),
+    ]
+    for i in 0..other.len { assert !finds(other[i].0, other[i].1)? }
+}
+
+test "what in a search is no word" {
+    // Extensions are ignored, as if they weren't there.
+    for all in ["", "   ", "language:en", "include:spam sentiment:good"] { assert finds("bitcoin", all)? }
+    assert finds("bitcoin", "language:en bitcoin")? && !finds("bitcoin", "language:en gold")?
+    // Links and mentions are words.
+    let link = "see https://example.com/path?x=1 and nostr:npub1abc"
+    for yes in ["https://example.com", "example", "nostr:npub1abc", "npub1abc", "path"] { assert finds(link, yes)? }
+    for no in ["https://example.org", "nostr:npub1abd", "Time:12", "12:30", "note:"] { assert !finds(link, no)? }
+    assert finds("Time: 12:30", "time: 12:30")?
+    // What has nothing to look for finds nothing.
+    for none in ["🚀", "!!", "...", "\\n"] { assert !finds("🚀 !! ... \\n moon", none)? }
+}
+
+test "names are found by their beginnings" {
+    let long = "x".repeat(30)
+    let me = made(1, 0, 100, "[]", r#"{\"name\":\"Satoshi Ren\\u00e9\",\"picture\":\"https://img.example/cat.png\",\"about\":\"Loves coffee\\nand \\\"tea\\\"\", \"nip05\":\"carla@example.com\",\"x\":{\"name\":[\"dog\"]},\"display_name\":\"Ольга LONG\"}"#.replace("LONG", long))?
+    for yes in ["satoshi", "sat", "sa", "satoshi rene", "coffee", "tea", "car", "example", "ол", "ольга", "x".repeat(20), long] { assert me.is_found(yes)? }
+    for no in ["s", "atoshi", "coff", "cat", "picture", "name", "dog", "о", "nand", "x".repeat(21), "x".repeat(31)] { assert !me.is_found(no)? }
+    // Of what is broken, what can be read is.
+    let half = made(1, 0, 100, "[]", r#"{\"name\":\"Ann\",\"about"#)?
+    assert half.is_found("ann")? && !half.is_found("about")?
+    for odd in ["", "Ann", "[]", "{}", r#"{\"name\":1}"#, r#"\"Ann\""#, "\\\\", r#"{\"name\":\"Ann"#] { assert !made(1, 0, 100, "[]", odd)?.is_found("ann")? }
+    // Only the names in profiles are read like this.
+    assert !finds("satoshi", "sat")?
+    let titled = made(1, 0, 100, "[[\"title\",\"captain\"]]", r#"{\"name\":\"Ann\"}"#)?
+    assert titled.is_found("captain ann")? && !titled.is_found("capt")?
+}
+
+test "which events have words" {
+    let tags = "[[\"title\",\"Big News\"],[\"t\",\"nostr\"],[\"alt\",\"hidden\"],[\"t\"],[\"name\",\"group\",\"third\"]]"
+    for kind in [1u64, 11, 1111, 9802, 30023, 30301, 34550] {
+        let e = made(1, kind, 100, tags, "content")?
+        for yes in ["content", "big news", "#nostr", "nostr content", "group"] { assert e.is_found(yes)? }
+        for no in ["hidden", "alt", "title", "third"] { assert !e.is_found(no)? }
+    }
+    for kind in [3u64, 4, 5, 6, 7, 13, 1059, 21059, 10002, 30078] { assert !made(1, kind, 100, tags, "content")?.is_found("content")? }
+}
+
+test "searches among other wishes" {
+    let s = Pile.new()
+    for i in 0..40u64 { assert s.offer(made((i % 2 + 1).to_u8(), 1, 100 + i, "[]", (if i % 4 == 0 { "rare-$i" } else { "often-$i" }))?)? == "kept" }
+    assert s.offer(made(1, 30023, 200, "[]", "rare-article")?)? == "kept"
+    assert s.find("{\"search\":\"rare\",\"limit\":3}")? == "rare-article rare-36 rare-32"
+    assert s.find("{\"search\":\"rare\",\"kinds\":[1],\"limit\":2}")? == "rare-36 rare-32"
+    assert s.find("{\"search\":\"often\",\"authors\":[\"${author(2)}\"],\"since\":136}")? == "often-39 often-37"
+    assert s.find("{\"search\":\"rare\",\"authors\":[\"${author(2)}\"]}")? == ""
+    assert s.find("{\"search\":\"rare\",\"until\":104}")? == "rare-4 rare-0"
+    assert s.find("{\"search\":\"rare 36\"},{\"search\":\"often 39\"}")? == "rare-36 often-39"
+    assert s.find("{\"search\":\"often\",\"limit\":2}")? == "often-39 often-38"
+    // Without the index, there is no search.
+    let keys = test_keys()
+    keys.searches = false
+    let at: u64 = 0
+    let why = try {
+        let _ = take_filter(b"{\"search\":\"x\"}", mut at, keys)?
+        ""
+    } catch { Bad { why } => why }
+    assert why.starts_with("unsupported: ")
+    assert Facts.of(made(1, 1, 100, "[]", "word")?, keys).words.len() == 0
+}
+
+test "very long texts" {
+    let words = joined(["w$i" for i in 0..20000u64], " ")
+    let e = made(1, 30023, 100, "[]", words)?
+    let list = test_keys().words_of(e)
+    assert list.len() >= MOST_WORDS && list.len() <= 2 * MOST_WORDS
+    assert e.is_found("w0 w4000")? && !e.is_found("w19999")?
+    // Those that come again and again don't count.
+    assert finds("${"to and fro ".repeat(5000)} end", "to fro end")?
+    let s = Pile.new()
+    assert s.offer(e)? == "kept"
+    assert s.book.is_worded(list.len())
+    s.book.drop(s.book.find(e.id) ?? fail Bad { why: "it isn't there" }, e)
+    assert s.entries() == 0
+}
+
+/// The index against a plain set of numbers, once built step by step, and once all at once.
+test "words come and go" (seed: u64) {
+    let state = seed * 7919 + 1
+    let words: [u32; 6] = [0, 1, 2, 77, 4294967294, 4294967295]
+    let there: Set<u64> = Set.new()
+    let step = Words.new()
+    let once = Words.new()
+    once.pile_up()
+    // It grows, shrinks, and grows again.
+    for n in 0..24000u64 {
+        let word = words[roll(mut state, 6)]
+        let slot = (if roll(mut state, 50) == 0 { 4294967295 - roll(mut state, 3) } else { roll(mut state, 3000) }).to_u32()
+        let entry = word_entry(word, slot)
+        let grows = n < 9000 || n > 20000
+        if there.contains(entry) {
+            if grows { continue }
+            let _ = there.remove(entry)
+            step.drop(word, slot)
+            once.drop(word, slot)
+        } else if grows || roll(mut state, 8) == 0 {
+            let _ = there.insert(entry)
+            step.add(word, slot)
+            once.add(word, slot)
+        }
+    }
+    provide { std.tasks.PoolTasks } { once.settle() }
+    let all = step.all()
+    assert all == once.all() && all.len() == there.len() && once.piles.len() == 0
+    for i in 0..all.len() { assert there.contains(all[i]) }
+    for word in [0u32, 1, 2, 3, 77, 78, 4294967293, 4294967294, 4294967295] {
+        let want = [entry.to_u32() for entry in all if (entry >> 32).to_u32() == word]
+        for w in [step.clone(), once.clone()] {
+            let r = w.range(word)
+            assert w.count(r) == want.len()
+            let got: Vec<u32> = []
+            while w.next(mut r) is .Some(slot) { got.push(slot) }
+            assert got == want
+            for slot in 0..200u32 { assert w.has(word, slot) == there.contains(word_entry(word, slot)) }
+        }
+    }
+    // What isn't there can't be taken away.
+    step.drop(3, 3)
+    assert step.all().len() == all.len()
+    for entry in all { step.drop((entry >> 32).to_u32(), entry.to_u32()) }
+    assert step.chunks.len() == 0 && step.range(77).from == step.range(77).to
+}

@@ -1,5 +1,5 @@
-// As much of HTTP/1.1 as a relay needs: one request for each connection, without a body. It
-// either starts a websocket or gets a short answer and a goodbye.
+// As much of HTTP/1.1 as a relay needs: one request for each connection. It either starts a
+// websocket or gets a short answer and a goodbye. Only those that manage the relay have a body.
 namespace bloodstone
 
 pub struct Request {
@@ -14,6 +14,11 @@ pub struct Request {
     key: Option<str>,
     /// The version of the protocol isn't the one that everybody uses.
     other_version: bool,
+    /// Wants to manage the relay (NIP-86).
+    rpc: bool,
+    authorization: str,
+    /// How long the body is. It is at the end of what the request takes.
+    length: u64,
 }
 
 pub enum Parsed {
@@ -25,6 +30,7 @@ pub enum Parsed {
 }
 
 pub const MAX_HEAD: u64 = 65536
+pub const MAX_BODY: u64 = 65536
 
 fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
@@ -116,11 +122,15 @@ pub fn parse_request(raw: [u8]) -> Parsed {
         upgrade: false,
         key: .None,
         other_version: false,
+        rpc: false,
+        authorization: "",
+        length: 0,
     }
     let forwarded = std.bytes.Bytes.new()
     let connection = false
     let version = false
     let keys: u64 = 0
+    let lengths: u64 = 0
     let at = eol + 2
     while at < end + 2 {
         let to = find_bytes(raw, b"\r\n", at) ?? end
@@ -132,8 +142,16 @@ pub fn parse_request(raw: [u8]) -> Parsed {
         }
         let name = raw[at..colon]
         let value = trimmed(raw[colon + 1..to])
-        if is_word(name, "transfer-encoding") || is_word(name, "content-length") && !is_word(value, "0") {
-            return broken(413, "Requests with a body have no use here")
+        if is_word(name, "transfer-encoding") {
+            return broken(411, "Say how long the request is")
+        } else if is_word(name, "content-length") {
+            let .Some(n) = decimal(value) else { return broken(400, "Bad request") }
+            request.length = n
+            lengths = lengths + 1
+        } else if is_word(name, "content-type") {
+            if has_item(value, RPC) { request.rpc = true }
+        } else if is_word(name, "authorization") {
+            request.authorization = std.text.from_utf8_lossy(value)
         } else if is_word(name, "upgrade") {
             if has_item(value, "websocket") { request.upgrade = true }
         } else if is_word(name, "connection") {
@@ -154,20 +172,31 @@ pub fn parse_request(raw: [u8]) -> Parsed {
     request.forwarded = std.text.from_utf8_lossy(forwarded.view_of())
     request.other_version = !version
     if keys != 1 || !version || !connection || request.method != "GET" || line[2] != "HTTP/1.1" { request.key = .None }
-    .Whole { request: move request, used: end + 4 }
+    if lengths > 1 { return broken(400, "Bad request") }
+    if request.method != "POST" || request.upgrade { request.rpc = false }
+    if request.length > 0 && !request.rpc { return broken(415, "Only requests to manage the relay (NIP-86) have a body") }
+    if request.length > MAX_BODY { return broken(413, "Request too large") }
+    let used = end + 4 + request.length
+    if raw.len < used { return .Partial }
+    .Whole { request: move request, used: used }
 }
 
 fn reason(status: u32) -> str {
     if status == 200 { return "OK" }
     if status == 204 { return "No Content" }
     if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
     if status == 404 { return "Not Found" }
     if status == 405 { return "Method Not Allowed" }
     if status == 408 { return "Request Timeout" }
+    if status == 411 { return "Length Required" }
     if status == 413 { return "Payload Too Large" }
+    if status == 415 { return "Unsupported Media Type" }
     if status == 426 { return "Upgrade Required" }
     if status == 429 { return "Too Many Requests" }
     if status == 431 { return "Request Header Fields Too Large" }
+    if status == 500 { return "Internal Server Error" }
     if status == 503 { return "Service Unavailable" }
     "Unknown"
 }
@@ -179,8 +208,10 @@ fn plain(status: u32, message: str) -> Reply { Reply { status: status, kind: "te
 /// Appends the reply as it goes over the wire. The answer to a HEAD request has no body.
 pub fn push_reply(mut out: std.bytes.Bytes, r: Reply, bodyless: bool) {
     out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\ncontent-type: ${r.kind}\r\n")
-    // Web clients read the description from other sites.
-    out.push_str("access-control-allow-origin: *\r\naccess-control-allow-headers: *\r\naccess-control-allow-methods: GET, HEAD, OPTIONS\r\n")
+    // Web clients on other sites read the description and manage the relay. A star doesn't stand
+    // for "authorization".
+    out.push_str("access-control-allow-origin: *\r\naccess-control-allow-headers: *, authorization\r\naccess-control-allow-methods: GET, HEAD, POST, OPTIONS\r\n")
+    if r.status == 401 { out.push_str("www-authenticate: Nostr, Bearer\r\n") }
     if r.status == 426 { out.push_str("sec-websocket-version: 13\r\n") }
     out.push_str("connection: close\r\ncontent-length: ${r.body.len()}\r\n\r\n")
     if !bodyless { out.push_str(r.body) }

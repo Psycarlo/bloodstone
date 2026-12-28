@@ -13,9 +13,20 @@ priv fn Book.names(b: Book) -> Vec<str> {
 /// What is in a directory, as a new start sees it, and what the start says about it.
 priv fn look(dir: str) -> (Vec<str>, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let (shelf, writer, loaded) = open_shelf(dir, test_keys())?
+    defer { shelf.close() }
+    defer { writer.close() }
     let names = shelf.book.names()
-    writer.close()
-    shelf.close()
+    // The words are in the index, and no others.
+    let words: u64 = 0
+    for i in 0..shelf.book.slots.len() {
+        let slot = shelf.book.slots[i]
+        if slot.state != .Live { continue }
+        let e = with_file(shelf.log) { file => read_event(file, slot.at, slot.len.to_u64())? }?
+        let list = test_keys().words_of(e)
+        for k in 0..list.len() { assert shelf.book.words.has(list[k], i.to_u32()) }
+        words = words + list.len()
+    }
+    assert shelf.book.is_worded(words)
     (names, loaded)
 }
 
@@ -265,7 +276,7 @@ test "a full disk" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let (shelf, writer, _) = open_shelf("/d", test_keys())?
-        let h = Hall.new(move shelf, move writer, Gate.new(test_config()?, std.crypto.SipKey.from_bytes([5; 16]), 0), 1, false)
+        let h = Hall.new(move shelf, move writer, Gate.new(test_config()?, std.crypto.SipKey.from_bytes([5; 16]), 0), test_config()?, Members.of([]), Rules.new())
         defer { Hall.close(move h) }
         let last = Tidied { at: 0, failed: false }
         let all = story()?
@@ -273,6 +284,17 @@ test "a full disk" {
             for i in 0..all.len() { let _ = w.save(h.shelf, all[i])? }
             w.sync()?
             // Room for one more event, but not for a second file.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: w.size + 10 })
+            // A ban that can't be written down removes nothing.
+            let live = h.shelf.with { s => s.book.live }
+            let refused = try {
+                w.remove(h.shelf, .Author { key: [1; 32] })?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+                _ => ?,
+            }
+            assert refused && h.shelf.with { s => s.book.live } == live
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: w.size + 500 })
             tidy(h, mut w, mut last, TIDY_TIME * NS)?
             w.size
@@ -291,5 +313,92 @@ test "a full disk" {
             w.sync()?
         }
         assert look("/d")?.0 == h.shelf.with { s => s.book.names() }
+    }
+}
+
+test "what is banned is gone, and stays away after a restart" {
+    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let all = story()?
+        let (shelf, writer, _) = open_shelf("/d", test_keys())?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..all.len() { let _ = writer.save(state, all[i])? }
+        let last = hex_of(all[15].id)
+        assert writer.remove(state, .Event { id: all[15].id })? == 1
+        let size = writer.size
+        // Without anything to remove, nothing is written.
+        assert writer.remove(state, .Event { id: all[15].id })? == 0 && writer.remove(state, .Author { key: [9; 32] })? == 0 && writer.size == size
+        let names = state.with { s => s.book.names() }
+        assert !names.contains(last) && names.len() + 1 == model(all, all.len(), false)?.len()
+        let (again, loaded) = look("/d")?
+        assert again == names && loaded.damaged.len() == 0 && loaded.torn == 0
+        // More than are removed at once, among those of others. One comes after it.
+        for i in 0..600u64 { let _ = writer.save(state, made(5, 1, 200 + i, "[]", "five $i")?)? }
+        assert writer.remove(state, .Author { key: [5; 32] })? == 600
+        assert state.with { s => s.book.names() } == names
+        assert writer.save(state, made(5, 1, 900, "[]", "later")?)? is .New { .. }
+        assert writer.save(state, all[15])? is .New { .. }
+        let names = state.with { s => s.book.names() }
+        let (again, loaded) = look("/d")?
+        assert again == names && again.contains(last) && loaded.damaged.len() == 0
+        writer.compact(state)?
+        assert look("/d")?.0 == names
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("/d/events.jsonl")?.view_of())
+        assert !text.contains("drop_") && !text.contains("five 1")
+    }
+}
+
+test "a ban that was cut short is finished at the next start" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let all = story()?
+        let rules = Rules.new()
+        rules.banned_keys.insert(author(1), "")
+        rules.banned_events.insert(hex_of(all[15].id), "")
+        for way in 0u64..4 {
+            let at: u64 = 1
+            loop {
+                let _ = std.sim.Disk.run(.Reset)?
+                std.sys.Fs.make_dir_all("/d")?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+                {
+                    let (shelf, writer, _) = open_shelf("/d", test_keys())?
+                    let state = std.sync.Mutex.new(move shelf)
+                    defer { std.sync.Mutex.into_inner(move state).close() }
+                    defer { writer.close() }
+                    for e in all { let _ = writer.save(state, e)? }
+                    writer.sync()?
+                    let _ = std.sim.Disk.run(.Cut { at: at, before: way & 1 == 0 })?
+                    try {
+                        write_rules("/d", rules)?
+                        let _ = writer.enforce(state, rules)?
+                        writer.sync()?
+                    } catch { _ => () }
+                }
+                let hit = match std.sim.Disk.run(.CutState)? { .Cut { edges: _, hit } => hit, _ => false }
+                if way & 2 == 0 { let _ = std.sim.Disk.run(.CutCrash { seed: at * 13 + 5 })? } else {
+                    let _ = std.sim.Disk.run(.Cut { at: 0, before: false })?
+                }
+                let kept = read_rules("/d")?
+                let (shelf, writer, loaded) = open_shelf("/d", test_keys())?
+                let state = std.sync.Mutex.new(move shelf)
+                defer { std.sync.Mutex.into_inner(move state).close() }
+                defer { writer.close() }
+                assert loaded.damaged.len() == 0
+                let _ = writer.enforce(state, kept)?
+                let names = state.with { s => s.book.names() }
+                if kept.banned_keys.len() == 0 {
+                    // It never happened.
+                    assert names == model(all, all.len(), false)?
+                } else {
+                    let others = [e.clone() for e in all if !std.bytes.eq(e.author, [1u8; 32]) && !std.bytes.eq(e.id, all[15].id)]
+                    assert names == model(others, others.len(), false)?
+                }
+                if !hit { break }
+                at = at + 1
+            }
+            assert at > 3
+        }
     }
 }

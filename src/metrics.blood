@@ -1,0 +1,100 @@
+// Numbers about the relay while it runs, in the format of Prometheus. Each server thread counts for
+// itself and shows its numbers once a second, so that counting costs next to nothing.
+namespace bloodstone
+
+/// What clients send. The last one is for everything else.
+const MESSAGES: [str; 9] = ["EVENT", "REQ", "COUNT", "CLOSE", "AUTH", "NEG-OPEN", "NEG-MSG", "NEG-CLOSE", "other"]
+
+/// How short the token may be that shows the numbers, in bytes.
+const MIN_TOKEN: u64 = 16
+
+/// The numbers of one server thread: what there was since the start, and what there is.
+pub struct Tally {
+    /// In the order of `MESSAGES`.
+    messages: [u64; 9],
+    /// Websockets.
+    opened: u64,
+    /// What became of the events that clients sent.
+    accepted: u64,
+    known: u64,
+    refused: u64,
+    /// Events that went out: those that were stored, and new ones.
+    stored: u64,
+    news: u64,
+    connections: u64,
+    subscriptions: u64,
+    /// How much memory the connections take, in bytes.
+    held: u64,
+}
+
+pub fn Tally.new() -> Tally {
+    Tally { messages: [0; 9], opened: 0, accepted: 0, known: 0, refused: 0, stored: 0, news: 0, connections: 0, subscriptions: 0, held: 0 }
+}
+
+/// Counts a message. `name` is its kind as JSON, with the quotes.
+fn Tally.count_message(mut t: Tally, name: [u8]) {
+    let last = MESSAGES.len - 1
+    let i: u64 = 0
+    while i < last && !(name.len == MESSAGES[i].len() + 2 && std.bytes.eq(name[1..name.len - 1], std.bytes.of_str(MESSAGES[i]))) { i = i + 1 }
+    t.messages[i] = t.messages[i] + 1
+}
+
+/// Counts an event that the writer dealt with.
+fn Tally.count_done(mut t: Tally, d: Done) {
+    if !d.accepted { t.refused = t.refused + 1 } else if d.message == "" { t.accepted = t.accepted + 1 } else { t.known = t.known + 1 }
+}
+
+fn Tally.add(mut t: Tally, other: Tally) {
+    for i in 0..MESSAGES.len { t.messages[i] = t.messages[i] + other.messages[i] }
+    t.opened = t.opened + other.opened
+    t.accepted = t.accepted + other.accepted
+    t.known = t.known + other.known
+    t.refused = t.refused + other.refused
+    t.stored = t.stored + other.stored
+    t.news = t.news + other.news
+    t.connections = t.connections + other.connections
+    t.subscriptions = t.subscriptions + other.subscriptions
+    t.held = t.held + other.held
+}
+
+/// Appends what a number is, before its values.
+fn push_about(mut out: std.bytes.Bytes, name: str, kind: str, what: str) {
+    out.push_str("# HELP bloodstone_$name $what\n# TYPE bloodstone_$name $kind\n")
+}
+
+fn push_number(mut out: std.bytes.Bytes, name: str, kind: str, what: str, n: u64) {
+    push_about(mut out, name, kind, what)
+    out.push_str("bloodstone_$name $n\n")
+}
+
+/// The numbers of all server threads and of what they share.
+fn Hall.metrics(h: Hall, members: u64) -> str {
+    let t = Tally.new()
+    h.tallies.with { all => for i in 0..all.len() { t.add(all[i]) } }
+    let (events, size) = h.shelf.with { s => (s.book.live, s.book.live_bytes) }
+    let out = std.bytes.Bytes.new()
+    push_about(mut out, "info", "gauge", "The version that runs.")
+    out.push_str("bloodstone_info{version=\"$VERSION\"} 1\n")
+    push_number(mut out, "events", "gauge", "Events that are stored.", events)
+    push_number(mut out, "events_bytes", "gauge", "Size of the events that are stored.", size)
+    push_number(mut out, "members", "gauge", "Members of the relay.", members)
+    push_number(mut out, "connections", "gauge", "Open connections.", t.connections)
+    push_number(mut out, "connections_bytes", "gauge", "Memory that the open connections take.", t.held)
+    push_number(mut out, "subscriptions", "gauge", "Open subscriptions.", t.subscriptions)
+    push_number(mut out, "waiting_bytes", "gauge", "Size of the events that wait to be stored.", h.waiting.load(.Relaxed))
+    push_number(mut out, "websockets_total", "counter", "Websockets that were opened.", t.opened)
+    push_about(mut out, "messages_total", "counter", "Messages from clients.")
+    for i in 0..MESSAGES.len { out.push_str("bloodstone_messages_total{type=\"${MESSAGES[i]}\"} ${t.messages[i]}\n") }
+    push_about(mut out, "events_received_total", "counter", "Events from clients, by what became of them.")
+    for (result, n) in [("accepted", t.accepted), ("duplicate", t.known), ("refused", t.refused)] { out.push_str("bloodstone_events_received_total{result=\"$result\"} $n\n") }
+    push_about(mut out, "events_sent_total", "counter", "Events to clients: stored ones that they asked for, and new ones.")
+    for (what, n) in [("stored", t.stored), ("new", t.news)] { out.push_str("bloodstone_events_sent_total{type=\"$what\"} $n\n") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether a request's "authorization" has the token.
+fn has_token(authorization: str, token: str) -> bool {
+    let raw = std.bytes.of_str(authorization)
+    if raw.len() < 7 || !is_word(raw[0..7], "bearer ") { return false }
+    std.crypto.ct_eq(trimmed(raw[7..raw.len()]), std.bytes.of_str(token))
+}

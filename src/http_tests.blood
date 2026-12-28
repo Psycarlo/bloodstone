@@ -52,14 +52,33 @@ test "requests that aren't" {
         "GET / HTTP/1.1\r\n: x\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\nb: c\r\n\r\n", "\r\n\r\n", "GET / HTTP/1.1\r\n folded: x\r\n\r\n"] {
         assert why_not(bad.clone()) == "400 Bad request"
     }
-    assert why_not("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").starts_with("413")
-    assert why_not("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").starts_with("413")
+    assert why_not("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").starts_with("415")
+    assert why_not("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").starts_with("411")
     assert why_not("GET / HTTP/1.1\r\nA: ${"x".repeat(MAX_HEAD)}").starts_with("431")
+}
+
+test "requests with a body" {
+    let head = "POST / HTTP/1.1\r\nContent-Type: application/nostr+json+rpc; charset=utf-8\r\nAuthorization: Nostr abc=\r\n"
+    let whole = "${head}Content-Length: 5\r\n\r\nhello"
+    let r = request_of(whole)?
+    assert r.rpc && r.length == 5 && r.authorization == "Nostr abc="
+    for i in 0..whole.len() { assert why_not(whole[0..i].clone()) == "partial" }
+    // What follows isn't part of it.
+    match parse_request(std.bytes.of_str("$whole and more")) {
+        .Whole { used, .. } => assert used == whole.len(),
+        _ => assert false,
+    }
+    assert request_of("$head\r\n")?.length == 0
+    assert why_not("${head}Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello") == "400 Bad request"
+    for wrong in ["", "-5", "5, 5", "0x5", "99999999999999999999999"] { assert why_not("${head}Content-Length: $wrong\r\n\r\nhello") == "400 Bad request" }
+    assert why_not("${head}Content-Length: ${MAX_BODY + 1}\r\n\r\nhello").starts_with("413")
+    assert why_not("${head}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n").starts_with("411")
+    assert why_not(whole.replace("POST", "GET")).starts_with("415") && why_not(whole.replace("+rpc", "")).starts_with("415")
 }
 
 test "requests of random bytes" (seed: u64) {
     let state = seed
-    let parts = ["GET ", "/", " HTTP/1.1", "\r\n", "\r\n\r\n", ":", " ", "a", "\u{0}", "é", "Upgrade: websocket", "Accept: ", ",", ";", "Sec-WebSocket-Key: ", "?"]
+    let parts = ["GET ", "/", " HTTP/1.1", "\r\n", "\r\n\r\n", ":", " ", "a", "\u{0}", "é", "Upgrade: websocket", "Accept: ", "Content-Length: ", "7", "POST ", "Content-Type: application/nostr+json+rpc", ",", ";", "Sec-WebSocket-Key: ", "?"]
     for _ in 0..2000 {
         let text = "GET / HTTP/1.1\r\n"
         for _ in 0..roll(mut state, 12) { text.push(parts[roll(mut state, parts.len())]) }

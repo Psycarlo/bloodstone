@@ -8,6 +8,8 @@ pub struct Filter {
     kinds: Option<Vec<u64>>,
     /// One list for every tag that the filter names: an event needs one value of each.
     tags: Vec<Vec<Key>>,
+    /// Hashes of words, sorted: an event needs all of them.
+    words: Option<Vec<u32>>,
     since: u64,
     until: u64,
     limit: Option<u64>,
@@ -15,11 +17,19 @@ pub struct Filter {
 
 /// About how much memory a filter takes, in bytes.
 fn Filter.size(f: Filter) -> u64 {
-    let n: u64 = 160
+    let n: u64 = 192
     if f.ids is .Some(list) { n = n + 16 * list.cap() }
     if f.authors is .Some(list) { n = n + 16 * list.cap() }
     if f.kinds is .Some(list) { n = n + 8 * list.cap() }
     for i in 0..f.tags.len() { n = n + 24 + 16 * f.tags[i].cap() }
+    if f.words is .Some(list) { n = n + 4 * list.cap() }
+    n
+}
+
+/// How many values of tags the filter names.
+fn Filter.tag_values(f: Filter) -> u64 {
+    let n: u64 = 0
+    for i in 0..f.tags.len() { n = n + f.tags[i].len() }
     n
 }
 
@@ -137,7 +147,7 @@ fn take_wants(raw: [u8], mut at: u64, want: Want, keys: Keys) -> Vec<Key> fails 
 
 /// Reads the filter at `at` and moves past it.
 pub fn take_filter(raw: [u8], mut at: u64, keys: Keys) -> Filter fails { Bad } {
-    let f = Filter { ids: .None, authors: .None, kinds: .None, tags: [], since: 0, until: MAX_NUMBER, limit: .None }
+    let f = Filter { ids: .None, authors: .None, kinds: .None, tags: [], words: .None, since: 0, until: MAX_NUMBER, limit: .None }
     need_mark(raw, mut at, '{', "a filter has to be an object")?
     if take_mark(raw, mut at, '}') { return f }
     let quoted = std.bytes.Bytes.new()
@@ -165,6 +175,10 @@ pub fn take_filter(raw: [u8], mut at: u64, keys: Keys) -> Filter fails { Bad } {
             f.limit = .Some(take_number(raw, mut at)?)
         } else if name.len == 2 && name[0] == '#' && is_letter(name[1]) {
             f.tags.push(take_wants(raw, mut at, .Tag { letter: name[1] }, keys)?)
+        } else if keys.searches && std.bytes.eq(name, b"search") {
+            quoted.clear()
+            take_string(raw, mut at, mut quoted)?
+            f.words = keys.words_in(quoted.view_range(1, quoted.len() - 1))
         } else {
             fail unsupported()
         }
@@ -181,6 +195,7 @@ pub struct Facts {
     time: u64,
     /// Its tags with a name of one letter, sorted.
     tags: Vec<Key>,
+    words: Vec<u32>,
 }
 
 pub fn Facts.of(e: Event, keys: Keys) -> Facts {
@@ -193,7 +208,7 @@ pub fn Facts.of(e: Event, keys: Keys) -> Facts {
         if is_letter(letter) { tags.push(keys.tag(letter, cut(text, tag.value))) }
     }
     sort_keys(mut tags)
-    Facts { id: keys.id(e.id), author: keys.author(e.author), kind: e.kind, time: e.time, tags: tags }
+    Facts { id: keys.id(e.id), author: keys.author(e.author), kind: e.kind, time: e.time, tags: tags, words: keys.words_of(e) }
 }
 
 /// Whether a sorted list has the kind.
@@ -216,6 +231,12 @@ pub fn Filter.matches(f: Filter, e: Facts) -> bool {
     if f.ids is .Some(list) && !has_key(list, e.id) { return false }
     for i in 0..f.tags.len() {
         if !share_key(f.tags[i], e.tags) { return false }
+    }
+    if f.words is .Some(words) {
+        for word in words {
+            if !has_word(e.words, word) { return false }
+        }
+        return words.len() > 0
     }
     true
 }

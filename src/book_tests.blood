@@ -7,6 +7,7 @@ fn test_keys() -> Keys {
     Keys {
         first: std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
         second: std.crypto.SipKey.from_bytes([9, 9, 9, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        searches: true,
     }
 }
 
@@ -28,6 +29,11 @@ fn made(by: u8, kind: u64, time: u64, tags: str, content: str) -> Event fails { 
 fn Pile.load(s: Pile, slot: u32) -> Event fails { Bad } {
     let k = s.book.slots[slot.to_u64()]
     parse_event(s.file.view_range(k.at, k.at + k.len.to_u64()))?
+}
+
+fn Book.add(mut b: Book, e: Event, at: u64) {
+    let facts = Facts.of(e, b.keys)
+    b.put(e, at, b.keys.entries_of(e, facts, 0), facts.words)
 }
 
 /// Offers an event and says what came of it.
@@ -88,7 +94,7 @@ fn Pile.find(s: Pile, filters: str) -> str fails { Bad } {
 fn Pile.entries(s: Pile) -> u64 {
     let n: u64 = 0
     for i in 0..s.book.tree.chunks.len() { n = n + s.book.tree.chunks[i].len() }
-    n
+    n + s.book.words.all().len()
 }
 
 test "events are found by all they have" {
@@ -240,6 +246,7 @@ test "expired events go, and don't let older versions back in" {
     s.book.expire(second[0], s.load(second[0])?)
     assert s.book.expired(1000, 10).len() == 0
     assert s.find("{}")? == "deletion odd"
+    assert s.count("{\"search\":\"note\"}")? == 0 && s.count("{\"search\":\"v2\"}")? == 0 && s.count("{\"search\":\"odd\"}")? == 1
     assert s.book.live == 2
     assert s.offer(made(1, 30023, 100, "[[\"d\",\"x\"]]", "v1")?)? == "older"
     assert s.offer(made(1, 30023, 102, "[[\"d\",\"x\"]]", "v3")?)? == "kept"
@@ -290,7 +297,10 @@ test "random events and filters" (seed: u64) {
             tags.push("[\"e\",\"${hex_of(all[roll(mut state, all.len())].id)}\"],[\"a\",\"30023:${author(roll(mut state, 4).to_u8())}:v${roll(mut state, 12)}\"]")
         }
         tags.push("]")
-        let e = made(roll(mut state, 4).to_u8(), kind, 100 + roll(mut state, 60), tags, "$n")?
+        // The first words are in many events, the last ones in few.
+        let content = "$n"
+        for w in 0..12 { if roll(mut state, w + 1) == 0 { content.push(" w$w") } }
+        let e = made(roll(mut state, 4).to_u8(), kind, 100 + roll(mut state, 60), tags, content)?
         if s.offer(e)? == "kept" { all.push(e.clone()) }
     }
     // What should be left, by the rules said plainly.
@@ -311,6 +321,9 @@ test "random events and filters" (seed: u64) {
     left.sort_by { a, b => if a.time == b.time { std.bytes.cmp(a.id, b.id) } else { b.time.cmp(a.time) } }
     let keys = test_keys()
     let facts: Vec<Facts> = [Facts.of(e, keys) for e in left]
+    let words: u64 = 0
+    for i in 0..facts.len() { words = words + facts[i].words.len() }
+    assert s.book.is_worded(words)
     for _ in 0..300 {
         let parts: Vec<str> = []
         if roll(mut state, 2) == 0 { parts.push("\"kinds\":${pick_list(mut state, 3) { n => "${[1u64, 7, 0, 30023, 5, 4, 1059][n % 7]}" }}") }
@@ -320,6 +333,7 @@ test "random events and filters" (seed: u64) {
         if roll(mut state, 3) == 0 { parts.push("\"since\":${100 + roll(mut state, 60)}") }
         if roll(mut state, 3) == 0 { parts.push("\"until\":${100 + roll(mut state, 60)}") }
         if roll(mut state, 8) == 0 { parts.push("\"ids\":${pick_list(mut state, 12) { n => "\"${hex_of(left[n].id)}\"" }}") }
+        if roll(mut state, 3) == 0 { parts.push("\"search\":\"${joined(["w${roll(mut state, 13)}" for _ in 0..roll(mut state, 3) + 1], " ")}\"") }
         let text = "{"
         for i in 0..parts.len() {
             if i > 0 { text.push(",") }

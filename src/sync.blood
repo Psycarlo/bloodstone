@@ -1,0 +1,407 @@
+// Finding out which events only one of two sides has (NIP-77), without listing all of them. Both
+// have theirs sorted by time. A message goes through that order in ranges, with a fingerprint of
+// what its sender has in each. Where the other side has something else, it splits the range, until
+// there is so little in it that the ids can be listed.
+namespace bloodstone
+
+/// The version of the protocol that is spoken here.
+const NEGENTROPY: u8 = 0x61
+
+/// What a range can come with.
+const SKIPPED: u64 = 0
+const FINGERPRINT: u64 = 1
+const LISTED: u64 = 2
+
+/// A time after all others.
+const ENDLESS: u64 = 0xffffffffffffffff
+
+/// Into how many ranges one is split, and how many events are too few for that.
+const SPLIT: u64 = 16
+const TOO_SHORT: u64 = 32
+
+/// How long an answer may be, in bytes. As hex it is about as long as the longest message that
+/// the relay itself takes.
+const MAX_ANSWER: u64 = 250000
+
+/// How many events the open syncs of a client may cover together.
+const MAX_ITEMS: u64 = 1000000
+const GUEST_ITEMS: u64 = 100000
+
+/// A sync that isn't used for this long is over, in seconds.
+const SYNC_TIME: u64 = 60
+
+/// An event as the two sides compare it. A bound between ranges looks the same: what comes before
+/// it is in the range, and the rest is after it.
+@derive(Copy)
+pub struct Item { time: u64, id: [u8; 32] }
+
+fn Item.is_before(a: Item, b: Item) -> bool {
+    if a.time != b.time { return a.time < b.time }
+    std.bytes.cmp(a.id[0..32], b.id[0..32]) == .Less
+}
+
+/// A sync that a client has open.
+struct Sync {
+    /// Its name as JSON, with the quotes.
+    id: std.bytes.Bytes,
+    /// What the relay had when it began.
+    items: Vec<Item>,
+    /// When the client last went on with it.
+    used: u64,
+}
+
+/// The place in `items` where `bound` is, from `from` on.
+fn place_of(items: Vec<Item>, bound: Item, from: u64) -> u64 {
+    let low = from
+    let high = items.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if items[mid].is_before(bound) { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// The hash of how many events there are, and the sum of their ids as numbers.
+fn fingerprint(items: Vec<Item>, from: u64, to: u64) -> [u8; 16] {
+    let sum: [u64; 4] = [0; 4]
+    for i in from..to {
+        let carry = false
+        for n in 0..4u64 {
+            let (part, more) = sum[n].carrying_add(std.bytes.load_u64_le(items[i].id[0..32], n * 8), carry)
+            sum[n] = part
+            carry = more
+        }
+    }
+    let text = std.bytes.Bytes.with_capacity(48)
+    for n in 0..4u64 { text.push_u64_le(sum[n]) }
+    push_varint(mut text, to - from)
+    let h = std.crypto.Sha256.new()
+    h.update(text.view_of())
+    let whole = h.finish()
+    let short: [u8; 16] = [0; 16]
+    for i in 0..16u64 { short[i] = whole[i] }
+    short
+}
+
+fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    let shift: u64 = 63
+    while shift > 0 && n >> shift == 0 { shift = shift - 7 }
+    while shift > 0 {
+        out.push_byte(((n >> shift) & 0x7f).to_u8() | 0x80)
+        shift = shift - 7
+    }
+    out.push_byte((n & 0x7f).to_u8())
+}
+
+fn take_varint(raw: [u8], mut at: u64) -> u64 fails { Bad } {
+    let n: u64 = 0
+    loop {
+        if at == raw.len { fail Bad { why: "the message ends too early" } }
+        if n >> 57 != 0 { fail Bad { why: "number out of range" } }
+        let byte = raw[at]
+        at = at + 1
+        n = (n << 7) | (byte & 0x7f).to_u64()
+        if byte & 0x80 == 0 { return n }
+    }
+}
+
+/// Reads a bound. Its time counts from `last`, the one of the bound before it.
+fn take_bound(raw: [u8], mut at: u64, mut last: u64) -> Item fails { Bad } {
+    let more = take_varint(raw, mut at)?
+    last = if more == 0 || more - 1 > ENDLESS - last { ENDLESS } else { last + more - 1 }
+    let len = take_varint(raw, mut at)?
+    if len > 32 { fail Bad { why: "an id has 32 bytes" } }
+    if len > raw.len - at { fail Bad { why: "the message ends too early" } }
+    let bound = Item { time: last, id: [0; 32] }
+    for i in 0..len { bound.id[i] = raw[at + i] }
+    at = at + len
+    bound
+}
+
+/// Appends a bound with the first `len` bytes of its id.
+fn push_bound(mut out: std.bytes.Bytes, mut last: u64, bound: Item, len: u64) {
+    push_varint(mut out, if bound.time == ENDLESS { 0 } else { bound.time - last + 1 })
+    last = bound.time
+    push_varint(mut out, len)
+    out.push_bytes(bound.id[0..len])
+}
+
+/// Appends a bound that was read, without the zeros at its end.
+fn push_same(mut out: std.bytes.Bytes, mut last: u64, bound: Item) {
+    let len: u64 = 32
+    while len > 0 && bound.id[len - 1] == 0 { len = len - 1 }
+    push_bound(mut out, mut last, bound, len)
+}
+
+/// Appends the shortest bound that has `a` before it and `b` after.
+fn push_between(mut out: std.bytes.Bytes, mut last: u64, a: Item, b: Item) {
+    let len: u64 = 0
+    if a.time == b.time {
+        while a.id[len] == b.id[len] { len = len + 1 }
+        len = len + 1
+    }
+    push_bound(mut out, mut last, b, len)
+}
+
+/// Appends that everything from `from` on has to be compared again.
+fn push_rest(mut out: std.bytes.Bytes, mut last: u64, items: Vec<Item>, from: u64) {
+    push_bound(mut out, mut last, Item { time: ENDLESS, id: [0; 32] }, 0)
+    push_varint(mut out, FINGERPRINT)
+    let sum = fingerprint(items, from, items.len())
+    out.push_bytes(sum[0..16])
+}
+
+/// Appends what is in a range that ends at `upper`: fingerprints of its parts.
+fn push_split(mut out: std.bytes.Bytes, mut last: u64, items: Vec<Item>, from: u64, to: u64, upper: Item) {
+    let at = from
+    for i in 0..SPLIT {
+        let next = at + (to - from) / SPLIT + (if i < (to - from) % SPLIT { 1 } else { 0 })
+        if next == to { push_same(mut out, mut last, upper) } else { push_between(mut out, mut last, items[next - 1], items[next]) }
+        push_varint(mut out, FINGERPRINT)
+        let sum = fingerprint(items, at, next)
+        out.push_bytes(sum[0..16])
+        at = next
+    }
+}
+
+/// The answer to a message, of about `most` bytes at most. Only the version when nothing is left
+/// to find out. `items` are sorted.
+fn reconcile(items: Vec<Item>, raw: [u8], most: u64) -> std.bytes.Bytes fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(NEGENTROPY)
+    if raw.len == 0 || raw[0] < 0x60 || raw[0] > 0x6f { fail Bad { why: "not a negentropy message" } }
+    // The other side may know this version too.
+    if raw[0] != NEGENTROPY { return out }
+    let at: u64 = 1
+    // The times of the last bounds that were read and written.
+    let heard: u64 = 0
+    let told: u64 = 0
+    let lower = Item { time: 0, id: [0; 32] }
+    // The range begins at this item.
+    let from: u64 = 0
+    // The ranges before it don't matter, and the answer doesn't say so yet.
+    let quiet = false
+    while at < raw.len {
+        if lower.time == ENDLESS { fail Bad { why: "a range after the last one" } }
+        let upper = take_bound(raw, mut at, mut heard)?
+        if upper.is_before(lower) { fail Bad { why: "ranges out of order" } }
+        let to = place_of(items, upper, from)
+        let what = take_varint(raw, mut at)?
+        let same = what == SKIPPED
+        if what == FINGERPRINT {
+            if raw.len - at < 16 { fail Bad { why: "the message ends too early" } }
+            let sum = fingerprint(items, from, to)
+            same = std.bytes.eq(raw[at..at + 16], sum[0..16])
+            at = at + 16
+        } else if what == LISTED {
+            let n = take_varint(raw, mut at)?
+            if n > (raw.len - at) / 32 { fail Bad { why: "the message ends too early" } }
+            // Which of these are missing here is for the client to find out.
+            at = at + n * 32
+        } else if what != SKIPPED {
+            fail Bad { why: "unknown kind of range" }
+        }
+        if same {
+            quiet = true
+        } else {
+            if quiet {
+                push_same(mut out, mut told, lower)
+                push_varint(mut out, SKIPPED)
+                quiet = false
+            }
+            if what == LISTED || to - from < TOO_SHORT {
+                let room = if out.len() + 100 < most { (most - out.len() - 100) / 32 } else { 0 }
+                if to - from > room && room == 0 {
+                    push_rest(mut out, mut told, items, from)
+                    return out
+                }
+                let end = min_u64(to, from + room)
+                if end == to { push_same(mut out, mut told, upper) } else { push_between(mut out, mut told, items[end - 1], items[end]) }
+                push_varint(mut out, LISTED)
+                push_varint(mut out, end - from)
+                for i in from..end { out.push_bytes(items[i].id[0..32]) }
+                if end < to {
+                    push_rest(mut out, mut told, items, end)
+                    return out
+                }
+            } else {
+                // Each part takes 60 bytes at most.
+                if out.len() + 100 + SPLIT * 60 > most {
+                    push_rest(mut out, mut told, items, from)
+                    return out
+                }
+                push_split(mut out, mut told, items, from, to, upper)
+            }
+        }
+        from = to
+        lower = upper
+    }
+    out
+}
+
+/// The stored events that a filter asks for, up to `most`, sorted for a sync.
+fn Book.items(b: Book, f: Filter, sight: Sight, most: u64, mut effort: Effort) -> Vec<Item> {
+    let found: Vec<Found> = []
+    let seen = Marks.none()
+    b.gather(f, sight, most, mut seen, mut found, mut effort)
+    let items: Vec<Item> = Vec.with_capacity(found.len())
+    // The newest came first, but those of the same second in the order of their ids.
+    let end = found.len()
+    while end > 0 {
+        let time = b.slots[found[end - 1].slot.to_u64()].time
+        let from = end - 1
+        while from > 0 && b.slots[found[from - 1].slot.to_u64()].time == time { from = from - 1 }
+        for i in from..end { items.push(Item { time: time, id: b.slots[found[i].slot.to_u64()].id }) }
+        end = from
+    }
+    items
+}
+
+/// Ends a sync, or says why there is none. `id` is JSON already.
+fn push_sync_error(mut out: std.bytes.Bytes, id: [u8], why: str, most: Option<u64>) {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[\"NEG-ERR\",")
+    text.push_bytes(id)
+    text.push_byte(',')
+    push_quoted(mut text, std.bytes.of_str(why))
+    if most is .Some(n) { text.push_str(",$n") }
+    text.push_byte(']')
+    push_text(mut out, text)
+}
+
+/// Appends the answer to a message of a sync, which is hex in quotes.
+fn Sync.push_answer(s: Sync, quoted: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    if quoted.len % 2 != 0 { fail Bad { why: "expected hex" } }
+    let raw = std.bytes.Bytes.with_capacity(quoted.len / 2)
+    let at: u64 = 1
+    while at + 1 < quoted.len {
+        let high = hex_value(quoted[at]) ?? fail Bad { why: "expected hex" }
+        let low = hex_value(quoted[at + 1]) ?? fail Bad { why: "expected hex" }
+        raw.push_byte((high * 16 + low).to_u8())
+        at = at + 2
+    }
+    let answer = reconcile(s.items, raw.view_of(), MAX_ANSWER)?
+    push_frame(mut out, TEXT, 15 + s.id.len() + answer.len() * 2)
+    out.push_str("[\"NEG-MSG\",")
+    out.push_bytes(s.id.view_of())
+    out.push_str(",\"")
+    push_hex(mut out, answer.view_of())
+    out.push_str("\"]")
+}
+
+fn Session.close_sync(mut s: Session, id: [u8]) {
+    for i in 0..s.syncs.len() {
+        if !std.bytes.eq(s.syncs[i].id.view_of(), id) { continue }
+        let _ = s.syncs.try_remove(i)
+        return
+    }
+}
+
+/// Ends the syncs that the client seems to have forgotten.
+fn Session.end_syncs(mut s: Session, now: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.syncs.len() {
+        if now <= s.syncs[i].used + SYNC_TIME * NS {
+            i = i + 1
+            continue
+        }
+        push_sync_error(mut out, s.syncs[i].id.view_of(), "closed: you took too long to respond!", .None)
+        let _ = s.syncs.try_remove(i)
+    }
+}
+
+/// Whether a sync of the client has been quiet for too long.
+fn Session.has_old_sync(s: Session, now: u64) -> bool {
+    for i in 0..s.syncs.len() {
+        if now > s.syncs[i].used + SYNC_TIME * NS { return true }
+    }
+    false
+}
+
+/// Begins a sync, whose name is `id`. The filter starts at `at`, and the first message follows.
+fn Session.open_sync(mut s: Session, w: Worker, h: Hall, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) {
+    // A name that is used again is a new sync.
+    s.close_sync(id.view_of())
+    if s.asking_problem(w, h, id.view_of(), now) is .Some(why) {
+        if why.starts_with("auth-required:") { s.push_challenge(mut out) }
+        push_sync_error(mut out, id.view_of(), why, .None)
+        return
+    }
+    let guest = !s.is_member(w.standing.members)
+    let most = if guest { GUEST_SUBS } else { MAX_SUBS }
+    if s.syncs.len() >= most {
+        push_sync_error(mut out, id.view_of(), "blocked: more than $most syncs", .None)
+        return
+    }
+    let first = std.bytes.Bytes.new()
+    try {
+        let from = at
+        need_mark(raw, mut from, ',', "the filter is missing")?
+        let f = take_filter(raw, mut from, w.keys)?
+        need_mark(raw, mut from, ',', "the first message is missing")?
+        take_string(raw, mut from, mut first)?
+        need_mark(raw, mut from, ']', "a message is a JSON list")?
+        need_end(raw, mut from)?
+        if guest && f.tag_values() > GUEST_VALUES {
+            push_sync_error(mut out, id.view_of(), TOO_MANY_VALUES, .None)
+            return
+        }
+        let sight = s.sight(w.config)
+        if sight is .Nothing && f.names_sealed() {
+            s.push_challenge(mut out)
+            push_sync_error(mut out, id.view_of(), NOT_YOURS, .None)
+            return
+        }
+        let room = if guest { GUEST_ITEMS } else { MAX_ITEMS }
+        let used: u64 = 0
+        for i in 0..s.syncs.len() { used = used + s.syncs[i].items.len() }
+        // Somebody who is no longer a member can have more open than strangers may.
+        let left = if used < room { room - used } else { 0 }
+        let effort = Effort.new(if guest { GUEST_EFFORT } else { MAX_NUMBER })
+        let items = h.shelf.with { x => x.book.items(f, sight, min_u64(f.limit ?? MAX_NUMBER, left + 1), mut effort) }
+        if guest { h.charge(s.client, effort.spent) }
+        if effort.is_over() {
+            push_sync_error(mut out, id.view_of(), TOO_MUCH, .None)
+            return
+        }
+        if items.len() > left {
+            push_sync_error(mut out, id.view_of(), "blocked: this query is too big", .Some(room))
+            return
+        }
+        let sync = Sync { id: id.clone(), items: items, used: now }
+        sync.push_answer(first.view_of(), mut out)?
+        s.syncs.push(sync)
+    } catch { Bad { why } => push_sync_error(mut out, id.view_of(), if why.starts_with("unsupported:") { why } else { "invalid: $why" }, .None) }
+}
+
+/// Goes on with a sync. The client's message starts at `at`.
+fn Session.go_on_sync(mut s: Session, w: Worker, h: Hall, id: [u8], raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) {
+    if !s.is_member(w.standing.members) {
+        let allowed = h.gate.with { mut g => g.requests.allows(s.client, now) }
+        if !allowed {
+            s.close_sync(id)
+            push_sync_error(mut out, id, "rate-limited: slow down, please", .None)
+            return
+        }
+    }
+    for i in 0..s.syncs.len() {
+        if !std.bytes.eq(s.syncs[i].id.view_of(), id) { continue }
+        s.syncs[i].used = now
+        try {
+            let from = at
+            let message = std.bytes.Bytes.new()
+            need_mark(raw, mut from, ',', "the message is missing")?
+            take_string(raw, mut from, mut message)?
+            need_mark(raw, mut from, ']', "a message is a JSON list")?
+            need_end(raw, mut from)?
+            s.syncs[i].push_answer(message.view_of(), mut out)?
+        } catch {
+            Bad { why } => {
+                let _ = s.syncs.try_remove(i)
+                push_sync_error(mut out, id, "invalid: $why", .None)
+            }
+        }
+        return
+    }
+    push_sync_error(mut out, id, "closed: there is no sync with this name", .None)
+}

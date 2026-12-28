@@ -20,7 +20,7 @@ test "a file of settings" {
     assert c.contact == c.owner && hex_of(c.owner).starts_with("e2ccf7cf")
     assert c.by_key.most == 1000 && c.by_address.back == 50 && c.connections.every == 300 * NS
     assert c.trusted.len() == 6 && c.ignored.len() == 0
-    let info = c.info()
+    let info = c.info(Rules.new())
     let at: u64 = 0
     skip_value(std.bytes.of_str(info), mut at, 0)?
     assert at == info.len() && info.contains("utxo's \\\"private\\\" relay")
@@ -33,16 +33,16 @@ test "who gets in" {
     let read = config_of("${head}BLOODSTONE_PUBLIC_READ=true\nBLOODSTONE_PUBLIC_WRITE=false\nBLOODSTONE_WAIT_FOR_DISK=true")?
     assert read.public_read && !read.public_write && read.waits && !read.is_private()
     assert read.connections.most == 100 && read.by_address.back == 50 && read.requests.most == 200
-    assert read.info().contains("\"max_subscriptions\":32,\"max_limit\":1000,\"auth_required\":false,\"restricted_writes\":true}}")
+    assert read.info(Rules.new()).contains("\"max_subscriptions\":32,\"max_limit\":1000,\"auth_required\":false,\"restricted_writes\":true}}")
     let write = config_of("${head}BLOODSTONE_PUBLIC_WRITE=true\nPRIVATE_RELAY_CONNECTION_RATE_LIMITER_MAX_TOKENS=7")?
     assert !write.public_read && write.public_write && !write.waits && !write.is_private()
     assert write.connections.most == 7 && write.connections.back == 10 && write.by_address.back == 10
-    assert write.info().contains("\"max_subscriptions\":256,\"created_at_upper_limit\":900,\"auth_required\":false,\"restricted_writes\":true}}")
+    assert write.info(Rules.new()).contains("\"max_subscriptions\":256,\"created_at_upper_limit\":900,\"auth_required\":false,\"restricted_writes\":true}}")
     let both = config_of("${head}BLOODSTONE_PUBLIC_READ=true\nBLOODSTONE_PUBLIC_WRITE=true\nBLOODSTONE_REQUEST_LIMITER_MAX_TOKENS=5")?
     assert both.requests.most == 5 && !both.is_private()
-    assert both.info().contains("\"auth_required\":false,\"restricted_writes\":false}}")
+    assert both.info(Rules.new()).contains("\"auth_required\":false,\"restricted_writes\":false}}")
     for c in [read, write, both] {
-        let info = c.info()
+        let info = c.info(Rules.new())
         let at: u64 = 0
         skip_value(std.bytes.of_str(info), mut at, 0)?
         assert at == info.len() && !c.access().contains("private")
@@ -52,6 +52,18 @@ test "who gets in" {
         assert complaint("BLOODSTONE_PUBLIC_READ=$text") == "BLOODSTONE_PUBLIC_READ: \"$text\" is neither true nor false"
     }
     assert config_of("${head}BLOODSTONE_PUBLIC_READ=\"\"")?.is_private()
+    // Search is there unless it is turned off.
+    for on in ["", "BLOODSTONE_SEARCH=", "BLOODSTONE_SEARCH=true"] {
+        let c = config_of("$head$on")?
+        assert c.searches && c.info(Rules.new()).contains("[1,9,11,40,42,45,50,70,77,86]")
+    }
+    let off = config_of("${head}BLOODSTONE_SEARCH=false")?
+    assert !off.searches && off.info(Rules.new()).contains("[1,9,11,40,42,45,70,77,86]")
+    assert complaint("BLOODSTONE_SEARCH=no") == "BLOODSTONE_SEARCH: \"no\" is neither true nor false"
+    // The token is a secret that shouldn't be easy to guess, nor end up in the log.
+    assert off.metrics_token == "" && config_of("${head}BLOODSTONE_METRICS_TOKEN=\"  \"")?.metrics_token == ""
+    assert config_of("${head}BLOODSTONE_METRICS_TOKEN=\" 1234567890123456 \"")?.metrics_token == "1234567890123456"
+    assert complaint("BLOODSTONE_METRICS_TOKEN=123456789012345") == "BLOODSTONE_METRICS_TOKEN: must have at least 16 characters"
 }
 
 test "the environment wins" {

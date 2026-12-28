@@ -1,0 +1,369 @@
+namespace bloodstone
+
+fn item(time: u64, first: u8, last: u8) -> Item {
+    let id: [u8; 32] = [0; 32]
+    id[0] = first
+    id[31] = last
+    Item { time: time, id: id }
+}
+
+fn some_items(n: u64) -> Vec<Item> { [item(1000 + i / 3, (i % 3).to_u8(), (i % 200).to_u8()) for i in 0..n] }
+
+/// What a client sends first.
+fn opening(items: Vec<Item>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(NEGENTROPY)
+    let last: u64 = 0
+    push_part(mut out, mut last, items, 0, items.len(), Item { time: ENDLESS, id: [0; 32] })
+    out
+}
+
+fn push_part(mut out: std.bytes.Bytes, mut last: u64, items: Vec<Item>, from: u64, to: u64, upper: Item) {
+    if to - from >= TOO_SHORT {
+        push_split(mut out, mut last, items, from, to, upper)
+        return
+    }
+    push_same(mut out, mut last, upper)
+    push_varint(mut out, LISTED)
+    push_varint(mut out, to - from)
+    for i in from..to { out.push_bytes(items[i].id[0..32]) }
+}
+
+/// What a client makes of an answer: what it has to send, what it has to ask for, and its next
+/// message. That is just the version when it knows everything.
+fn next_message(items: Vec<Item>, raw: [u8], most: u64, mut have: Vec<str>, mut need: Vec<str>) -> std.bytes.Bytes fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(NEGENTROPY)
+    if raw[0] != NEGENTROPY { fail Bad { why: "version" } }
+    let at: u64 = 1
+    let heard: u64 = 0
+    let told: u64 = 0
+    let lower = Item { time: 0, id: [0; 32] }
+    let from: u64 = 0
+    while at < raw.len {
+        let upper = take_bound(raw, mut at, mut heard)?
+        let to = place_of(items, upper, from)
+        let what = take_varint(raw, mut at)?
+        let differs = false
+        if what == FINGERPRINT {
+            let sum = fingerprint(items, from, to)
+            differs = !std.bytes.eq(raw[at..at + 16], sum[0..16])
+            at = at + 16
+        } else if what == LISTED {
+            let theirs: Vec<str> = []
+            for _i in 0..take_varint(raw, mut at)? {
+                theirs.push(hex_of(raw[at..at + 32]))
+                at = at + 32
+            }
+            let ours = [hex_of(items[i].id[0..32]) for i in from..to]
+            for i in 0..ours.len() { if !theirs.contains(ours[i]) { have.push(ours[i].clone()) } }
+            for i in 0..theirs.len() { if !ours.contains(theirs[i]) { need.push(theirs[i].clone()) } }
+        }
+        if differs {
+            if out.len() + 1200 > most {
+                push_same(mut out, mut told, lower)
+                push_varint(mut out, SKIPPED)
+                push_rest(mut out, mut told, items, from)
+                return out
+            }
+            push_part(mut out, mut told, items, from, to, upper)
+        } else {
+            push_same(mut out, mut told, upper)
+            push_varint(mut out, SKIPPED)
+        }
+        from = to
+        lower = upper
+    }
+    // Nothing but ranges to skip: it is over.
+    let quiet = true
+    let look: u64 = 1
+    let last: u64 = 0
+    while look < out.len() && quiet {
+        take_bound(out.view_of(), mut look, mut last)?
+        quiet = take_varint(out.view_of(), mut look)? == SKIPPED
+    }
+    if quiet { out.truncate(1) }
+    out
+}
+
+test "numbers and fingerprints" {
+    for (n, hex) in [(0u64, "00"), (1, "01"), (127, "7f"), (128, "8100"), (300, "822c"), (16384, "818000"), (ENDLESS, "81ffffffffffffffff7f")] {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, n)
+        assert hex_of(out.view_of()) == hex
+        let at: u64 = 0
+        assert take_varint(out.view_of(), mut at)? == n && at == out.len()
+    }
+    let at: u64 = 0
+    assert (take_varint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f", mut at) ?? 7) == 7
+    // Worked out with another program.
+    let ids: Vec<Item> = [Item { time: 1, id: [255; 32] }, Item { time: 1, id: [2; 32] }, Item { time: 1, id: [0; 32] }]
+    for i in 0..32u64 { ids[2].id[i] = i.to_u8() }
+    let none = fingerprint(ids, 1, 1)
+    let sum = fingerprint(ids, 0, 3)
+    assert hex_of(none[0..16]) == "7f9c9e31ac8256ca2f258583df262dbc"
+    assert hex_of(sum[0..16]) == "f3d45fe68dde9ea375ed2af676e9a05a"
+}
+
+test "both sides find out what differs" (seed: u64) {
+    let state = seed * 7919 + 1
+    let clock: u64 = 5
+    // In one second there can be many events, whose ids begin the same.
+    let crowd = roll(mut state, 6) + 1
+    let ours: Vec<Item> = []
+    let theirs: Vec<Item> = []
+    let have: Vec<str> = []
+    let need: Vec<str> = []
+    let shares = [roll(mut state, 100), roll(mut state, 30)]
+    let id: [u8; 32] = [0; 32]
+    for i in 0..roll(mut state, 3000) {
+        if roll(mut state, crowd * crowd) == 0 {
+            clock = clock + roll(mut state, 5) + 1
+            id = [roll(mut state, 256).to_u8(); 32]
+        }
+        id[29] = (i >> 8).to_u8()
+        id[30] = i.to_u8()
+        let e = Item { time: clock, id: id }
+        // Most are on both sides, but now and then there is a stretch that isn't.
+        let luck = roll(mut state, 100)
+        if i % 1000 < 400 || luck >= shares[0] {
+            ours.push(e)
+            theirs.push(e)
+        } else if luck < shares[1] {
+            ours.push(e)
+            need.push(hex_of(id))
+        } else {
+            theirs.push(e)
+            have.push(hex_of(id))
+        }
+    }
+    ours.sort_by { a, b => if a.is_before(b) { .Less } else if b.is_before(a) { .Greater } else { .Equal } }
+    theirs.sort_by { a, b => if a.is_before(b) { .Less } else if b.is_before(a) { .Greater } else { .Equal } }
+    let most = 1500 + roll(mut state, 4) * 3000
+    let message = opening(theirs)
+    let has: Vec<str> = []
+    let needs: Vec<str> = []
+    let rounds: u64 = 0
+    while message.len() > 1 {
+        let answer = reconcile(ours, message.view_of(), most)?
+        assert answer.len() <= most
+        message = next_message(theirs, answer.view_of(), most, mut has, mut needs)?
+        rounds = rounds + 1
+        assert rounds < 1000
+    }
+    has.sort_by { a, b => a.cmp(b) }
+    needs.sort_by { a, b => a.cmp(b) }
+    have.sort_by { a, b => a.cmp(b) }
+    need.sort_by { a, b => a.cmp(b) }
+    assert has == have && needs == need
+}
+
+fn answer_to(items: Vec<Item>, hex: str) -> str {
+    try { hex_of(reconcile(items, std.enc.hex_decode_vec(hex)?.view_of(), MAX_ANSWER)?.view_of()) } catch {
+        Bad { why } => why,
+        std.Malformed { .. } => "not hex",
+    }
+}
+
+test "messages of a sync that make no sense" {
+    let items = some_items(100)
+    let none: Vec<Item> = []
+    assert answer_to(items, "") == "not a negentropy message"
+    assert answer_to(items, "05") == "not a negentropy message"
+    // Another version: this one is spoken here.
+    assert answer_to(items, "62000001") == "61"
+    assert answer_to(items, "61") == "61"
+    assert answer_to(items, "610000") == "the message ends too early"
+    assert answer_to(items, "61000001aabb") == "the message ends too early"
+    assert answer_to(items, "61000003") == "unknown kind of range"
+    assert answer_to(items, "61000000000000") == "a range after the last one"
+    assert answer_to(items, "610521") == "an id has 32 bytes"
+    assert answer_to(items, "6105200000") == "the message ends too early"
+    // Ids that aren't there, and more than any message could hold.
+    assert answer_to(items, "6100000201") == "the message ends too early"
+    assert answer_to(items, "61000002ffffffffffffffff7f") == "the message ends too early"
+    // The second range ends before the first.
+    assert answer_to(items, "610502ffff000102ff0000") == "ranges out of order"
+    // Nothing there on either side, and nothing here.
+    assert answer_to(none, "6100000200") == "6100000200"
+    assert answer_to(none, "610000017f9c9e31ac8256ca2f258583df262dbc") == "61"
+    assert answer_to(some_items(2), "6100000200") == "6100000202${hex_of(item(1000, 0, 0).id[0..32])}${hex_of(item(1000, 1, 1).id[0..32])}"
+}
+
+/// A range that ends at `upper`, with `len` bytes of its id, and lists these.
+fn push_listed(mut out: std.bytes.Bytes, mut last: u64, upper: Item, len: u64, items: Vec<Item>, from: u64, to: u64) {
+    push_bound(mut out, mut last, upper, len)
+    push_varint(mut out, LISTED)
+    push_varint(mut out, to - from)
+    for i in from..to { out.push_bytes(items[i].id[0..32]) }
+}
+
+test "answers of a sync" {
+    let end = Item { time: ENDLESS, id: [0; 32] }
+    // What a bound names in full comes after it.
+    let items: Vec<Item> = [item(5, 1, 1), item(5, 1, 2), item(5, 1, 3)]
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(NEGENTROPY)
+    let last: u64 = 0
+    push_listed(mut raw, mut last, items[1], 32, items, 0, 0)
+    push_listed(mut raw, mut last, end, 0, items, 0, 0)
+    let hoped = std.bytes.Bytes.new()
+    hoped.push_byte(NEGENTROPY)
+    last = 0
+    push_listed(mut hoped, mut last, items[1], 32, items, 0, 1)
+    push_listed(mut hoped, mut last, end, 0, items, 1, 3)
+    assert hex_of(reconcile(items, raw.view_of(), MAX_ANSWER)?.view_of()) == hex_of(hoped.view_of())
+    // What there is no room for is left for the next message.
+    let many = some_items(100)
+    hoped = std.bytes.Bytes.new()
+    hoped.push_byte(NEGENTROPY)
+    last = 0
+    push_listed(mut hoped, mut last, many[28], 1, many, 0, 28)
+    push_bound(mut hoped, mut last, end, 0)
+    push_varint(mut hoped, FINGERPRINT)
+    let rest = fingerprint(many, 28, 100)
+    hoped.push_bytes(rest[0..16])
+    assert hex_of(reconcile(many, b"\x61\x00\x00\x02\x00", 1000)?.view_of()) == hex_of(hoped.view_of())
+}
+
+test "broken messages of a sync" (seed: u64) {
+    let state = seed * 7919 + 1
+    let items = some_items(roll(mut state, 400))
+    let others = some_items(roll(mut state, 400))
+    for _round in 0..50 {
+        let raw = opening(others)
+        for _i in 0..roll(mut state, 3) + 1 { raw.set(roll(mut state, raw.len()), roll(mut state, 256).to_u8()) }
+        if roll(mut state, 3) == 0 { raw.truncate(roll(mut state, raw.len())) }
+        let len = try { reconcile(items, raw.view_of(), 2000)?.len() } catch { Bad { .. } => 1 }
+        assert len >= 1 && len <= 2000
+    }
+}
+
+/// The answer of a relay that has exactly these events, to a client that has none.
+fn listing(events: Vec<Event>) -> str {
+    let ids = [hex_of(events[i].id[0..32]) for i in 0..events.len()]
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, ids.len())
+    "61000002${hex_of(out.view_of())}${joined(ids, "")}"
+}
+
+test "syncs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let r = Room.open(test_config()?, 3)?
+        defer { Room.close(move r) }
+        assert r.say(0, r#"["NEG-OPEN","n",{},"6100000200"]"#)? == "AUTH challenge0, NEG-ERR n $TO_READ"
+        assert r.log_in(0, MEMBER)? == "true" && r.log_in(1, 9)? == "true"
+        assert r.say(1, r#"["NEG-OPEN","n",{},"6100000200"]"#)? == "NEG-ERR n $NOT_TO_READ"
+        assert r.say(1, r#"["NEG-MSG","n","6100000200"]"#)? == "NEG-ERR n closed: there is no sync with this name"
+        let a = signed_by(OWNER, 1, 7, "[]", "a")?
+        let b = signed_by(OWNER, 1, 5, "[]", "b")?
+        let c = signed_by(OWNER, 7, 6, "[]", "+")?
+        for e in [a.clone(), b.clone(), c.clone()] { assert r.publish(0, e)? == "true" }
+        assert r.say(0, r#"["NEG-OPEN","n",{},"6100000200"]"#)? == "NEG-MSG n ${listing([b.clone(), c.clone(), a.clone()])}"
+        // It goes on with what there was at the beginning, whatever the letters of the hex.
+        let d = signed_by(OWNER, 1, 8, "[]", "d")?
+        assert r.publish(0, d)? == "true"
+        assert r.say(0, r#"["NEG-MSG","n","6100000200"]"#)? == "NEG-MSG n ${listing([b.clone(), c.clone(), a.clone()])}"
+        let whole = fingerprint([Item { time: 5, id: b.id }, Item { time: 6, id: c.id }, Item { time: 7, id: a.id }], 0, 3)
+        assert r.say(0, "[\"NEG-MSG\",\"n\",\"61000001${hex_of(whole[0..16]).upper()}\"]")? == "NEG-MSG n 61"
+        // The same name again is another sync. A filter counts, with its limit.
+        assert r.say(0, r#"["NEG-OPEN","n",{"kinds":[1]},"6100000200"]"#)? == "NEG-MSG n ${listing([b.clone(), a.clone(), d.clone()])}"
+        assert r.people[0].syncs.len() == 1
+        assert r.say(0, r#"["NEG-OPEN","m",{"kinds":[1],"limit":2},"6100000200"]"#)? == "NEG-MSG m ${listing([a.clone(), d.clone()])}"
+        // A subscription of that name is something else.
+        assert r.say(0, r#"["REQ","n",{"limit":1}]"#)? == "n d, EOSE n"
+        assert r.say(0, r#"["NEG-CLOSE","n"]"#)? == "" && r.people[0].syncs.len() == 1 && r.people[0].subs.len() == 1
+        assert r.say(0, r#"["NEG-CLOSE","n"]"#)? == ""
+        assert r.say(0, r#"["NEG-MSG","n","61"]"#)? == "NEG-ERR n closed: there is no sync with this name"
+        // What makes no sense ends it.
+        assert r.say(0, r#"["NEG-MSG","m","610000"]"#)? == "NEG-ERR m invalid: the message ends too early" && r.people[0].syncs.len() == 0
+        assert r.say(0, r#"["NEG-OPEN","m",{},"abc"]"#)? == "NEG-ERR m invalid: expected hex"
+        assert r.say(0, r#"["NEG-OPEN","m",{},"zz"]"#)? == "NEG-ERR m invalid: expected hex"
+        assert r.say(0, r#"["NEG-OPEN","m",{},""]"#)? == "NEG-ERR m invalid: not a negentropy message"
+        assert r.say(0, r#"["NEG-OPEN","m",{}]"#)? == "NEG-ERR m invalid: the first message is missing"
+        assert r.say(0, r#"["NEG-OPEN","m",{"find":"x"},"61"]"#)?.starts_with("NEG-ERR m unsupported: ")
+        assert r.say(0, r#"["NEG-OPEN","",{},"61"]"#)? == "NEG-ERR  invalid: a subscription's name has 1 to 64 characters"
+        assert r.people[0].syncs.len() == 0 && r.people[0].subs.len() == 1
+        // One that nobody goes on with is over after a while.
+        assert r.say(0, r#"["NEG-OPEN","old",{},"61"]"#)? == "NEG-MSG old 61"
+        assert r.say(0, r#"["NEG-OPEN","busy",{},"61"]"#)? == "NEG-MSG busy 61"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 40000000000 })
+        assert r.say(0, r#"["NEG-MSG","busy","61"]"#)? == "NEG-MSG busy 61"
+        assert r.say(0, r#"["NEG-OPEN","new",{},"61"]"#)? == "NEG-MSG new 61" && r.people[0].size() >= 12 * 40
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 21000000000 })
+        let now = std.sys.Clock.now()
+        assert r.people[0].has_old_sync(now)
+        r.people[0].end_syncs(now, mut r.out[0])
+        assert r.heard(0) == "NEG-ERR old closed: you took too long to respond!" && !r.people[0].has_old_sync(now)
+        // And all of them when somebody isn't a member anymore.
+        r.w.standing.members = Members.of([key_of(OWNER)?])
+        r.recheck(0)
+        assert r.heard(0) == "CLOSED n $NOT_TO_READ, NEG-ERR busy $NOT_TO_READ, NEG-ERR new $NOT_TO_READ" && !r.people[0].is_reading()
+    }
+}
+
+test "a sync waits for the client's own events" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        let e = signed_by(OWNER, 1, 6, "[]", "mine")?
+        r.tell(0, "[\"EVENT\",${wire(e)}]")
+        r.tell(0, r#"["NEG-OPEN","n",{},"6100000200"]"#)
+        assert r.heard(0) == "" && r.people[0].is_busy()
+        r.settle()?
+        assert r.heard(0) == "true, NEG-MSG n ${listing([e.clone()])}"
+    }
+}
+
+test "strangers' syncs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        c.requests = Rate { back: 1, every: NS, most: 40 }
+        let r = Room.open(c, 3)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, MEMBER)? == "true"
+        let note = signed_by(MEMBER, 1, 5, "[]", "note")?
+        let letter = signed_by(9, 1059, 6, tag_of(MEMBER)?, "letter")?
+        assert r.publish(0, note)? == "true" && r.publish(0, letter)? == "true"
+        // Sealed events are only for those they are from or for.
+        assert r.say(1, r#"["NEG-OPEN","n",{},"6100000200"]"#)? == "NEG-MSG n ${listing([note.clone()])}"
+        assert r.say(1, r#"["NEG-OPEN","m",{"kinds":[1059]},"6100000200"]"#)? == "AUTH challenge1, NEG-ERR m $SEALED"
+        assert r.say(0, r#"["NEG-OPEN","n",{},"6100000200"]"#)? == "NEG-MSG n ${listing([note.clone(), letter.clone()])}"
+        assert r.log_in(2, OWNER)? == "true"
+        assert r.say(2, r#"["NEG-OPEN","n",{},"6100000200"]"#)? == "NEG-MSG n ${listing([note.clone()])}"
+        // Two questions so far, and every message is one.
+        for i in 0..31 { assert r.say(1, "[\"NEG-OPEN\",\"n$i\",{},\"61\"]")? == "NEG-MSG n$i 61" }
+        assert r.say(1, r#"["NEG-OPEN","more",{},"61"]"#)? == "NEG-ERR more blocked: more than 32 syncs"
+        for _i in 0..6 { assert r.say(1, r#"["NEG-MSG","n","61"]"#)? == "NEG-MSG n 61" }
+        assert r.say(1, r#"["NEG-MSG","n","61"]"#)? == "NEG-ERR n rate-limited: slow down, please"
+        assert r.say(1, r#"["NEG-OPEN","n",{},"61"]"#)? == "NEG-ERR n rate-limited: slow down, please"
+        assert r.people[1].syncs.len() == 31
+        // As many values of tags as in any other question.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5000000000 })
+        let long = joined(["\"x$i\"" for i in 0..GUEST_VALUES + 1], ",")
+        assert r.say(1, "[\"NEG-OPEN\",\"n\",{\"#t\":[$long]},\"61\"]")? == "NEG-ERR n invalid: more than 2000 values of tags"
+        assert r.say(0, "[\"NEG-OPEN\",\"n\",{\"#t\":[$long]},\"61\"]")? == "NEG-MSG n 61"
+    }
+}
+
+test "a member with big syncs becomes a stranger" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let c = test_config()?
+        c.public_read = true
+        let r = Room.open(c, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, MEMBER)? == "true"
+        assert r.publish(0, signed_by(MEMBER, 1, 5, "[]", "note")?)? == "true"
+        let id = std.bytes.Bytes.new()
+        id.push_str("\"big\"")
+        r.people[0].syncs.push(Sync { id: id, items: [Item { time: i, id: [0; 32] } for i in 0..GUEST_ITEMS + 1], used: std.sys.Clock.now() })
+        assert r.say(0, r#"["NEG-OPEN","n",{},"61"]"#)? == "NEG-MSG n 61"
+        r.w.standing.members = Members.of([key_of(OWNER)?])
+        r.recheck(0)
+        assert r.say(0, r#"["NEG-OPEN","m",{},"61"]"#)? == "NEG-ERR m blocked: this query is too big 100000"
+        assert r.say(0, r#"["NEG-CLOSE","big"]"#)? == ""
+        assert r.say(0, r#"["NEG-OPEN","m",{},"61"]"#)? == "NEG-MSG m 61"
+    }
+}
