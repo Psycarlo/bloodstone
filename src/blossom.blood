@@ -34,7 +34,7 @@ fn Spot.methods(p: Spot) -> str {
 }
 
 /// Headers that pages on other sites may read.
-const EXPOSED: str = "access-control-expose-headers: x-reason, content-length, content-range, accept-ranges, etag, *\r\n"
+const EXPOSED: str = "access-control-expose-headers: allow, x-reason, content-length, content-range, accept-ranges, etag, *\r\n"
 
 /// An answer that isn't a file, with what went wrong, if something did, where clients look for it.
 fn Spot.answer(p: Spot, status: u32, message: str) -> Reply {
