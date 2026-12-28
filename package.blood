@@ -8,7 +8,7 @@ Package {
             name: "zip"
             source: .Git {
                 url: "https://github.com/anomalyco/blood.git"
-                rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+                rev: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
                 path: "pkg/zip"
             }
         }

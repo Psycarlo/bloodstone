@@ -4,8 +4,8 @@ Lock {
       name: "zip"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:da21d178ce2e4195d2d4568cb9867641c9646468cedfbefe612eede4fe2fe3e1"
       path: "pkg/zip"
     }
   ]

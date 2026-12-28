@@ -16,7 +16,7 @@ If you want, it stores your members' pictures and videos, too. It answers like t
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.23 or newer (tested up to 0.0.26)
+- [Blood](https://github.com/anomalyco/blood) 0.0.26 (0.0.23 and newer also work)
 - [libsecp256k1](https://github.com/bitcoin-core/secp256k1) with Schnorr signatures: `brew install secp256k1`, or on Ubuntu `sudo apt install clang lld libsecp256k1-dev`
 
 ### 1. Build
@@ -128,7 +128,7 @@ Running it again only brings what isn't here, and that includes files that were 
 
 ## Benchmark
 
-The same 20,000 events and the same clients on one machine. In each table all relays run in the same mode, so Bloodstone's own numbers differ from table to table.
+The same 20,000 events and the same clients on one machine. In each table all relays run in the same mode, so Bloodstone's own numbers differ from table to table. They were measured with a Blood 0.0.23 build. With 0.0.26 the start takes about 10 ms longer and the rest is about the same.
 
 **[strfry](https://github.com/hoytech/strfry)** (`1.1.4`). Both public, and both wait until the drive has an event before they confirm it.
 
