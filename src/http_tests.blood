@@ -76,6 +76,32 @@ test "requests with a body" {
     assert why_not(whole.replace("POST", "GET")).starts_with("415") && why_not(whole.replace("+rpc", "")).starts_with("415")
 }
 
+test "an upload" {
+    let head = "PUT /upload?a=b&c HTTP/1.1\r\nContent-Type: image/webp\r\nContent-Length: 110000000\r\nExpect: 100-Continue\r\nX-SHA-256: ab\r\nX-Content-Type: text/plain\r\nX-Content-Length: 12\r\n\r\n"
+    // The file isn't waited for.
+    match parse_request(std.bytes.of_str("${head}RIFF")) {
+        .Whole { request, used } => {
+            assert used == head.len() && request.path == "/upload" && request.query == "a=b&c" && request.length == 110000000 && request.has_length
+            assert request.about.kind == "image/webp" && request.about.expects && request.about.x_sha_256 == "ab"
+            assert request.about.x_content_type == "text/plain" && request.about.x_content_length == "12"
+        },
+        _ => assert false,
+    }
+    assert !request_of("PUT / HTTP/1.1\r\n\r\n")?.has_length
+    assert why_not("PUT / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n") == "400 Bad request"
+    assert why_not("PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").starts_with("411")
+}
+
+test "a request for a part of a file" {
+    let r = request_of("GET /x?y HTTP/1.1\r\nRange: bytes=1-2\r\nIf-Range: \"q\"\r\nIf-None-Match: \"r\"\r\n\r\n")?
+    assert r.path == "/x" && r.query == "y" && r.about.range == "bytes=1-2" && r.about.if_range == "\"q\"" && r.about.if_none_match == "\"r\""
+    let out = std.bytes.Bytes.new()
+    push_reply(mut out, Reply { status: 206, kind: "a/b", body: "xyz", headers: "etag: \"q\"\r\n", methods: "GET" }, false)
+    let text = out.to_str()?
+    assert text.starts_with("HTTP/1.1 206 Partial Content\r\ncontent-type: a/b\r\n") && text.ends_with("\r\ncontent-length: 3\r\n\r\nxyz")
+    assert text.contains("\r\netag: \"q\"\r\n") && text.contains("\r\naccess-control-allow-methods: GET\r\n")
+}
+
 test "requests of random bytes" (seed: u64) {
     let state = seed
     let parts = ["GET ", "/", " HTTP/1.1", "\r\n", "\r\n\r\n", ":", " ", "a", "\u{0}", "é", "Upgrade: websocket", "Accept: ", "Content-Length: ", "7", "POST ", "Content-Type: application/nostr+json+rpc", ",", ";", "Sec-WebSocket-Key: ", "?"]
