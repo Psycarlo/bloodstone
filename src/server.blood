@@ -479,6 +479,22 @@ fn Lounge.sweep(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<I
     }
 }
 
+/// Ends the syncs that clients seem to have forgotten.
+fn Lounge.end_syncs(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inbox>, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let due: Vec<i32> = []
+    for fd in g.conns.keys_view() {
+        if g.conns.get_view(fd) is .Some(c) {
+            if c.session.has_old_sync(now) { due.push(fd) }
+        }
+    }
+    for fd in due {
+        let .Some(c) = g.take(fd) else { continue }
+        c.session.end_syncs(now, mut c.outbox)
+        c.more = true
+        g.put(mut poll, inbox, fd, move c, true)
+    }
+}
+
 /// Closes connections until the others take no more memory than they may. Strangers go before
 /// members, and those first that take the most.
 fn Lounge.make_room(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inbox>, members: Members) needs { std.sys.Net, std.sys.Poll } {
@@ -552,7 +568,7 @@ fn Lounge.read_inbox(mut g: Lounge, mut poll: std.sys.Poller, mut w: Worker, h: 
     let listening: Vec<i32> = []
     for fd in g.conns.keys_view() {
         if g.conns.get_view(fd) is .Some(c) {
-            if c.session.subs.len() > 0 { listening.push(fd) }
+            if c.session.is_reading() { listening.push(fd) }
         }
     }
     for fd in listening {
@@ -635,6 +651,7 @@ fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64
     // The first time round, there may be something from before the ear was there.
     g.read_inbox(mut d.poll, mut w, h)
     g.sweep(mut d.poll, h.inboxes[w.server], now)
+    g.end_syncs(mut d.poll, h.inboxes[w.server], now)
     g.unpin(mut w)
     if g.full && g.conns.len() < g.most {
         std.sys.Poll.register(mut d.poll, d.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?

@@ -2,9 +2,9 @@
 // newest event on, and check the rest of the filter on the way.
 namespace bloodstone
 
-/// Where the line of an event is.
+/// An event that a filter asks for, and where its line is.
 @derive(Copy)
-pub struct Found { at: u64, len: u32 }
+pub struct Found { at: u64, len: u32, slot: u32 }
 
 /// The lists of the index that are walked, as a heap: the one with the newest event is on top.
 struct Walk { range: Range, head: Entry }
@@ -211,7 +211,7 @@ fn Book.gather(b: Book, f: Filter, sight: Sight, most: u64, mut seen: Marks, mut
             twice = seen.has(e.slot)
             seen.set(e.slot)
         }
-        if !twice { found.push(Found { at: s.at, len: s.len }) }
+        if !twice { found.push(Found { at: s.at, len: s.len, slot: e.slot }) }
         n = n + 1
         if n == most { return }
     }

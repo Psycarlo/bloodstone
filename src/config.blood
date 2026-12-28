@@ -261,7 +261,7 @@ pub fn Config.info(c: Config, r: Rules) -> str {
     }
     out.push_str(",\"pubkey\":\"")
     push_hex(mut out, c.contact[0..32])
-    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70,86],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID")
+    out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,70,77,86],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID")
     // What a stranger may do, if there is anything: members may do more.
     out.push_str(",\"max_subscriptions\":${if c.public_read { GUEST_SUBS } else { MAX_SUBS }}")
     if c.public_read { out.push_str(",\"max_limit\":$GUEST_LIMIT") }

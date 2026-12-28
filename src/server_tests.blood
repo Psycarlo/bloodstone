@@ -413,3 +413,22 @@ test "random bytes from many" (seed: u64) {
         assert x.say(mut good, r#"["COUNT","n",{}]"#, 1)? == "COUNT n {count:0}"
     }
 }
+
+test "a sync that the client forgot" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let x = House.open(open_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        x.wait(1000)?
+        let member = x.welcome(MEMBER)?
+        defer { Guest.leave(move member) }
+        assert x.say(mut member, "[\"NEG-OPEN\",\"a\",{},\"61000000\"]", 1)? == "NEG-MSG a 61"
+        x.wait(31)?
+        assert x.hear(mut member, 1)? == "ping "
+        x.wait(28)?
+        member.read()
+        assert member.got.len() == 0
+        x.wait(2)?
+        assert x.hear(mut member, 1)? == "NEG-ERR a closed: you took too long to respond!"
+        assert x.say(mut member, "[\"NEG-MSG\",\"a\",\"61000000\"]", 1)? == "NEG-ERR a closed: there is no sync with this name"
+    }
+}

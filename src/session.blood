@@ -77,6 +77,7 @@ pub struct Session {
     /// The number that the client's address is counted by.
     client: u64,
     subs: Vec<Sub>,
+    syncs: Vec<Sync>,
     /// The subscription whose answer goes on next.
     turn: u64,
     /// How many of its events the writer has.
@@ -86,11 +87,11 @@ pub struct Session {
 }
 
 pub fn Session.new(move challenge: str, client: u64) -> Session {
-    Session { challenge: challenge, user: .None, own: .Nothing, client: client, subs: [], turn: 0, pending: 0, held: .None }
+    Session { challenge: challenge, user: .None, own: .Nothing, client: client, subs: [], syncs: [], turn: 0, pending: 0, held: .None }
 }
 
-/// How much memory the subscriptions take, with their answers and the news behind them, and the
-/// question that waits.
+/// How much memory the subscriptions take, with their answers and the news behind them, the syncs,
+/// and the question that waits.
 fn Session.size(s: Session) -> u64 {
     let n: u64 = 0
     if s.held is .Some(raw) { n = raw.cap() }
@@ -98,6 +99,7 @@ fn Session.size(s: Session) -> u64 {
         n = n + s.subs[i].size + s.subs[i].later.cap()
         if s.subs[i].answer is .Some(a) { n = n + a.found.len() * 16 }
     }
+    for i in 0..s.syncs.len() { n = n + s.syncs[i].items.len() * 40 }
     n
 }
 
@@ -330,18 +332,23 @@ fn Session.take_login(mut s: Session, w: Worker, h: Hall, e: Event, mut out: std
     s.check_access(w, h.inboxes[w.server], mut out)
 }
 
-/// Ends the subscriptions of a client that may not read anymore.
+/// Ends the subscriptions and syncs of a client that may not read anymore.
 fn Session.check_access(mut s: Session, w: Worker, inbox: std.sync.Mutex<Inbox>, mut out: std.bytes.Bytes) {
-    if s.subs.len() == 0 { return }
+    if !s.is_reading() { return }
     let .Some(why) = s.reading_problem(w) else { return }
     for i in 0..s.subs.len() { push_closed(mut out, s.subs[i].id.view_of(), why) }
+    for i in 0..s.syncs.len() { push_sync_error(mut out, s.syncs[i].id.view_of(), why, .None) }
     s.leave(inbox)
 }
 
-/// Drops all subscriptions.
+/// Whether the client has something open that shows it events.
+fn Session.is_reading(s: Session) -> bool { s.subs.len() > 0 || s.syncs.len() > 0 }
+
+/// Drops all subscriptions and syncs.
 fn Session.leave(mut s: Session, inbox: std.sync.Mutex<Inbox>) {
     let n = s.subs.len()
     s.subs.clear()
+    s.syncs.clear()
     if n > 0 { inbox.with { mut b => b.listeners = b.listeners - n } }
 }
 
@@ -368,33 +375,33 @@ fn take_filters(raw: [u8], mut at: u64, keys: Keys, most: u64) -> Vec<Filter> fa
 }
 
 const TOO_MUCH: str = "error: too much to go through, please ask for less"
+const NOT_YOURS: str = "auth-required: direct messages are only for those they are from or for"
 
 /// Lets a guest pay for a question that took long: everyone else had to wait meanwhile.
 fn Hall.charge(h: Hall, client: u64, spent: u64) {
     if spent >= ENTRIES_PER_REQUEST { h.gate.with { mut g => g.requests.charge(client, spent / ENTRIES_PER_REQUEST) } }
 }
 
+/// Why nothing is looked up for a client now, if so. `id` is how it calls its question.
+fn Session.asking_problem(s: Session, w: Worker, h: Hall, id: [u8], now: u64) -> Option<str> {
+    if chars_in(id) == 0 || chars_in(id) > MAX_SUB_ID { return .Some("invalid: a subscription's name has 1 to $MAX_SUB_ID characters") }
+    if s.reading_problem(w) is .Some(why) { return .Some(why) }
+    if s.is_member(w.standing.members) { return .None }
+    let allowed = h.gate.with { mut g => g.requests.allows(s.client, now) }
+    if allowed { .None } else { .Some("rate-limited: slow down, please") }
+}
+
 /// Answers a REQ or COUNT, whose name is `id`. The filters start at `at`.
 fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) {
     // A name that is used again is a new subscription.
     if !counts { s.unsubscribe(id.view_of(), h.inboxes[w.server]) }
-    if chars_in(id.view_of()) == 0 || chars_in(id.view_of()) > MAX_SUB_ID {
-        push_closed(mut out, id.view_of(), "invalid: a subscription's name has 1 to $MAX_SUB_ID characters")
-        return
-    }
-    if s.reading_problem(w) is .Some(why) {
+    if s.asking_problem(w, h, id.view_of(), now) is .Some(why) {
+        // First, so that a client that logs in right away knows what for.
         if why.starts_with("auth-required:") { s.push_challenge(mut out) }
         push_closed(mut out, id.view_of(), why)
         return
     }
     let guest = !s.is_member(w.standing.members)
-    if guest {
-        let allowed = h.gate.with { mut g => g.requests.allows(s.client, now) }
-        if !allowed {
-            push_closed(mut out, id.view_of(), "rate-limited: slow down, please")
-            return
-        }
-    }
     let from = at
     let filters = try { take_filters(raw, mut from, w.keys, if guest { GUEST_FILTERS } else { MAX_FILTERS })? } catch {
         Bad { why } => {
@@ -417,7 +424,7 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
         for i in 0..filters.len() {
             if !filters[i].names_sealed() { continue }
             s.push_challenge(mut out)
-            push_closed(mut out, id.view_of(), "auth-required: direct messages are only for those they are from or for")
+            push_closed(mut out, id.view_of(), NOT_YOURS)
             return
         }
     }
@@ -476,16 +483,25 @@ fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw:
         }
         let asks = std.bytes.eq(what, b"\"REQ\"")
         let counts = std.bytes.eq(what, b"\"COUNT\"")
-        if !asks && !counts && !std.bytes.eq(what, b"\"CLOSE\"") { fail Bad { why: "unknown kind of message" } }
+        let syncs = std.bytes.eq(what, b"\"NEG-OPEN\"")
+        let goes_on = std.bytes.eq(what, b"\"NEG-MSG\"")
+        let closes = std.bytes.eq(what, b"\"CLOSE\"")
+        if !asks && !counts && !syncs && !goes_on && !closes && !std.bytes.eq(what, b"\"NEG-CLOSE\"") { fail Bad { why: "unknown kind of message" } }
         need_mark(raw, mut at, ',', "the subscription's name is missing")?
         let id = std.bytes.Bytes.new()
         take_string(raw, mut at, mut id)?
-        if !asks && !counts {
+        if closes {
             s.unsubscribe(id.view_of(), h.inboxes[w.server])
+        } else if goes_on {
+            s.go_on_sync(w, h, id.view_of(), raw, at, mut out, now)
+        } else if !asks && !counts && !syncs {
+            s.close_sync(id.view_of())
         } else if s.pending > 0 {
             let copy = std.bytes.Bytes.with_capacity(raw.len)
             copy.push_bytes(raw)
             s.held = .Some(copy)
+        } else if syncs {
+            s.open_sync(w, h, move id, raw, at, mut out, now)
         } else {
             s.take_question(mut w, h, counts, move id, raw, at, mut out, now)
         }

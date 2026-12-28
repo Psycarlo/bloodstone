@@ -34,6 +34,10 @@ pub linear struct Shelf {
 /// Something that makes it impossible to go on without losing events.
 pub struct Halt { why: str }
 
+/// Where a line is.
+@derive(Copy)
+pub struct Line { at: u64, len: u32 }
+
 /// What reading the file came to.
 pub struct Loaded {
     /// The end of the last whole line.
@@ -41,7 +45,7 @@ pub struct Loaded {
     /// What is after that: a line that was being written when the power went.
     torn: u64,
     /// Lines that aren't events, or not the ones they were.
-    damaged: Vec<Found>,
+    damaged: Vec<Line>,
 }
 
 fn events_path(dir: str) -> str { "$dir/events.jsonl" }
@@ -188,7 +192,7 @@ fn check_line(line: [u8], keys: Keys) -> Checked {
 /// Fills an empty book from the file, without changing the file. Checking the lines is most of the
 /// work and takes all threads. The rules then get them one by one, in the order of the file.
 pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let damaged: Vec<Found> = []
+    let damaged: Vec<Line> = []
     let raw = std.bytes.Bytes.with_capacity(BLOCK * 2)
     // Where in the file `raw` starts.
     let base: u64 = 0
@@ -196,12 +200,12 @@ pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std
     while more {
         let known = raw.len()
         more = std.sys.Fs.read_at(file, base + raw.len(), BLOCK, mut raw)? > 0
-        let lines: Vec<Found> = []
+        let lines: Vec<Line> = []
         let from: u64 = 0
         // What was left of the last round has no line break.
         let end = raw.view_of().find_byte(known, raw.len(), '\n')
         while end < raw.len() {
-            lines.push(Found { at: from, len: (end - from).to_u32() })
+            lines.push(Line { at: from, len: (end - from).to_u32() })
             from = end + 1
             end = raw.view_of().find_byte(from, raw.len(), '\n')
         }
@@ -219,7 +223,7 @@ pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std
                 } else if c.marker is .Some(m) {
                     b.replay_marker(file, m)?
                 } else {
-                    damaged.push(Found { at: at, len: lines[n].len })
+                    damaged.push(Line { at: at, len: lines[n].len })
                 }
                 n = n + 1
             }
@@ -250,7 +254,7 @@ fn let_go(move log: std.sync.Shared<Log>) needs { std.sys.Fs } {
 }
 
 /// Copies damaged lines to a file of their own, for someone to look at.
-fn put_aside(dir: str, file: std.os.Fd, damaged: Vec<Found>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn put_aside(dir: str, file: std.os.Fd, damaged: Vec<Line>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let aside = std.sys.Fs.open(damaged_path(dir), .Append)?
     defer { std.sys.Fs.close_quiet(move aside) }
     for i in 0..damaged.len() {
