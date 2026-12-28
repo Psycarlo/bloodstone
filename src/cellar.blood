@@ -99,6 +99,8 @@ pub struct Oddities {
     missing: Vec<Sum>,
     /// Files that the log doesn't know.
     unknown: u64,
+    /// What couldn't be tidied up, and why.
+    stuck: Vec<str>,
 }
 
 fn log_path(dir: str) -> str { "$dir/files.jsonl" }
@@ -115,6 +117,13 @@ fn part_path(dir: str, n: u64) -> str { "$dir/files/$n.part" }
 fn complain(kind: std.sys.IoKind, what: str) -> u32 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bloodstone: $what: ${kind.message()}")
     if kind is .Other { code } && code == std.os.ENOSPC { 507 } else { 500 }
+}
+
+/// Removes a file that has no business being there. If that doesn't work, it's no reason not to start.
+fn sweep(path: str, mut odd: Oddities) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, path: _ } => odd.stuck.push("can't remove $path: ${kind.message()}"),
+    }
 }
 
 fn push_upload(mut out: std.bytes.Bytes, hash: Sum, size: u64, kind: str, owner: [u8; 32], time: u64) {
@@ -199,7 +208,7 @@ fn is_whole(path: str, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.I
 /// Opens the files in `dir`, which must exist and be nobody else's.
 pub fn open_cellar(dir: str) -> (Cellar, Keeper, Oddities) needs { std.sys.Fs } fails { std.sys.IoError } {
     let c = Cellar.new()
-    let odd = Oddities { damaged: 0, missing: [], unknown: 0 }
+    let odd = Oddities { damaged: 0, missing: [], unknown: 0, stuck: [] }
     let root = std.path.OsPath.from_str(dir)
     if !std.sys.Fs.exists(files_dir(dir))? {
         std.sys.Fs.create_dir_mode(files_dir(dir), 448)?
@@ -226,14 +235,14 @@ pub fn open_cellar(dir: str) -> (Cellar, Keeper, Oddities) needs { std.sys.Fs } 
     for entry in std.sys.Fs.list(files_dir(dir))? {
         let path = "${files_dir(dir)}/${entry.name}"
         if entry.name.ends_with(".part") {
-            std.sys.Fs.remove(path)?
+            sweep(path, mut odd)
             continue
         }
         let known = false
         if sum_of(entry.name) is .Some(hash) {
             // Unless a line that nobody can read says that it came back.
             if deleted.contains(hash) && odd.damaged == 0 {
-                std.sys.Fs.remove(path)?
+                sweep(path, mut odd)
                 continue
             }
             known = c.files.contains(hash)
@@ -250,10 +259,18 @@ pub fn open_cellar(dir: str) -> (Cellar, Keeper, Oddities) needs { std.sys.Fs } 
     // A log with more past than present is written anew, unless it is the only trace of something.
     let present: u64 = 0
     c.files.for_each { _hash, f => present = present + f.owners.len() }
-    if odd.damaged == 0 && odd.missing.len() == 0 && lines > present * 2 {
+    if odd.damaged == 0 && odd.missing.len() == 0 && odd.stuck.len() == 0 && lines > present * 2 {
         let fresh = c.lines()
-        std.sys.Fs.write_durable(log_path(dir), fresh.view_of(), .Stable)?
-        size = fresh.len()
+        try {
+            std.sys.Fs.write_durable(log_path(dir), fresh.view_of(), .Stable)?
+            size = fresh.len()
+        } catch {
+            // The old one is as good, just longer. Which of them is there depends on how far it got.
+            std.sys.IoError { kind, path: _ } => {
+                odd.stuck.push("can't shorten ${log_path(dir)}: ${kind.message()}")
+                if std.bytes.eq(std.sys.Fs.read(log_path(dir))?.view_of(), fresh.view_of()) { size = fresh.len() }
+            }
+        }
     }
     let file = std.sys.Fs.open(log_path(dir), .ReadWriteCreate)?
     errdefer { std.sys.Fs.close_quiet(move file) }

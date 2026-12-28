@@ -35,6 +35,7 @@ fn report_files(dir: str, odd: Oddities) needs { std.sys.Stdio } {
     if odd.damaged > 0 { std.sys.Stdio.eprintln("${counted(odd.damaged, "damaged line")} in ${log_path(dir)}") }
     for hash in odd.missing { std.sys.Stdio.eprintln("a file is missing or cut short: ${file_path(dir, hash)}") }
     if odd.unknown > 0 { std.sys.Stdio.eprintln("${counted(odd.unknown, "file")} in ${files_dir(dir)} that nobody uploaded") }
+    for what in odd.stuck { std.sys.Stdio.eprintln(what) }
 }
 
 /// Ends the program. Threads can't be stopped from the outside.

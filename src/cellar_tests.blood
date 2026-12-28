@@ -276,6 +276,59 @@ test "the log doesn't grow forever" {
     }
 }
 
+/// A log with much more past than present, and a deleted file that is still there.
+fn make_a_mess() needs { std.sim.Disk, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sys.Fs.make_dir_all("/d")?
+    let round: Vec<Deed> = [.Bring { all: [(1, "one"), (2, "one"), (2, "two"), (1, "three")] }, .Discard { who: 1, text: "one" }, .Discard { who: 1, text: "three" }]
+    let done: u64 = 0
+    make_moves([round[i % 3].clone() for i in 0..12], mut done)?
+    std.sys.Fs.write(file_path("/d", sum_for("three")), b"three")?
+}
+
+fn bring_four(move c: Cellar, move k: Keeper) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let state = std.sync.Mutex.new(move c)
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    defer { Keeper.close(move k) }
+    carry_in(mut k, state, [(3, "four")])?
+}
+
+test "a start without tidying up" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null } {
+        make_a_mess()?
+        let size = std.sys.Fs.stat("/d/files.jsonl")?.len
+        // The log can't be written anew on a full disk.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: size + 200 })
+        let (c, k, odd) = open_cellar("/d")?
+        k.close()
+        assert claims_of(c) == ["one 2", "two 2"] && odd.stuck.len() == 1 && odd.stuck[0].starts_with("can't shorten")
+        assert std.sys.Fs.stat("/d/files.jsonl")?.len == size
+        // Whatever goes wrong, and wherever, nothing is lost and the log can go on.
+        for way in 0u64..2 {
+            let stuck: u64 = 0
+            for at in 1u64..200 {
+                make_a_mess()?
+                let faults = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+                if way == 0 { faults.eio_at = at } else { faults.meta_eio_at = at }
+                std.sim.Disk.faults(faults)
+                let (c, k, odd) = try { open_cellar("/d")? } catch {
+                    _ => {
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                        open_cellar("/d")?
+                    }
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if odd.stuck.len() > 0 { stuck = stuck + 1 }
+                assert bring_four(move c, move k)? == [.New]
+                let (claims, odd) = look_below()?
+                assert claims == ["four 3", "one 2", "two 2"] && odd.damaged == 0 && odd.stuck.len() == 0 && odd.unknown == 0
+            }
+            assert stuck > 2
+        }
+    }
+}
+
 test "lines of the log" (seed: u64) {
     let out = std.bytes.Bytes.new()
     push_upload(mut out, sum_for("x"), 7, "text/\"plain\"\\", [3; 32], 99)
