@@ -19,6 +19,7 @@ Package {
             "getpeername",
             "setsockopt",
             "umask",
+            "statvfs",
         ]
         macos: Link {
             libs: ["secp256k1"]

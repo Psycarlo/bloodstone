@@ -56,7 +56,7 @@ pub struct Standing {
     blocked: Set<u64>,
 }
 
-/// Wakes a server thread that waits for its connections.
+/// Wakes a server thread that waits for its connections. The porter has the number after theirs.
 linear struct Ear { server: u64, waker: std.sys.Waker }
 
 /// How often clients may do things.
@@ -96,6 +96,8 @@ pub struct Hall {
     ears: std.sync.Mutex<Vec<Ear>>,
     /// What each server thread has counted, as of a second ago at most.
     tallies: std.sync.Mutex<Vec<Tally>>,
+    /// One if members can keep files here, or else none.
+    files: Vec<Files>,
 }
 
 /// For a relay with the settings `c`. `listed` are the members in them.
@@ -115,11 +117,12 @@ pub fn Hall.new(move shelf: Shelf, move writer: Writer, move gate: Gate, c: Conf
         inboxes: move inboxes,
         ears: std.sync.Mutex.new([]),
         tallies: std.sync.Mutex.new([Tally.new() for _i in 0..c.threads]),
+        files: [],
     }
 }
 
 pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
-    let Hall { shelf, writer, gate, owner: _, policy, used, waits: _, tasks, waiting, inboxes, ears, tallies } = move h
+    let Hall { shelf, writer, gate, owner: _, policy, used, waits: _, tasks, waiting, inboxes, ears, tallies, files } = move h
     Shelf.close(std.sync.Mutex.into_inner(move shelf))
     Writer.close(std.sync.Mutex.into_inner(move writer))
     let _ = std.sync.Mutex.into_inner(move gate)
@@ -133,6 +136,7 @@ pub fn Hall.close(move h: Hall) needs { std.sys.Fs } {
         let Ear { server: _, waker } = move ear
         std.sys.Waker.release(move waker)
     }
+    for f in move files { Files.close(move f) }
 }
 
 /// Has `server` look into its inbox.

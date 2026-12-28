@@ -28,6 +28,12 @@ fn report_loaded(dir: str, loaded: Loaded) needs { std.sys.Stdio } {
     if loaded.damaged.len() > 0 { std.sys.Stdio.eprintln("${loaded.damaged.len()} damaged lines were moved to ${damaged_path(dir)}") }
 }
 
+fn report_files(dir: str, odd: Oddities) needs { std.sys.Stdio } {
+    if odd.damaged > 0 { std.sys.Stdio.eprintln("${counted(odd.damaged, "damaged line")} in ${log_path(dir)}") }
+    for hash in odd.missing { std.sys.Stdio.eprintln("a file is missing or cut short: ${file_path(dir, hash)}") }
+    if odd.unknown > 0 { std.sys.Stdio.eprintln("${counted(odd.unknown, "file")} in ${files_dir(dir)} that nobody uploaded") }
+}
+
 /// Ends the program. Threads can't be stopped from the outside.
 fn quit(why: str) needs { std.sys.Stdio, std.sys.Process } {
     std.sys.Stdio.eprintln("bloodstone: $why")
@@ -91,6 +97,10 @@ fn run_saver(h: Hall) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.
     try { h.writer.with { mut w => run_writer(h, mut w)? } } catch { Halt { why } => quit(why) }
 }
 
+fn run_files(h: Hall, f: Files) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, System } {
+    try { run_porter(h, f)? } catch { std.sys.IoError { kind, path } => quit("${kind.message()} $path") }
+}
+
 fn open_listener(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { Refused } {
     try {
         let l = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 511 })?
@@ -119,8 +129,19 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
     let _ = h.writer.with { mut w => w.enforce(h.shelf, rules)? }
     // The damaged lines are in a file of their own now.
     if loaded.damaged.len() > 0 { h.writer.with { mut w => w.compact(h.shelf)? } }
-    let files = raise_open_files()
-    let most = max_u64((files - min_u64(files, SPARE_FILES)) / c.threads, 16)
+    let descriptors = raise_open_files()
+    let hauls: u64 = 0
+    if c.blossom {
+        // Each file on its way takes a connection and the file itself, and a quarter is for them.
+        hauls = max_u64(descriptors / 8, 16)
+        // Clients can hang up while a file is sent to them.
+        std.sys.Process.ignore_sigpipe()
+        let (cellar, keeper, odd) = open_cellar(c.dir)?
+        report_files(c.dir, odd)
+        h.files.push(Files.new(move cellar, move keeper, c, hauls))
+    }
+    let spare = SPARE_FILES + 2 * hauls
+    let most = max_u64((descriptors - min_u64(descriptors, spare)) / c.threads, 16)
     let listener = open_listener(c.listen)?
     let events = h.shelf.with { s => s.book.live }
     std.sys.Stdio.eprintln("${counted(events, "event")}, ${counted(h.standing().members.keys.len(), "member")}, listening on ${c.listen.text()} for ${c.url}. ${c.access()}")
@@ -128,6 +149,10 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         all.push(fork { run_saver(h) })
         for i in 0..c.threads { all.push(fork { run_server(i, listener, most, c, keys, h) }) }
+        if c.blossom {
+            all.push(fork { run_keeper(h, h.files[0]) })
+            all.push(fork { run_files(h, h.files[0]) })
+        }
         if c.reload > 0 && look is .Some(_) { all.push(fork { watch_members(c, h, look) }) }
         for t in move all { std.tasks.Task.join_ok(move t) }
     }

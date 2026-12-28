@@ -65,9 +65,11 @@ struct Conn {
     drained: bool,
     /// The client sends nothing more.
     ended: bool,
-    /// The writer has a request of this client, and will answer it.
+    /// The writer or the keeper has a request of this client, and will answer it.
     waiting: bool,
     watch: Watch,
+    /// The connection goes on to the porter with this.
+    parcel: Option<Parcel>,
 }
 
 fn Conn.new(serial: u64, now: u64) -> Conn {
@@ -91,6 +93,7 @@ fn Conn.new(serial: u64, now: u64) -> Conn {
         ended: false,
         waiting: false,
         watch: .Nothing,
+        parcel: .None,
     }
 }
 
@@ -121,10 +124,10 @@ fn close_raw(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-/// Reads once. `Some` with 0 when the client sends nothing more.
-fn read_once(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+/// Reads once, up to `most` bytes. `Some` with 0 when the client sends nothing more.
+fn read_up_to(fd: i32, mut into: std.bytes.Bytes, most: u64) -> Step needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
-    let got: Step = try { .Some(std.sys.Net.recv_upto(f, mut into, READ_BYTES)?) } catch { err => step_of(err) }
+    let got: Step = try { .Some(std.sys.Net.recv_upto(f, mut into, most)?) } catch { err => step_of(err) }
     let _ = std.os.into_raw(move f)
     got
 }
@@ -197,6 +200,25 @@ fn Worker.hand_over(w: Worker, h: Hall, seat: Seat, r: Request, body: [u8]) -> O
     }
 }
 
+/// Deals with a request about files.
+fn Conn.take_file_request(mut c: Conn, seat: Seat, w: Worker, h: Hall, r: Request, spot: Spot) needs { std.sys.Clock, Secp, System } {
+    match w.serve_files(h, h.files[0], seat, r, spot) {
+        .Answer { reply, length } => {
+            c.last = true
+            push_head(mut c.outbox, reply, length)
+            if r.method != "HEAD" { c.outbox.push_str(reply.body) }
+        },
+        .Carry { client, job } => {
+            // The start of an upload may be there already.
+            let to = min_u64(c.inbox.len() - c.taken, r.length) + c.taken
+            let early = std.bytes.Bytes.new()
+            early.push_bytes(c.inbox.view_range(c.taken, to))
+            c.parcel = .Some(Parcel { fd: seat.fd, client: client, early: move early, job: move job })
+        },
+        .Later => c.waiting = true,
+    }
+}
+
 /// Deals with the request. False when it isn't all there.
 fn Conn.take_request(mut c: Conn, seat: Seat, mut w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Random, std.sys.Clock, Secp, System } {
     if c.waiting { return false }
@@ -208,7 +230,10 @@ fn Conn.take_request(mut c: Conn, seat: Seat, mut w: Worker, h: Hall, now: u64) 
         },
         .Whole { request, used } => {
             c.taken = c.taken + used
-            if request.rpc {
+            let spot: Spot = if h.files.len() > 0 && !request.upgrade { spot_of(request.path) } else { .Elsewhere }
+            if spot != .Elsewhere {
+                c.take_file_request(seat, w, h, request, spot)
+            } else if request.rpc {
                 let answer = w.hand_over(h, seat, request, c.inbox.view_range(c.taken - request.length, c.taken))
                 if answer is .Some(r) {
                     c.last = true
@@ -310,6 +335,7 @@ fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool ne
         let did = false
         if !c.last && !over {
             did = if c.web { c.converse(seat, mut w, h, now) } else { c.take_request(seat, mut w, h, now) }
+            if c.parcel is .Some(_) { return true }
             steps = steps + 1
             if did && !c.last && c.outbox.len() < FLUSH { continue }
         }
@@ -343,7 +369,7 @@ fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool ne
 /// connection is over.
 fn Conn.take_turn(mut c: Conn, fd: i32, mut w: Worker, h: Hall, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } {
     if !c.ended && c.inbox.len() < MAX_AHEAD {
-        match read_once(fd, mut c.inbox) {
+        match read_up_to(fd, mut c.inbox, READ_BYTES) {
             .Some(n) => {
                 if n == 0 { c.ended = true }
                 c.asked = 0
@@ -381,22 +407,27 @@ fn Lounge.new(most: u64, most_held: u64) -> Lounge {
     Lounge { conns: Map.new(), again: [], count: 0, held: 0, most_held: most_held, most: most, full: false, spare: std.bytes.Bytes.new() }
 }
 
-/// Has the queue look out for `want`. False when it can't.
-fn Conn.watch_for(mut c: Conn, fd: i32, mut poll: std.sys.Poller, want: Watch) -> bool needs { std.sys.Poll } {
-    if c.watch == want { return true }
+/// Has the queue look out for `want` instead of `old`. False when it can't.
+fn watch_out(mut poll: std.sys.Poller, fd: i32, old: Watch, want: Watch) -> bool needs { std.sys.Poll } {
+    if old == want { return true }
     let token = std.sys.Token { raw: fd.to_u64() }
     let interest = std.sys.Interest.of(if want == .Room { .Writable } else { .Readable })
     try {
         if want == .Nothing {
             std.sys.Poll.deregister(mut poll, fd)?
-        } else if c.watch == .Nothing {
+        } else if old == .Nothing {
             std.sys.Poll.register(mut poll, fd, token, interest)?
         } else {
             std.sys.Poll.modify(mut poll, fd, token, interest)?
         }
-        c.watch = want
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+fn Conn.watch_for(mut c: Conn, fd: i32, mut poll: std.sys.Poller, want: Watch) -> bool needs { std.sys.Poll } {
+    let done = watch_out(mut poll, fd, c.watch, want)
+    if done { c.watch = want }
+    done
 }
 
 fn Lounge.take(mut g: Lounge, fd: i32) -> Option<Conn> {
@@ -431,6 +462,17 @@ fn Lounge.put(mut g: Lounge, mut poll: std.sys.Poller, inbox: std.sync.Mutex<Inb
     }
     g.held = g.held + c.size()
     g.conns.insert(fd, move c)
+}
+
+/// Has a connection take its turn. One that is about the bytes of a file goes on to the porter then.
+fn Lounge.give_turn(mut g: Lounge, mut poll: std.sys.Poller, fd: i32, move c: Conn, mut w: Worker, h: Hall, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } {
+    let open = c.take_turn(fd, mut w, h, now)
+    if move std.mem.replace(mut c.parcel, .None) is .Some(p) {
+        c.watch_for(fd, mut poll, .Nothing)
+        h.hand_on(move p)
+    } else {
+        g.put(mut poll, h.inboxes[w.server], fd, move c, open)
+    }
 }
 
 /// Accepts every waiting connection there is room for.
@@ -647,8 +689,7 @@ fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64
         let .Some(c) = g.take(fd) else { continue }
         c.queued = false
         // The descriptor can be another connection's by now.
-        let open = !c.more || c.take_turn(fd, mut w, h, now)
-        g.put(mut d.poll, h.inboxes[w.server], fd, move c, open)
+        if c.more { g.give_turn(mut d.poll, fd, move c, mut w, h, now) } else { g.put(mut d.poll, h.inboxes[w.server], fd, move c, true) }
     }
     for i in 0..d.ready.len() {
         let token = d.ready[i].token.raw
@@ -663,8 +704,7 @@ fn Lounge.go_round(mut g: Lounge, mut d: Desk, mut w: Worker, h: Hall, wait: u64
                 if c.more { continue }
             }
             let .Some(c) = g.take(fd) else { continue }
-            let open = c.take_turn(fd, mut w, h, now)
-            g.put(mut d.poll, h.inboxes[w.server], fd, move c, open)
+            g.give_turn(mut d.poll, fd, move c, mut w, h, now)
         }
     }
     g.make_room(mut d.poll, h.inboxes[w.server], w.standing.members)

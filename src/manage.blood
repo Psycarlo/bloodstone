@@ -314,6 +314,7 @@ fn carry_out(h: Hall, mut w: Writer, call: Call) -> Reply needs { std.sys.Fs, st
         }
     }
     h.set_rules(rules)
+    if call is .BanKey { key, .. } { h.purge_files(key) }
     let gone: Option<Marker> = match call {
         .BanKey { key, .. } => .Some(.Author { key: key }),
         .BanEvent { id, .. } => .Some(.Event { id: id }),

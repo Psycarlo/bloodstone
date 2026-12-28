@@ -227,7 +227,8 @@ test "the log doesn't grow forever" {
     provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/d")?
         let done: u64 = 0
-        for _ in 0..5 { make_moves([.Bring { all: [(1, "one"), (2, "one"), (2, "two")] }, .Discard { who: 1, text: "one" }], mut done)? }
+        let round: Vec<Deed> = [.Bring { all: [(1, "one"), (2, "one"), (2, "two")] }, .Discard { who: 1, text: "one" }]
+        make_moves([round[i % 2].clone() for i in 0..10], mut done)?
         let size = std.sys.Fs.stat("/d/files.jsonl")?.len
         let (claims, _) = look_below()?
         assert claims == ["one 2", "two 2"]

@@ -1,0 +1,274 @@
+// Files over real connections.
+namespace bloodstone
+
+fn files_config() -> Config needs { Secp, Signing } fails { Bad, NoSecp } {
+    let c = open_config()?
+    c.blossom = true
+    c.max_file = 5000000
+    c.max_files = 8000000
+    c.dir = "/d"
+    c
+}
+
+/// The header with a token for a file, or for any that `tags` allows.
+fn pass_for(by: u8, verb: str, tags: str) -> str needs { std.sys.Clock, Secp, Signing } fails { Bad, NoSecp } {
+    let now = seconds_now()
+    let e = signed_by(by, FILE_TOKEN, now, "[[\"t\",\"$verb\"],[\"expiration\",\"${now + 60}\"]$tags]", "")?
+    "Authorization: Nostr ${std.enc.base64_str(e.line.view_of(), .UrlNoPad)}\r\n"
+}
+
+fn pass_to(by: u8, verb: str, hash: Sum) -> str needs { std.sys.Clock, Secp, Signing } fails { Bad, NoSecp } { pass_for(by, verb, ",[\"x\",\"${hash.text()}\"]")? }
+
+fn put_text(path: str, headers: str, body: str) -> str { "PUT $path HTTP/1.1\r\nHost: a\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body" }
+
+/// The status, the reason if there is one, and the body.
+fn gist(answer: str) -> str {
+    let raw = std.bytes.of_str(answer)
+    let end = find_bytes(raw.view_of(), b"\r\n\r\n", 0) ?? return "cut off: $answer"
+    let head = answer[0..end].clone()
+    let why = ""
+    for line in head.split("\r\n") { if line.starts_with("x-reason: ") { why = " (${line[10..line.len()]})".clone() } }
+    if why != "" { return "${answer[9..12]}$why" }
+    "${answer[9..12]} ${answer[end + 4..answer.len()]}"
+}
+
+fn House.uploads(mut x: House, by: u8, text: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, Signing, System } fails { std.sys.IoError, Halt, Bad, NoSecp } {
+    gist(x.ask(put_text("/upload", pass_to(by, "upload", sum_for(text))?, text))?)[0..3].clone()
+}
+
+/// Nothing is under way anymore, and nothing is left of what was.
+fn House.is_tidy(mut x: House) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError, Halt } {
+    for _i in 0..5 { x.round()? }
+    let none = x.h.files[0].traffic.with { t => t.running == 0 && t.clients.len() == 0 }
+    let still = x.h.files[0].cellar.with { c => c.coming == 0 }
+    let parts: u64 = 0
+    for e in std.sys.Fs.list("/d/files")? { if e.name.ends_with(".part") { parts = parts + 1 } }
+    none && still && parts == 0
+}
+
+test "files over connections" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let text = "a stone with red spots"
+        let hash = sum_for(text)
+        let path = "/${hash.text()}"
+        assert gist(x.ask("GET $path HTTP/1.1\r\n\r\n")?) == "404 (there is no such file)"
+        let first = gist(x.ask(put_text("/upload", pass_to(MEMBER, "upload", hash)?, text))?)
+        assert first.starts_with("201 {\"url\":\"https://relay.example.com$path.txt\",\"sha256\":\"${hash.text()}\",\"size\":22,\"type\":\"text/plain\"")
+        assert x.uploads(MEMBER, text)? == "200"
+        assert gist(x.ask("GET $path HTTP/1.1\r\n\r\n")?) == "200 $text"
+        assert gist(x.ask("GET $path.txt HTTP/1.1\r\nRange: bytes=2-6\r\n\r\n")?) == "206 stone"
+        assert gist(x.ask("HEAD $path HTTP/1.1\r\n\r\n")?) == "200 "
+        assert gist(x.ask("GET $path HTTP/1.1\r\nIf-None-Match: \"${hash.text()}\"\r\n\r\n")?) == "304 "
+        assert gist(x.ask("GET $path HTTP/1.1\r\nRange: bytes=22-\r\n\r\n")?) == "416 (The file ends before that)"
+        assert gist(x.ask("OPTIONS /upload HTTP/1.1\r\n\r\n")?) == "204 "
+        assert gist(x.ask("POST $path HTTP/1.1\r\nContent-Length: 0\r\n\r\n")?).starts_with("405 ")
+        assert gist(x.ask("DELETE $path HTTP/1.1\r\n\r\n")?).starts_with("401 ")
+        assert gist(x.ask("DELETE $path HTTP/1.1\r\n${pass_to(MEMBER, "delete", sum_for("b"))?}\r\n")?) == "401 (the token is for another file)"
+        assert gist(x.ask("DELETE $path HTTP/1.1\r\n${pass_to(9, "delete", hash)?}\r\n")?) == "403 (somebody else uploaded this)"
+        assert x.uploads(OWNER, text)? == "200"
+        assert gist(x.ask("DELETE $path HTTP/1.1\r\n${pass_to(MEMBER, "delete", hash)?}\r\n")?).starts_with("200 deleted for you")
+        assert gist(x.ask("GET $path HTTP/1.1\r\n\r\n")?) == "200 $text"
+        assert gist(x.ask("DELETE $path HTTP/1.1\r\n${pass_to(OWNER, "delete", hash)?}\r\n")?) == "200 deleted\n"
+        assert gist(x.ask("GET $path HTTP/1.1\r\n\r\n")?) == "404 (there is no such file)"
+        assert gist(x.ask("DELETE $path HTTP/1.1\r\n${pass_to(OWNER, "delete", hash)?}\r\n")?) == "404 (there is no such file)"
+        // The relay is still one.
+        assert gist(x.ask("GET /health HTTP/1.1\r\n\r\n")?) == "200 ok\n"
+        assert x.is_tidy()?
+    }
+}
+
+test "uploads that aren't welcome" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let hash = sum_for("one")
+        let good = pass_to(MEMBER, "upload", hash)?
+        assert gist(x.ask(put_text("/upload", "", "one"))?).starts_with("401 ")
+        assert gist(x.ask(put_text("/upload", pass_to(9, "upload", hash)?, "one"))?) == "403 (only members may upload here)"
+        assert gist(x.ask(put_text("/upload", good, "two"))?) == "401 (the token is for another file)"
+        assert gist(x.ask(put_text("/upload", "${good}X-SHA-256: ${hash.text()}\r\n", "two"))?) == "409 (these bytes have another hash)"
+        assert gist(x.ask(put_text("/${hash.text()}", good, "two"))?) == "409 (these bytes have another hash)"
+        assert gist(x.ask("PUT /upload HTTP/1.1\r\n$good\r\n")?).starts_with("411 ")
+        assert gist(x.ask("PUT /upload HTTP/1.1\r\n${good}Content-Length: 5000001\r\n\r\n")?).starts_with("413 ")
+        let ask = "HEAD /upload HTTP/1.1\r\n${good}X-SHA-256: ${hash.text()}\r\nX-Content-Type: text/plain\r\nX-Content-Length:"
+        assert gist(x.ask("$ask 3\r\n\r\n")?) == "200 "
+        assert gist(x.ask("$ask 5000001\r\n\r\n")?).starts_with("413 ")
+        // Room for one and a half of these.
+        let big = "x".repeat(5000000)
+        let other = "y".repeat(5000000)
+        assert x.uploads(MEMBER, big)? == "201"
+        assert gist(x.ask("$ask 3000001\r\n\r\n")?) == "507 (there is no room left)"
+        assert gist(x.ask("$ask 3000000\r\n\r\n")?).starts_with("200 ")
+        assert gist(x.ask(put_text("/upload", pass_to(MEMBER, "upload", sum_for(other))?, other))?) == "507 (there is no room left)"
+        // The same file again takes no more room.
+        assert x.uploads(MEMBER, big)? == "200"
+        assert x.is_tidy()?
+        assert x.h.files[0].cellar.with { c => c.files.len() == 1 && c.bytes == 5000000 }
+    }
+}
+
+/// Bytes that look random but are always the same.
+fn noise(n: u64, seed: u64) -> std.bytes.Bytes {
+    let state = seed
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    while out.len() < n { out.push_u64_be(roll(mut state, 1 << 60)) }
+    out.truncate(n)
+    out
+}
+
+fn sum_in(body: [u8]) -> Sum {
+    let h = std.crypto.Sha256.new()
+    h.update(body)
+    Sum { bytes: std.crypto.Sha256.finish(mut h) }
+}
+
+/// Everybody has a few turns.
+fn House.rounds(mut x: House, n: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError, Halt } {
+    for _i in 0..n { x.round()? }
+}
+
+/// Begins to bring a file, and sends the first `count` bytes of it.
+fn House.begin(mut x: House, by: u8, body: std.bytes.Bytes, count: u64, headers: str) -> Guest needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, Signing, System } fails { std.sys.IoError, Halt, Bad, NoSecp } {
+    let g = x.guest()?
+    errdefer { Guest.leave(move g) }
+    x.send(mut g, std.bytes.of_str("PUT /upload HTTP/1.1\r\n${pass_to(by, "upload", sum_in(body.view_of()))?}Content-Length: ${body.len()}\r\n$headers\r\n"))?
+    x.send(mut g, body.view_range(0, count))?
+    x.rounds(5)?
+    g
+}
+
+/// The rest of what the guest gets.
+fn House.listen(mut x: House, mut g: Guest) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError, Halt } {
+    for _i in 0..4000 {
+        g.read()
+        if g.over { break }
+        x.round()?
+    }
+    gist(std.text.from_utf8_lossy(g.got.view_of()))
+}
+
+fn all_leave(move all: Vec<std.sync.Mutex<Guest>>) needs { std.sys.Net } {
+    for g in move all { Guest.leave(std.sync.Mutex.into_inner(move g)) }
+}
+
+test "many files in pieces" (seed: u64) {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let state = seed * 104729 + 3
+        let bodies = [noise(roll(mut state, 400000), i) for i in 0..5]
+        let guests: Vec<std.sync.Mutex<Guest>> = []
+        defer { all_leave(move guests) }
+        for i in 0..5 { guests.push(std.sync.Mutex.new(x.begin(MEMBER, bodies[i], 0, "")?)) }
+        let at: Vec<u64> = [0 for _b in 0..5]
+        while true {
+            let left = [i for i in 0..5 if at[i] < bodies[i].len()]
+            if left.len() == 0 { break }
+            let i = left[roll(mut state, left.len())]
+            let to = min_u64(bodies[i].len(), at[i] + 1 + roll(mut state, 60000))
+            guests[i].with { mut g => x.send(mut g, bodies[i].view_range(at[i], to))? }
+            at[i] = to
+            if roll(mut state, 3) == 0 { x.round()? }
+        }
+        for i in 0..5 {
+            let said = guests[i].with { mut g => x.listen(mut g)? }
+            assert said[0..3] == "201"
+        }
+        // Now all of them come back, some of them slowly.
+        let readers: Vec<std.sync.Mutex<Guest>> = []
+        defer { all_leave(move readers) }
+        for i in 0..5 {
+            readers.push(std.sync.Mutex.new(x.guest()?))
+            let request = "GET /${sum_in(bodies[i].view_of()).text()} HTTP/1.1\r\n\r\n"
+            readers[i].with { mut g => x.send(mut g, std.bytes.of_str(request))? }
+        }
+        let open: u64 = 5
+        for _i in 0..20000 {
+            if open == 0 { break }
+            x.round()?
+            let i = roll(mut state, 5)
+            readers[i].with { mut g =>
+                if !g.over {
+                    g.read()
+                    if g.over { open = open - 1 }
+                }
+            }
+        }
+        assert open == 0
+        for i in 0..5 {
+            let same = readers[i].with { mut g =>
+                let end = find_bytes(g.got.view_of(), b"\r\n\r\n", 0) ?? 0
+                std.bytes.eq(g.got.view_range(end + 4, g.got.len()), bodies[i].view_of())
+            }
+            assert same
+        }
+        all_leave(std.mem.replace(mut readers, []))
+        all_leave(std.mem.replace(mut guests, []))
+        assert x.is_tidy()?
+    }
+}
+
+/// Begins to bring a file or to get one, does nothing for so long, and leaves. Gives whether the
+/// server had waited until then.
+fn House.is_left(mut x: House, body: std.bytes.Bytes, brings: bool, seconds: i64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio, std.sys.Random, Secp, Signing, System } fails { std.sys.IoError, Halt, Bad, NoSecp } {
+    let g = if brings { x.begin(MEMBER, body, 1000000, "")? } else { x.guest()? }
+    defer { Guest.leave(move g) }
+    if !brings { x.send(mut g, std.bytes.of_str("GET /${sum_in(body.view_of()).text()} HTTP/1.1\r\n\r\n"))? }
+    x.rounds(20)?
+    x.wait(seconds)?
+    !x.is_tidy()?
+}
+
+test "clients that leave or wait too long" {
+    provide { Street, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        let body = noise(3000000, 7)
+        assert x.is_left(body, true, 59)?
+        assert x.is_tidy()?
+        assert !x.is_left(body, true, 62)?
+        // One that wants to hear first that it may.
+        let polite = x.begin(MEMBER, body, 0, "Expect: 100-continue\r\n")?
+        defer { Guest.leave(move polite) }
+        polite.read()
+        assert std.text.from_utf8_lossy(polite.got.view_of()) == "HTTP/1.1 100 Continue\r\n\r\n"
+        polite.got.clear()
+        x.send(mut polite, body.view_of())?
+        assert x.listen(mut polite)?.starts_with("201 ")
+        let rude = x.begin(9, body, 0, "Expect: 100-continue\r\n")?
+        defer { Guest.leave(move rude) }
+        assert x.listen(mut rude)? == "403 (only members may upload here)"
+        // Nobody has to hang up.
+        x.wait(6)?
+        assert x.is_tidy()?
+        // The file doesn't fit into the buffers of the system.
+        assert x.is_left(body, false, 59)?
+        assert x.is_tidy()?
+        assert !x.is_left(body, false, 62)?
+    }
+}
+
+test "files of those who are banned" {
+    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let x = House.open(files_config()?, 100, MAX_HELD)?
+        defer { House.close(move x) }
+        assert x.uploads(MEMBER, "one")? == "201"
+        assert x.uploads(MEMBER, "two")? == "201"
+        assert x.uploads(OWNER, "two")? == "200"
+        let body = noise(100000, 1)
+        let g = x.begin(MEMBER, body, 5000, "")?
+        defer { Guest.leave(move g) }
+        let call: Call = .BanKey { key: key_of(MEMBER)?, reason: "" }
+        let _ = x.h.writer.with { mut w => carry_out(x.h, mut w, call)? }
+        x.rounds(5)?
+        assert gist(x.ask("GET /${sum_for("one").text()} HTTP/1.1\r\n\r\n")?).starts_with("404 ")
+        assert gist(x.ask("GET /${sum_for("two").text()} HTTP/1.1\r\n\r\n")?) == "200 two"
+        // What was on its way comes too late.
+        x.send(mut g, body.view_range(5000, 100000))?
+        assert x.listen(mut g)? == "403 (only members may upload here)"
+        assert x.uploads(MEMBER, "three")? == "403"
+        assert x.h.files[0].cellar.with { c => c.files.len() == 1 && c.bytes == 3 }
+    }
+}

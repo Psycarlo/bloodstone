@@ -10,7 +10,7 @@ const ANY_TYPE: str = "application/octet-stream"
 const MAX_TYPE: u64 = 128
 
 /// What a path stands for.
-@derive(Copy)
+@derive(Copy, Eq)
 enum Spot { Upload, File { hash: Sum }, Elsewhere }
 
 /// A file has the same address with any ending, or none.
@@ -289,7 +289,15 @@ fn serving_of(r: Request, hash: Sum, size: u64, kind: str) -> Serving {
 }
 
 /// A file that somebody may bring, as far as one can tell before it is there.
-struct Offer { key: [u8; 32], hashes: Vec<Sum>, size: u64, kind: str }
+struct Offer {
+    key: [u8; 32],
+    /// What its hash may be.
+    hashes: Vec<Sum>,
+    /// The request names the hash, not just the token.
+    named: bool,
+    size: u64,
+    kind: str,
+}
 
 /// Whether an upload is welcome, or a question about one. Fails with the answer if it isn't.
 fn offer_of(r: Request, p: Spot, c: Config, members: Members, now: u64, secp: SecpContext) -> Offer needs { Secp } fails { Reply } {
@@ -312,5 +320,5 @@ fn offer_of(r: Request, p: Spot, c: Config, members: Members, now: u64, secp: Se
     }
     if pass.hashes.len() == 0 { fail p.answer(401, "the token doesn't say for which file it is") }
     if size > c.max_file { fail p.answer(413, "files here have up to ${c.max_file} bytes") }
-    Offer { key: pass.key, hashes: move pass.hashes, size: size, kind: clean_type(if asks { r.about.x_content_type } else { r.about.kind }) }
+    Offer { key: pass.key, hashes: move pass.hashes, named: said is .Some(_), size: size, kind: clean_type(if asks { r.about.x_content_type } else { r.about.kind }) }
 }

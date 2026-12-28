@@ -1,0 +1,392 @@
+// The porter: a thread that carries the bytes of files between the disk and the clients, a little
+// for each in turn. So the server threads, which decide what may go where, never wait for a file.
+namespace bloodstone
+
+/// How much of an upload is read at once.
+const ARMFUL: u64 = 262144
+
+/// How much is carried for one client before others get their turn.
+const ROUND: u64 = 1048576
+
+/// How long a client may take until some of the bytes have moved, in seconds.
+const STALL_TIME: u64 = 60
+
+enum Job {
+    /// An upload. The room for it is set aside. `eager` clients want to hear that it is welcome
+    /// before they send it.
+    Take { offer: Offer, spot: Spot, eager: bool }
+    /// A download: `head`, and then a part of the file.
+    Give { hash: Sum, size: u64, head: std.bytes.Bytes, from: u64, to: u64 }
+}
+
+/// A connection for the porter, with what the client has sent of its file so far.
+struct Parcel { fd: i32, client: u64, early: std.bytes.Bytes, job: Job }
+
+/// Passes a connection on to the porter.
+fn Hall.hand_on(h: Hall, move p: Parcel) {
+    h.files[0].post.with { mut post => post.parcels.push(move p) }
+    h.wake_porter()
+}
+
+@derive(Copy, Eq)
+enum Stage {
+    /// Bytes come in, up to `to`.
+    Taking
+    /// The keeper has the file, and says what comes next.
+    Keeping
+    /// `out` goes to the client, and then the file, up to `to`.
+    Giving
+    /// Everything is said, and what still comes in is thrown away.
+    Parting
+}
+
+/// A file on its way.
+struct Haul {
+    /// Tells it from others that had the same descriptor.
+    serial: u64,
+    client: u64,
+    stage: Stage,
+    watch: Watch,
+    /// When something moved the last time.
+    since: u64,
+    out: std.bytes.Bytes,
+    sent: u64,
+    /// An open file, or -1.
+    file: i32,
+    at: u64,
+    to: u64,
+    /// Only for uploads.
+    offer: Option<Offer>,
+    spot: Spot,
+    hasher: std.crypto.Sha256,
+}
+
+/// What comes of a haul's turn.
+@derive(Copy, Eq)
+enum Next { Wait { want: Watch }, Over }
+
+linear struct Porter {
+    poll: std.sys.Poller,
+    ready: Vec<std.sys.PollEvent>,
+    hauls: Map<i32, Haul>,
+    /// How many there were so far.
+    count: u64,
+    /// What is read goes through here.
+    arms: std.bytes.Bytes,
+    swept: u64,
+    /// What is new since the others heard of it.
+    news: Traffic,
+}
+
+fn Porter.open(h: Hall) -> Porter needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: EAR })?
+    h.ears.with { mut all => all.push(Ear { server: h.inboxes.len(), waker: move waker }) }
+    Porter {
+        poll: move poll,
+        ready: Vec.with_capacity(std.sys.POLL_BATCH),
+        hauls: Map.new(),
+        count: 0,
+        arms: std.bytes.Bytes.with_capacity(ARMFUL),
+        swept: std.sys.Clock.now(),
+        news: Traffic.new(),
+    }
+}
+
+fn Porter.close(move p: Porter, f: Files) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    for fd in p.hauls.keys() {
+        if p.hauls.remove(fd) is .Some(x) { p.finish(f, fd, move x) }
+    }
+    for parcel in (f.post.with { mut post => std.mem.replace(mut post.parcels, []) }) { close_raw(parcel.fd) }
+    let Porter { poll, ready: _, hauls: _, count: _, arms: _, swept: _, news: _ } = move p
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+fn Haul.close_file(mut x: Haul) needs { std.sys.Fs } {
+    if x.file < 0 { return }
+    std.sys.Fs.close_quiet(std.os.from_raw(x.file))
+    x.file = -1
+}
+
+/// Has the client hear this, and nothing after it.
+fn Haul.say(mut x: Haul, r: Reply) {
+    x.out.clear()
+    x.sent = 0
+    push_reply(mut x.out, r, false)
+    x.at = 0
+    x.to = 0
+    x.stage = .Giving
+}
+
+/// The upload comes to nothing.
+fn Haul.drop_upload(mut x: Haul, f: Files) needs { std.sys.Fs } {
+    x.close_file()
+    if x.offer is .Some(_) { f.give_up(part_path(f.dir, x.serial), x.to) }
+    x.offer = .None
+}
+
+/// The end of a haul and of its connection.
+fn Porter.finish(mut p: Porter, f: Files, fd: i32, move x: Haul) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    watch_out(mut p.poll, fd, x.watch, .Nothing)
+    x.drop_upload(f)
+    close_raw(fd)
+    f.release(x.client)
+}
+
+fn Porter.begin(mut p: Porter, f: Files, move parcel: Parcel, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let Parcel { fd, client, early, job } = move parcel
+    p.count = p.count + 1
+    let x = Haul {
+        serial: p.count,
+        client: client,
+        stage: .Giving,
+        watch: .Nothing,
+        since: now,
+        out: std.bytes.Bytes.new(),
+        sent: 0,
+        file: -1,
+        at: 0,
+        to: 0,
+        offer: .None,
+        spot: .Upload,
+        hasher: std.crypto.Sha256.new(),
+    }
+    match move job {
+        .Give { hash, size, head, from, to } => {
+            x.spot = .File { hash: hash }
+            try {
+                let file = std.sys.Fs.open(file_path(f.dir, hash), .Read)?
+                x.file = std.os.into_raw(move file)
+                x.out = move head
+                x.at = from
+                x.to = to
+                p.news.downloads = p.news.downloads + 1
+            } catch {
+                // Deleted just now.
+                std.sys.IoError { kind: .NotFound, path: _ } => x.say(x.spot.answer(404, "there is no such file")),
+                std.sys.IoError { kind, path: _ } => x.say(failure(complain(kind, "can't open a file"))),
+            }
+        },
+        .Take { offer, spot, eager } => {
+            x.spot = spot
+            x.stage = .Taking
+            x.to = offer.size
+            x.offer = .Some(move offer)
+            if eager && early.len() == 0 { x.out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+            try {
+                let file = std.sys.Fs.open(part_path(f.dir, x.serial), .CreateNew)?
+                x.file = std.os.into_raw(move file)
+            } catch {
+                std.sys.IoError { kind, path: _ } => {
+                    let reply = failure(complain(kind, "can't start an upload"))
+                    x.drop_upload(f)
+                    x.say(reply)
+                }
+            }
+            if x.stage == .Taking && early.len() > 0 { x.store(f, early.view_of()) }
+        },
+    }
+    p.go_on(f, fd, move x, now)
+}
+
+/// Keeps some more bytes of an upload.
+fn Haul.store(mut x: Haul, f: Files, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    x.hasher.update(bytes)
+    let file = std.os.from_raw(x.file)
+    let at = x.at
+    let failed: Option<Reply> = try {
+        write_whole(file, at, bytes)?
+        .None
+    } catch { std.sys.IoError { kind, path: _ } => .Some(failure(complain(kind, "can't save an upload"))) }
+    let _ = std.os.into_raw(move file)
+    x.at = at + bytes.len
+    if failed is .Some(r) {
+        x.drop_upload(f)
+        x.say(r)
+    }
+}
+
+/// All bytes of an upload are there. If they are the right ones, the keeper gets them.
+fn Haul.hand_in(mut x: Haul, f: Files, fd: i32) needs { std.sys.Fs, std.sys.Clock } {
+    let hash = Sum { bytes: std.crypto.Sha256.finish(mut x.hasher) }
+    let .Some(o) = std.mem.replace(mut x.offer, .None) else { return }
+    if !o.hashes.contains(hash) {
+        x.close_file()
+        f.give_up(part_path(f.dir, x.serial), o.size)
+        x.say(if o.named { x.spot.answer(409, "these bytes have another hash") } else { x.spot.answer(401, "the token is for another file") })
+        return
+    }
+    x.close_file()
+    let part = part_path(f.dir, x.serial)
+    let size = o.size
+    let arrival = Arrival { part: part.clone(), hash: hash, size: size, kind: o.kind.clone(), owner: o.key, time: seconds_now() }
+    if f.send(.Keep { arrival: move arrival, haul: x.serial, fd: fd }) {
+        x.stage = .Keeping
+    } else {
+        f.give_up(part, size)
+        x.say(x.spot.answer(503, "the relay is stopping"))
+    }
+}
+
+/// Writes what is left of `out`.
+fn Haul.write_out(mut x: Haul, fd: i32) -> Step needs { std.sys.Net } {
+    if x.out.len() == 0 { return .Some { n: 0 } }
+    let s = std.os.from_raw(fd)
+    let done: Step = loop {
+        if x.sent == x.out.len() { break .Some { n: x.sent } }
+        let put: Step = try { .Some(std.sys.Net.send_from(s, x.out, x.sent)?) } catch { err => step_of(err) }
+        if put is .Some { n } { x.sent = x.sent + n } else { break put }
+    }
+    let _ = std.os.into_raw(move s)
+    if done is .Some { .. } {
+        x.out = std.bytes.Bytes.new()
+        x.sent = 0
+    }
+    done
+}
+
+fn Haul.send_some(x: Haul, fd: i32) -> Step needs { std.sys.Fs, std.sys.Net } {
+    let s = std.os.from_raw(fd)
+    let file = std.os.from_raw(x.file)
+    let sent: Step = try { .Some(std.sys.Net.sendfile(s, file, x.at, min_u64(x.to - x.at, ROUND))?) } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move file)
+    let _ = std.os.into_raw(move s)
+    sent
+}
+
+/// Moves what can be moved now, up to a limit.
+fn Porter.carry(mut p: Porter, f: Files, fd: i32, mut x: Haul, now: u64) -> Next needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let moved: u64 = 0
+    while true {
+        if x.stage == .Keeping { return .Wait { want: .Nothing } }
+        let before = x.sent
+        match x.write_out(fd) {
+            .Some { n } => if n > before { x.since = now },
+            .Later => {
+                if x.sent > before { x.since = now }
+                return .Wait { want: .Room }
+            },
+            .Failed => return .Over,
+        }
+        let want: Watch = if x.stage == .Giving { .Room } else { .Input }
+        if x.stage == .Taking && x.at == x.to {
+            x.hand_in(f, fd)
+            continue
+        }
+        if x.stage == .Giving && x.at == x.to {
+            x.close_file()
+            let s = std.os.from_raw(fd)
+            std.sys.Net.shutdown_write(s) ?? ()
+            let _ = std.os.into_raw(move s)
+            x.stage = .Parting
+            x.since = now
+            continue
+        }
+        if moved >= ROUND { return .Wait { want: want } }
+        let step: Step = if x.stage == .Giving {
+            x.send_some(fd)
+        } else {
+            p.arms.clear()
+            // What comes after an upload isn't part of it.
+            read_up_to(fd, mut p.arms, if x.stage == .Taking { min_u64(x.to - x.at, ARMFUL) } else { ARMFUL })
+        }
+        let .Some { n } = step else { return if step is .Later { .Wait { want: want } } else { .Over } }
+        // The client is gone, or the file got shorter.
+        if n == 0 { return .Over }
+        moved = moved + n
+        match x.stage {
+            .Giving => {
+                x.at = x.at + n
+                x.since = now
+                p.news.given = p.news.given + n
+            },
+            .Taking => {
+                x.since = now
+                p.news.taken = p.news.taken + n
+                x.store(f, p.arms.view_of())
+            },
+            _ => (),
+        }
+    }
+    .Over
+}
+
+/// Gives a haul its turn, and then a place to wait until the next one.
+fn Porter.go_on(mut p: Porter, f: Files, fd: i32, move x: Haul, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if p.carry(f, fd, mut x, now) is .Wait { want } {
+        if watch_out(mut p.poll, fd, x.watch, want) {
+            x.watch = want
+            p.hauls.insert(fd, move x)
+            return
+        }
+    }
+    p.finish(f, fd, move x)
+}
+
+/// Looks at what the others have left.
+fn Porter.read_post(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let (parcels, receipts) = f.post.with { mut post => (std.mem.replace(mut post.parcels, []), std.mem.replace(mut post.receipts, [])) }
+    for v in receipts {
+        let .Some(x) = p.hauls.remove(v.fd) else { continue }
+        // The descriptor can be another connection's by now.
+        if x.serial == v.haul {
+            if v.reply.status < 300 { p.news.uploads = p.news.uploads + 1 }
+            x.since = now
+            x.say(v.reply)
+        }
+        p.go_on(f, v.fd, move x, now)
+    }
+    for parcel in move parcels { p.begin(f, move parcel, now) }
+}
+
+/// Gives up on clients that don't move, and tells the others what was carried.
+fn Porter.sweep(mut p: Porter, f: Files, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let due: Vec<i32> = []
+    p.hauls.for_each { fd, x =>
+        let most = if x.stage == .Parting { GOODBYE_TIME } else { STALL_TIME }
+        if x.stage != .Keeping && now > x.since + most * NS { due.push(fd) }
+    }
+    for fd in due {
+        if p.hauls.remove(fd) is .Some(x) { p.finish(f, fd, move x) }
+    }
+    f.traffic.with { mut t =>
+        t.uploads = t.uploads + p.news.uploads
+        t.downloads = t.downloads + p.news.downloads
+        t.taken = t.taken + p.news.taken
+        t.given = t.given + p.news.given
+    }
+    p.news = Traffic.new()
+}
+
+/// Waits until there is something to do, for up to `wait` nanoseconds, and does it.
+fn Porter.go_round(mut p: Porter, f: Files, wait: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    p.ready.clear()
+    try { std.sys.Poll.wait(mut p.poll, mut p.ready, .Some(wait))? } catch {
+        err => {
+            if step_of(err) is .Failed { fail err }
+            0u64
+        },
+    }
+    let now = std.sys.Clock.now()
+    for i in 0..p.ready.len() {
+        let token = p.ready[i].token.raw
+        if token == EAR {
+            p.read_post(f, now)
+        } else if p.hauls.remove(token.to_i32()) is .Some(x) {
+            p.go_on(f, token.to_i32(), move x, now)
+        }
+    }
+    if now <= p.swept + NS { return }
+    p.swept = now
+    // The first time round, there may be something from before the ear was there.
+    p.read_post(f, now)
+    p.sweep(f, now)
+}
+
+/// Carries files until waiting fails.
+pub fn run_porter(h: Hall, f: Files) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Porter.open(h)?
+    defer { Porter.close(move p, f) }
+    while true { p.go_round(f, NS)? }
+}

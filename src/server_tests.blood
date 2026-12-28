@@ -1,11 +1,20 @@
-// The server over real connections. Nothing runs at the same time: the server thread, the writer
-// and the clients take turns.
+// The server over real connections. Nothing runs at the same time: the server thread, the writer,
+// the porter, the keeper and the clients take turns.
 namespace bloodstone
 
 /// Real connections, and files in memory.
 layer Street = { std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Stdio.Null, std.sys.Random.Live, Secp, Signing, System }
 
-linear struct House { w: Worker, h: Hall, desk: Desk, lounge: Lounge, listener: i32, port: u16 }
+linear struct House {
+    w: Worker,
+    h: Hall,
+    desk: Desk,
+    lounge: Lounge,
+    listener: i32,
+    port: u16,
+    /// One if members can keep files here.
+    porters: Vec<std.sync.Mutex<Porter>>,
+}
 
 fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, Secp, Signing } fails { std.sys.IoError, NoSecp, Refused } {
     let members = Members.of([key_of(OWNER)?, key_of(MEMBER)?])
@@ -19,6 +28,13 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
     let (shelf, writer, _) = open_shelf("/d", test_keys())?
     let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), c, members, Rules.new())
     errdefer { Hall.close(move h) }
+    let porters: Vec<std.sync.Mutex<Porter>> = []
+    errdefer { for p in move porters { Porter.close(std.sync.Mutex.into_inner(move p), h.files[0]) } }
+    if c.blossom {
+        let (cellar, keeper, _) = open_cellar("/d")?
+        h.files.push(Files.new(move cellar, move keeper, c, 100))
+        porters.push(std.sync.Mutex.new(Porter.open(h)?))
+    }
     let desk = Desk.open(listener, 0, h)?
     House {
         w: Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new() },
@@ -27,11 +43,13 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
         lounge: Lounge.new(most, most_held),
         listener: listener,
         port: port,
+        porters: move porters,
     }
 }
 
 fn House.close(move x: House) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, Secp } {
-    let House { w, h, desk, lounge, listener, port: _ } = move x
+    let House { w, h, desk, lounge, listener, port: _, porters } = move x
+    for p in move porters { Porter.close(std.sync.Mutex.into_inner(move p), h.files[0]) }
     for fd in lounge.conns.keys_view() { close_raw(fd) }
     Desk.close(move desk)
     Worker.close(move w)
@@ -43,6 +61,10 @@ fn House.close(move x: House) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, Sec
 fn House.round(mut x: House) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, Secp, System } fails { std.sys.IoError, Halt } {
     x.lounge.go_round(mut x.desk, mut x.w, x.h, 500000)?
     let _ = x.h.writer.with { mut w => take_tasks(x.h, mut w, 0)? }
+    for i in 0..x.porters.len() {
+        x.porters[i].with { mut p => p.go_round(x.h.files[0], 0)? }
+        x.h.files[0].keeper.with { mut k => take_errands(x.h, x.h.files[0], mut k, 0) }
+    }
 }
 
 /// Lets some time pass, for clients as well.

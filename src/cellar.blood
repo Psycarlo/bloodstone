@@ -288,7 +288,8 @@ pub fn Keeper.keep(mut k: Keeper, state: std.sync.Mutex<Cellar>, all: Vec<Arriva
             }
         }
         if outcome != .New { std.sys.Fs.remove(a.part) ?? () }
-        if !(outcome is .Failed { .. }) { push_upload(mut lines, a.hash, a.size, a.kind, a.owner, a.time) }
+        let noted = state.with { c => match c.files.get_view(a.hash) { .Some(f) => f.owners.contains(a.owner), .None => false } }
+        if !noted && !(outcome is .Failed { .. }) { push_upload(mut lines, a.hash, a.size, a.kind, a.owner, a.time) }
         outcomes.push(outcome)
     }
     try {
