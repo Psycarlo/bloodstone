@@ -24,8 +24,8 @@ CREATE TABLE events1(slot INTEGER PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE words(k INTEGER PRIMARY KEY, slots BLOB NOT NULL);
 CREATE TABLE fresh(slot INTEGER PRIMARY KEY, added INTEGER NOT NULL, words BLOB NOT NULL)"
 
-/// The rows of `about`: the layout and the keys, the mark, and what follows when the file that is
-/// being written anew takes the place of the old one: the next mark, and entries that go then.
+/// The rows of `about`: the layout and the keys, the mark, and the next one, for when the file that is
+/// being written anew takes the place of the old one.
 const ORIGIN: i64 = 0
 const NOW: i64 = 1
 const NEXT: i64 = 2
@@ -394,17 +394,10 @@ fn Catalog.cut_log(mut a: Catalog) -> bool needs { std.sys.Fs } fails { bsqlite.
     }
 }
 
-/// The next mark and what goes with it, if the file was being written anew.
-fn Catalog.next(mut a: Catalog) -> Option<(Mark, Vec<Filed>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// The next mark, if the file was being written anew.
+fn Catalog.next(mut a: Catalog) -> Option<Mark> needs { std.sys.Fs } fails { bsqlite.Error } {
     let raw = a.bytes_at(ABOUT, [.Int(NEXT)])? ?? return .None
-    if raw.len() < MARK_SIZE { fail .Corrupt }
-    let drops: Vec<Filed> = []
-    let at = MARK_SIZE
-    while at < raw.len() {
-        drops.push(filed_from(raw[at..min_u64(at + FILED_SIZE, raw.len())])?)
-        at = at + FILED_SIZE
-    }
-    .Some((mark_from(raw[0..MARK_SIZE])?, move drops))
+    .Some(mark_from(raw.view_of())?)
 }
 
 /// The event in a slot, unless it is gone.
@@ -494,22 +487,21 @@ fn Mark.fits(m: Mark, file: std.os.Fd, size: u64, keys: Keys) -> bool needs { st
 fn Catalog.find_mark(mut a: Catalog, file: std.os.Fd) -> Option<Mark> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let size = std.sys.Fs.size(file)?
     let now = a.mark()?
-    let .Some((next, drops)) = a.next()? else { return if now.fits(file, size, a.keys)? { .Some(now) } else { .None } }
+    let .Some(next) = a.next()? else { return if now.fits(file, size, a.keys)? { .Some(now) } else { .None } }
     if now.fits(file, size, a.keys)? {
         a.clear_side(1 - now.side)?
         return .Some(now)
     }
     if !next.fits(file, size, a.keys)? { return .None }
-    a.prepare_switch(next, drops)?
+    a.prepare_switch(next)?
     a.run("COMMIT")?
     a.clear_side(1 - next.side)?
     .Some(next)
 }
 
 /// Makes the next mark the current one, except for the `COMMIT`.
-fn Catalog.prepare_switch(mut a: Catalog, next: Mark, drops: Vec<Filed>) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn Catalog.prepare_switch(mut a: Catalog, next: Mark) needs { std.sys.Fs } fails { bsqlite.Error } {
     a.run("BEGIN IMMEDIATE")?
-    for e in drops { a.change(DROP_ENTRY, [.Text(e.bytes())])? }
     a.set_mark(next)?
     a.run("DELETE FROM about WHERE n = $NEXT")?
 }
