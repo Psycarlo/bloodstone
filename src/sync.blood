@@ -319,7 +319,7 @@ fn Session.has_old_sync(s: Session, now: u64) -> bool {
 }
 
 /// Begins a sync, whose name is `id`. The filter starts at `at`, and the first message follows.
-fn Session.open_sync(mut s: Session, mut w: Worker, h: Hall, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+fn Session.open_sync(mut s: Session, mut w: Worker, h: Hall, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // A name that is used again is a new sync.
     s.close_sync(id.view_of())
     if s.asking_problem(w, h, id.view_of(), now) is .Some(why) {
@@ -357,7 +357,7 @@ fn Session.open_sync(mut s: Session, mut w: Worker, h: Hall, move id: std.bytes.
         for i in 0..s.syncs.len() { used = used + s.syncs[i].items.len() }
         // Somebody who is no longer a member can have more open than strangers may.
         let left = if used < room { room - used } else { 0 }
-        let effort = w.effort(if guest { GUEST_EFFORT } else { MAX_NUMBER })
+        let effort = w.effort(guest)
         let .Some(items) = w.items(h, f, sight, min_u64(f.limit ?? MAX_NUMBER, left + 1), mut effort) else {
             push_sync_error(mut out, id.view_of(), UNREADABLE, .None)
             return

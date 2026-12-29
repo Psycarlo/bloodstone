@@ -26,14 +26,22 @@ fn Marks.set(mut m: Marks, slot: u32) {
 }
 
 /// How much work a question is, counted in entries of the index, and how much it may be.
-pub struct Effort { spent: u64, most: u64 }
+pub struct Effort {
+    spent: u64,
+    most: u64,
+    /// When it has to be over in any case: reading from a drive can take much longer than usual.
+    until: u64,
+}
 
-pub fn Effort.new(most: u64) -> Effort { Effort { spent: 0, most: most } }
+pub fn Effort.new(most: u64) -> Effort { Effort { spent: 0, most: most, until: std.u64.MAX } }
 
 fn Effort.add(mut e: Effort, n: u64) { e.spent = e.spent + n }
 
 /// Whether the search was given up, so that what it found is of no use.
 pub fn Effort.is_over(e: Effort) -> bool { e.spent > e.most }
+
+/// Has a look at the clock.
+fn Effort.check(mut e: Effort) needs { std.sys.Clock } { if std.sys.Clock.now() > e.until && !e.is_over() { e.spent = e.most + 1 } }
 
 /// How much more there can be.
 fn Effort.left(e: Effort) -> u64 { if e.is_over() { 0 } else { e.most - e.spent } }

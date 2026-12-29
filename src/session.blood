@@ -303,7 +303,10 @@ fn Session.event_problem(s: Session, mut w: Worker, h: Hall, e: Event, now: u64)
     let others = false
     if e.kind == DELETION {
         let told = s.told(w)
-        let named = w.named(h, e) ?? return .Some(UNREADABLE)
+        let effort = w.effort(!member)
+        let named = w.named(h, e, mut effort) ?? return .Some(UNREADABLE)
+        if !member { h.charge(s.client, effort.spent) }
+        if effort.is_over() { return .Some(TOO_MUCH) }
         let (mine, theirs) = whose(named, e, w.keys, told)
         // Whoever wrote something here may take it back, member or not.
         if mine && !theirs { return .None }
@@ -411,7 +414,7 @@ fn Session.asking_problem(s: Session, w: Worker, h: Hall, id: [u8], now: u64) ->
 }
 
 /// Answers a REQ or COUNT, whose name is `id`. The filters start at `at`.
-fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
+fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // A name that is used again is a new subscription.
     if !counts { s.unsubscribe(id.view_of(), h.inboxes[w.server]) }
     if s.asking_problem(w, h, id.view_of(), now) is .Some(why) {
@@ -445,7 +448,7 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
             return
         }
     }
-    let effort = w.effort(if guest { GUEST_EFFORT } else { MAX_NUMBER })
+    let effort = w.effort(guest)
     if counts {
         let .Some(n) = w.count(h, filters, sight, mut effort) else {
             push_closed(mut out, id.view_of(), UNREADABLE)

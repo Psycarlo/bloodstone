@@ -13,7 +13,7 @@ fn Answer.lines(mut a: Answer, pins: Pins) -> Vec<str> needs { std.sys.Fs } fail
 }
 
 /// Asks both indexes for the same things, at random.
-fn compare(memory: std.sync.Mutex<Shelf>, disk: std.sync.Mutex<Shelf>, all: Vec<Event>, times: u64, mut state: u64) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, Bad } {
+fn compare(memory: std.sync.Mutex<Shelf>, disk: std.sync.Mutex<Shelf>, all: Vec<Event>, times: u64, mut state: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, Bad } {
     let here = Pins.new()
     defer { here.close() }
     let there = Pins.new()
@@ -52,7 +52,7 @@ fn is_same(a: Saved, b: Saved) -> bool {
 
 /// Everything at random, with both indexes at the same time.
 test "the disk finds what memory finds" (seed: u64) {
-    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/m")?
         std.sys.Fs.make_dir_all("/d")?
         let state = seed * 7919 + 1
@@ -211,32 +211,32 @@ priv fn harm_each(first: u64, step: u64, harm: |u64| -> Harm) -> u64 needs { std
 }
 
 test "a write that fails loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Write { at: at } }? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Write { at: at } }? > 50 }
 }
 
 test "half a write loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Short { at: at } }? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Short { at: at } }? > 50 }
 }
 
 // There are many more of these.
 test "a read that fails loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(1, 3) { at => Harm.Read { at: at } }? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 3) { at => Harm.Read { at: at } }? > 50 }
 }
 
 test "another read that fails loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(2, 3) { at => Harm.Read { at: at } }? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(2, 3) { at => Harm.Read { at: at } }? > 50 }
 }
 
 test "a third read that fails loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(3, 3) { at => Harm.Read { at: at } }? > 50 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(3, 3) { at => Harm.Read { at: at } }? > 50 }
 }
 
 test "a file that can't be looked at loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Look { at: at } }? > 10 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Look { at: at } }? > 10 }
 }
 
 test "a disk that is full for a while loses nothing" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Room { left: at * 4000 } }? > 20 }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Room { left: at * 4000 } }? > 20 }
 }
 
 /// Saves events, and gives the names of all that are there then.
@@ -253,7 +253,7 @@ priv fn save_all_of(dir: str, keys: Keys, filed: bool, all: Vec<Event>, compacts
 }
 
 test "an index that doesn't fit the file is built anew" {
-    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let all = story()?
         let want = model(all, all.len(), false)?
@@ -302,7 +302,7 @@ priv fn notices(want: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fa
 }
 
 test "a damaged index is noticed" {
-    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let all: Vec<Event> = []
         let r: u64 = 3
@@ -336,7 +336,7 @@ test "a damaged index is noticed" {
 }
 
 test "a file that is read in parts" (seed: u64) {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let r = seed * 7919 + 1
         std.sys.Fs.make_dir_all("/d")?
         {
@@ -373,7 +373,7 @@ test "a file that is read in parts" (seed: u64) {
 }
 
 test "long lists are read in parts" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let (shelf, writer, _) = open_store("/d", test_keys(), true)?
         defer { shelf.close() }
@@ -398,7 +398,7 @@ test "long lists are read in parts" {
 }
 
 /// Asks for all notes again and again until `done`. Gives how often, and how often that went wrong.
-fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> (u64, u64) needs { std.sys.Fs } {
+fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs } {
     let times: u64 = 0
     let wrong: u64 = 0
     try {
@@ -422,7 +422,7 @@ fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> (u64
 }
 
 test "others ask while the index changes" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let (shelf, writer, _) = open_store("/d", test_keys(), true)?
         let state = std.sync.Mutex.new(move shelf)
@@ -482,7 +482,7 @@ fn ask_once(state: std.sync.Mutex<Shelf>, steps: std.sync.Mutex<u64>) needs { st
 }
 
 test "the log of the database begins anew when nobody is reading" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let (shelf, writer, _) = open_store("/d", test_keys(), true)?
         let state = std.sync.Mutex.new(move shelf)
@@ -535,7 +535,7 @@ test "changes grow as far as the log allows" {
 }
 
 test "words are brought to their place in time" {
-    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let (shelf, writer, _) = open_store("/d", test_keys(), true)?
         let state = std.sync.Mutex.new(move shelf)
@@ -556,7 +556,7 @@ test "words are brought to their place in time" {
 }
 
 test "a filter gets so many events at most" {
-    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
         let (shelf, writer, _) = open_store("/d", test_keys(), true)?
         let state = std.sync.Mutex.new(move shelf)
@@ -583,5 +583,34 @@ test "a filter gets so many events at most" {
             let found = c.query(m, pins, filters_of(text)?, .All, mut little)?
             assert little.is_over() && found.len() < 1000
         }
+    }
+}
+
+test "a question takes as long as its events are" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..20 { let _ = writer.save(state, made(1, 1, i, "[[\"t\",\"a\"],[\"r\",\"b\"]]", "x".repeat(20000))?)? }
+        writer.settle(state)?
+        let pins = Pins.new()
+        defer { pins.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let m = c.begin(state, mut pins)?
+        defer { c.end() }
+        // With two tags, the lines have to be read.
+        let filters = filters_of("{\"#t\":[\"a\"],\"#r\":[\"b\"]}")?
+        let work = Effort.new(MAX_NUMBER)
+        assert c.query(m, pins, filters, .All, mut work)?.len() == 20
+        assert work.spent > 20 * 20000 / BYTES && work.spent < 2 * 20 * 20000 / BYTES
+        // When the time is up, that's it.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        let late = Effort { until: std.sys.Clock.now() - 1, ..Effort.new(MAX_NUMBER) }
+        assert c.query(m, pins, filters, .All, mut late)?.len() == 0 && late.is_over()
+        let words = Effort { until: std.sys.Clock.now() - 1, ..Effort.new(MAX_NUMBER) }
+        assert c.count(m, pins, filters_of("{\"kinds\":[1],\"search\":\"xx\"}")?, .All, mut words)? == 0 && words.is_over()
     }
 }
