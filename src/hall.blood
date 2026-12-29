@@ -393,18 +393,24 @@ pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std
     let tidied = Tidied { at: looked, failed: false }
     // The index isn't looked after before this time.
     let rested = looked
-    while take_tasks(h, mut w, looked + NS - now)? {
+    // Whether there are more expired events. They take turns with the tasks.
+    let sweeps = false
+    while take_tasks(h, mut w, if sweeps { 0 } else { looked + NS - now })? {
         now = std.sys.Clock.now()
-        if now < looked + NS { continue }
-        looked = now
-        w.sync()?
-        try { w.sweep(h.shelf, seconds_now())? } catch {
+        let is_time = now >= looked + NS
+        if !is_time && !sweeps { continue }
+        if is_time {
+            looked = now
+            w.sync()?
+        }
+        sweeps = try { w.sweep_some(h.shelf, seconds_now())? > 0 } catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("can't look for expired events: ${kind.message()} ($path)")
-                0u64
+                false
             },
             _ => ?,
         }
+        if !is_time { continue }
         tidy(h, mut w, mut tidied, now)?
         if now < rested { continue }
         rested = try {

@@ -429,25 +429,29 @@ fn Clerk.remove(mut k: Clerk, file: std.os.Fd, m: Marker, at: u64) -> u64 needs 
     }
 }
 
-/// Hides the events that expired by `now`, and gives how many. Nothing else may be waiting.
+/// Hides events that expired by `now`, as many as go at once, and gives how many. Nothing else may be
+/// waiting.
 fn Clerk.sweep(mut k: Clerk, file: std.os.Fd, now: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let n: u64 = 0
     let (from, to) = bounds_of(k.book.keys.expiry(), 0, now)
-    loop {
-        // Those before are gone by then.
-        let some = k.catalog.list(from, to, REMOVED)?
-        if some.len() == 0 { return n }
+    while !k.has_enough() {
+        let some = k.catalog.next_page(mut from, to, REMOVED)?
         for e in some {
+            if k.has_enough() { break }
+            n = n + 1
             let .Some(slot) = k.catalog.event(k.mark.side, e.slot)? else {
                 k.drops.push(e)
                 continue
             }
             k.take_out(Held { number: e.slot, filed: true, slot: slot }, read_filed(file, slot)?, true)
-            n = n + 1
         }
+        if some.len() < REMOVED { break }
+    }
+    if n > 0 {
         k.settle(file, k.settled)?
         k.tend()?
     }
+    n
 }
 
 /// Settles the lines up to `covered`, with `some` that are damaged, which `damaged` gets then. False if

@@ -487,6 +487,16 @@ pub fn Writer.sync(mut w: Writer) needs { std.sys.Fs } fails { Halt } {
 
 /// Hides the events that expired by `now`, and gives how many.
 pub fn Writer.sweep(mut w: Writer, state: std.sync.Mutex<Shelf>, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let n: u64 = 0
+    loop {
+        let some = w.sweep_some(state, now)?
+        if some == 0 { return n }
+        n = n + some
+    }
+}
+
+/// Hides as many of them as doesn't take long, and gives how many. When there are none, that was all.
+pub fn Writer.sweep_some(mut w: Writer, state: std.sync.Mutex<Shelf>, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
     if w.clerk.len() > 0 { return w.sweep_filed(state, now)? }
     let n: u64 = 0
     loop {

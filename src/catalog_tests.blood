@@ -660,3 +660,27 @@ test "a deletion can be too much at once" {
         }
     }
 }
+
+test "many events that expire are hidden bit by bit" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..3000 { let _ = writer.save(state, made(1, 30000, 1, "[[\"d\",\"$i\"],[\"expiration\",\"150\"]]", "")?)? }
+        let _ = writer.save(state, made(1, 1, 1, "[]", "stays")?)?
+        assert writer.sweep_some(state, 149)? == 0
+        let n = writer.sweep_some(state, 150)?
+        assert n >= REMOVED && n < 2000 && writer.names(state)?.len() == 3001 - n
+        writer.audit(state)?
+        assert n + writer.sweep(state, 150)? == 3000
+        assert writer.names(state)?.len() == 1 && writer.sweep_some(state, 150)? == 0
+        writer.audit(state)?
+        // Their places aren't held any longer than the file has them.
+        writer.compact(state)?
+        writer.audit(state)?
+        assert writer.size == writer.clerk[0].mark.live_bytes
+        assert writer.save(state, made(1, 30000, 0, "[[\"d\",\"7\"]]", "")?)? is .New { .. }
+    }
+}
