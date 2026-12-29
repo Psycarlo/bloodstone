@@ -614,3 +614,49 @@ test "a question takes as long as its events are" {
         assert c.count(m, pins, filters_of("{\"kinds\":[1],\"search\":\"xx\"}")?, .All, mut words)? == 0 && words.is_over()
     }
 }
+
+/// Events with so many tags each, by one author.
+fn crowded(count: u64, tags: u64) -> Vec<Event> fails { Bad } {
+    let all: Vec<Event> = []
+    for i in 0..count { all.push(made(1, 1, 100 + i, "[${joined(["[\"t\",\"$i $n\"]" for n in 0..tags], ",")}]", "")?) }
+    all
+}
+
+test "a deletion can be too much at once" {
+    for filed in [false, true] {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/d")?
+            let all = crowded(24, 10000)?
+            let names = joined(["[\"e\",\"${hex_of(e.id)}\"]" for e in all], ",")
+            let (shelf, writer, _) = open_store("/d", test_keys(), filed)?
+            let state = std.sync.Mutex.new(move shelf)
+            defer { std.sync.Mutex.into_inner(move state).close() }
+            defer { writer.close() }
+            for e in all { let _ = writer.save(state, e)? }
+            let last = made(1, 1, 200, "[]", "last")?
+            let _ = writer.save(state, last)?
+            writer.settle(state)?
+            let size = writer.size
+            let deletion = made(1, 5, 300, "[$names]", "")?
+            if filed {
+                assert writer.save(state, deletion)? == .Excess
+                assert writer.size == size && writer.names(state)?.len() == 25
+                let some = made(1, 5, 300, "[[\"e\",\"${hex_of(all[0].id)}\"],[\"e\",\"${hex_of(all[1].id)}\"]]", "")?
+                assert writer.save(state, some)? is .New { .. }
+                assert writer.names(state)?.len() == 24
+            } else {
+                // When it was saved with the index in memory, one on the disk still gets there.
+                assert writer.save(state, deletion)? is .New { .. }
+                writer.finish(state)?
+                let names = [hex_of(last.id), hex_of(deletion.id)]
+                names.sort_by { a, b => a.cmp(b) }
+                assert look("/d", true)?.0 == names
+                // Two changes for the events and what is left of them, and one where the deletion was cut short.
+                let (shelf, w, _) = open_store("/d", test_keys(), true)?
+                defer { shelf.close() }
+                defer { w.close() }
+                assert w.clerk[0].mark.turn == 3
+            }
+        }
+    }
+}

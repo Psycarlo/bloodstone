@@ -13,8 +13,9 @@ const FEW_PENDING: u64 = 100000
 const MOST_PAGES: u64 = 130000
 
 /// While the relay runs, others wait for each change, so it is over sooner: so many entries take less
-/// than half a second.
+/// than half a second. An event that would drop more than the second number isn't taken at all.
 const ENOUGH_PENDING: u64 = 8192
+const MOST_DROPPED: u64 = 100000
 
 /// How many events may wait with their words in `fresh`, where one with many words counts as more. A
 /// search goes through all of them.
@@ -370,7 +371,17 @@ fn Catalog.put_on_sheets(mut c: Catalog, word: u32, slots: Vec<u32>) needs { std
 /// Does with an event of the file what was done when it came.
 fn Clerk.replay(mut k: Clerk, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let .Keep { gone } = k.kin(e)?.judge(e, k.book.keys) else { return }
-    for g in gone { k.drop(g, read_filed(file, g.slot)?) }
+    // Those that aren't in the catalog yet have other numbers once they are.
+    for g in gone { if !g.filed { k.drop(g, read_filed(file, g.slot)?) } }
+    for g in gone {
+        if !g.filed { continue }
+        k.drop(g, read_filed(file, g.slot)?)
+        // A deletion can be too much for one change. If it is cut short here, the line is read again.
+        if k.is_full() {
+            k.settle(file, at)?
+            k.tend()?
+        }
+    }
     k.put(e, at, entries, words)
 }
 
@@ -567,10 +578,16 @@ fn Writer.share_size(w: Writer, state: std.sync.Mutex<Shelf>) {
 fn Writer.save_filed(mut w: Writer, e: Event, facts: Facts) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
     let keys = w.clerk[0].book.keys
     let old: Vec<Event> = []
+    let dropped: u64 = 0
     let verdict = try {
         let v = w.clerk[0].kin(e)?.judge(e, keys)
         if v is .Keep { gone } {
-            for g in gone { old.push(with_file(w.log) { file => read_filed(file, g.slot)? }?) }
+            for g in gone {
+                if dropped > MOST_DROPPED { break }
+                let e = with_file(w.log) { file => read_filed(file, g.slot)? }?
+                dropped = dropped + e.count_tags()
+                old.push(move e)
+            }
         }
         v
     } catch {
@@ -588,6 +605,7 @@ fn Writer.save_filed(mut w: Writer, e: Event, facts: Facts) -> Saved needs { std
         .Deleted => return .Deleted,
         .Keep { gone } => gone,
     }
+    if dropped > MOST_DROPPED { return .Excess }
     let at = w.append(e.line.view_of())?
     for i in 0..gone.len() { w.clerk[0].drop(gone[i], old[i]) }
     w.clerk[0].put(e, at, keys.entries_of(e, facts, 0), facts.words)

@@ -231,6 +231,7 @@ fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, rules: R
             } else if problem is .None {
                 match w.save(state, e)? {
                     .New { .. } => sum.new = sum.new + 1,
+                    .Excess => problem = .Some(EXCESS),
                     _ => sum.skipped = sum.skipped + 1,
                 }
                 if w.is_full() { w.tend(state)? }

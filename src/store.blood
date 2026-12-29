@@ -383,6 +383,8 @@ pub enum Saved {
     Known
     Older
     Deleted
+    /// It would delete more than an index on the disk can change at once.
+    Excess
 }
 
 /// The events in some slots, from the file.

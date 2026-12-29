@@ -220,6 +220,8 @@ fn Hall.manage(h: Hall, seat: Seat, move call: Call) -> bool {
     std.sync.Channel.try_send(h.tasks, .Manage { seat: seat, call: move call }) is .Ok(_)
 }
 
+/// Why an event isn't taken that would delete a lot.
+pub const EXCESS: str = "error: this is too much to delete at once, please name fewer events"
 
 /// Saves some events and tells everybody who should know.
 fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
@@ -262,6 +264,10 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
                     .Deleted => {
                         accepted = false
                         message = "blocked: this event has been deleted"
+                    },
+                    .Excess => {
+                        accepted = false
+                        message = EXCESS
                     },
                 }
             } catch {
