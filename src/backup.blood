@@ -79,9 +79,8 @@ fn Catalog.places(mut c: Catalog, m: Mark, now: u64) -> Vec<(u64, u32)> needs { 
 /// `take` gets the lines in pieces.
 fn export_filed(dir: str, now: u64, take: |[u8]| -> () fails E) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, E } {
     if !std.sys.Fs.exists(index_path(dir))? { return .None }
-    let c = Catalog.open(dir, Keys.of_seed([0; 32], false))?
+    let c = Catalog.open(dir)?
     defer { Catalog.close(move c) }
-    c.keys = c.origin()? ?? return .None
     c.run("BEGIN")?
     let m = c.mark()?
     let file = std.sys.Fs.open(events_path(dir), .Read)?

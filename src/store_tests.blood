@@ -39,7 +39,7 @@ fn Catalog.names(mut c: Catalog, m: Mark) -> Vec<str> needs { std.sys.Fs } fails
 fn find_in(state: std.sync.Mutex<Shelf>, filed: bool, mut pins: Pins, filters: Vec<Filter>, sight: Sight) -> (Answer, u64) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     let effort = Effort.new(MAX_NUMBER)
     if !filed { return ask(state, mut pins, filters, sight, mut effort) }
-    let c = Catalog.open("/d", state.with { s => s.book.keys })?
+    let c = Catalog.open("/d")?
     defer { Catalog.close(move c) }
     let m = c.begin(state, mut pins)?
     defer { c.end() }

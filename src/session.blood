@@ -59,7 +59,7 @@ pub fn Worker.open(server: u64, c: Config, h: Hall) -> Worker needs { std.sys.Fs
     let keys = h.shelf.with { s => s.book.keys }
     let w = Worker { server: server, config: c.clone(), keys: keys, standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new(), catalog: [] }
     errdefer { Worker.close(move w) }
-    if c.filed { w.catalog.push(try { Catalog.open(c.dir, keys)? } catch { e => fail index_error(e) }) }
+    if c.filed { w.catalog.push(try { Catalog.open(c.dir)? } catch { e => fail index_error(e) }) }
     w
 }
 
@@ -303,8 +303,8 @@ fn Session.event_problem(s: Session, mut w: Worker, h: Hall, e: Event, now: u64)
     let others = false
     if e.kind == DELETION {
         let told = s.told(w)
-        let kin = w.kin(h, e) ?? return .Some(UNREADABLE)
-        let (mine, theirs) = kin.targets_of(e, w.keys, told)
+        let named = w.named(h, e) ?? return .Some(UNREADABLE)
+        let (mine, theirs) = whose(named, e, w.keys, told)
         // Whoever wrote something here may take it back, member or not.
         if mine && !theirs { return .None }
         others = theirs

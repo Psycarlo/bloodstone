@@ -199,6 +199,9 @@ fn url_setting(text: str) -> str fails { Bad } {
 /// Where the events are kept.
 pub fn dir_setting(file: Map<str, str>) -> str needs { std.sys.Env } { setting(file, "BLOODSTONE_DIR") ?? "data" }
 
+/// Whether clients can search for words.
+pub fn searches_setting(file: Map<str, str>) -> bool needs { std.sys.Env } fails { Bad } { yes_setting(file, "BLOODSTONE_SEARCH", true)? }
+
 /// Whether the index is to be on the disk.
 pub fn filed_setting(file: Map<str, str>) -> bool needs { std.sys.Env } fails { Bad } {
     let text = setting(file, "BLOODSTONE_INDEX") ?? "memory"
@@ -258,7 +261,7 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
         max_file: max_file * 1000000,
         max_files: max_files * 1000000000,
         waits: yes_setting(file, "BLOODSTONE_WAIT_FOR_DISK", false)?,
-        searches: yes_setting(file, "BLOODSTONE_SEARCH", true)?,
+        searches: searches_setting(file)?,
         filed: filed_setting(file)?,
         metrics_token: token,
         ignored: move ignored,

@@ -30,7 +30,8 @@ const ORIGIN: i64 = 0
 const NOW: i64 = 1
 const NEXT: i64 = 2
 
-/// What everyone asks, by number.
+/// What everyone asks, by number. Where there is one for each of the two tables of events, this is the
+/// first, and the side is added to it.
 const ABOUT: u64 = 0
 const LIST: u64 = 1
 const EVENT: u64 = 2
@@ -161,6 +162,9 @@ fn filed_of(e: Entry, slot: u32, id: [u8; 32]) -> Filed { Filed { hi: e.hi, lo: 
 /// The place before all entries of a key that aren't newer than what `back` stands for.
 fn bound_of(key: Key, back: u64) -> Vec<u8> { Filed { hi: key.hi, lo: key.lo, back: back, first: 0, slot: 0 }.bytes() }
 
+/// From where to where the entries of a key are that have times from `since` to `until`.
+fn bounds_of(key: Key, since: u64, until: u64) -> (Vec<u8>, Vec<u8>) { (bound_of(key, back_of(until)), bound_of(key, back_of(since) + 1)) }
+
 /// The place right behind an entry.
 fn Filed.after(f: Filed) -> Vec<u8> {
     let raw = f.bytes()
@@ -244,6 +248,8 @@ fn sheet_key(word: u32, slot: u32) -> i64 {
 /// The slot in such a key.
 fn slot_of_sheet(k: i64) -> u32 { (k & 0xffffffff).to_u32() }
 
+/// Lets go of a statement that is of another connection. That doesn't happen here, where each one is
+/// kept with its own, but the language wants to know what would become of it.
 fn let_statement_go(move st: bsqlite.Statement) {
     let _: () = loop (cur: bsqlite.Statement = move st) {
         match move bsqlite.Statement.release_closed(move cur) {
@@ -280,13 +286,13 @@ fn open_database(path: str, writes: bool) -> bsqlite.Database needs { std.sys.Fs
 }
 
 /// How long to wait for another connection that is in the way.
-const PATIENT: std.time.Duration = std.time.Duration { ns: 10000000000 }
+const LOCK_WAIT: std.time.Duration = std.time.Duration { ns: 10000000000 }
 
 /// Opens a connection.
 fn connect(dir: str, keys: Keys, writes: bool) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
     let a = Catalog { db: open_database(index_path(dir), writes)?, asks: [], keys: keys }
     errdefer { Catalog.close(move a) }
-    a.db.set_busy_timeout(PATIENT)
+    a.db.set_busy_timeout(LOCK_WAIT)
     if writes {
         a.run("PRAGMA journal_mode=WAL")?
         // The lines are what has to be safe. Of the index it is enough that nothing is out of order.
@@ -305,10 +311,11 @@ fn Catalog.prepare(mut a: Catalog, writes: bool) needs { std.sys.Fs } fails { bs
 }
 
 /// Opens the index to ask it something. The writer has to have it open already, or nobody.
-pub fn Catalog.open(dir: str, keys: Keys) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
-    let a = connect(dir, keys, false)?
+pub fn Catalog.open(dir: str) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = connect(dir, Keys.of_seed([0; 32], false), false)?
     errdefer { Catalog.close(move a) }
     a.prepare(false)?
+    a.keys = a.origin()? ?? fail .Unsupported
     a
 }
 
@@ -380,7 +387,7 @@ fn Catalog.mark(mut a: Catalog) -> Mark needs { std.sys.Fs } fails { bsqlite.Err
 fn Catalog.cut_log(mut a: Catalog) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     a.db.set_busy_timeout(std.time.Duration { ns: 0 })
     let cut = try { a.run("PRAGMA wal_checkpoint(TRUNCATE)")? }
-    a.db.set_busy_timeout(PATIENT)
+    a.db.set_busy_timeout(LOCK_WAIT)
     match cut {
         .Ok(_) => true,
         .Err(e) => if e == .Busy { false } else { fail e },
@@ -425,11 +432,25 @@ fn Catalog.each_fresh(mut a: Catalog, take: |[u8], u32, bool| -> () fails E) nee
     }
 }
 
+/// The row of a word that has a slot, if any has it.
+fn Catalog.sheet(mut c: Catalog, word: u32, slot: u32) -> Option<(i64, Vec<u8>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Option<(i64, Vec<u8>)> = .None
+    c.ask_for(SHEET, [.Int(sheet_key(word, 0)), .Int(sheet_key(word, slot))]) { st => found = .Some((int_in(st, 1)?, bytes_in(st, 0)?.to_vec())) }?
+    found
+}
+
 /// Up to `most` entries from one place up to another.
 fn Catalog.list(mut a: Catalog, from: Vec<u8>, to: Vec<u8>, most: u64) -> Vec<Filed> needs { std.sys.Fs } fails { bsqlite.Error } {
     let all: Vec<Filed> = []
     a.ask_for(LIST, [.Text(from.clone()), .Text(to.clone()), .Int(most.to_i64())]) { st => all.push(filed_from(bytes_in(st, 0)?)?) }?
     all
+}
+
+/// The same, and moves `from` behind them. After the last ones, there are none.
+fn Catalog.next_page(mut a: Catalog, mut from: Vec<u8>, to: Vec<u8>, most: u64) -> Vec<Filed> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let some = a.list(from, to, most)?
+    if some.len() > 0 { from = some[some.len() - 1].after() }
+    some
 }
 
 /// How many entries there are from one place up to another, or `most` if there are more.
@@ -441,17 +462,15 @@ fn Catalog.length(mut a: Catalog, from: Vec<u8>, to: Vec<u8>, most: u64) -> u64 
 
 /// The newest event under a key that isn't older than `since`, leaving out those in `gone`.
 fn Catalog.first(mut a: Catalog, side: u64, key: Key, since: u64, gone: Set<u32>) -> Option<Held> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let from = bound_of(key, 0)
-    let to = bound_of(key, back_of(since) + 1)
+    let (from, to) = bounds_of(key, since, MAX_NUMBER)
     let most: u64 = 2
     loop {
-        let some = a.list(from, to, most)?
+        let some = a.next_page(mut from, to, most)?
         for e in some {
             if gone.contains(e.slot) { continue }
             if a.event(side, e.slot)? is .Some(slot) { return .Some(Held { number: e.slot, filed: true, slot: slot }) }
         }
         if some.len() < most { return .None }
-        from = some[some.len() - 1].after()
         most = 256
     }
 }
@@ -481,14 +500,14 @@ fn Catalog.find_mark(mut a: Catalog, file: std.os.Fd) -> Option<Mark> needs { st
         return .Some(now)
     }
     if !next.fits(file, size, a.keys)? { return .None }
-    a.prepare_turn(next, drops)?
+    a.prepare_switch(next, drops)?
     a.run("COMMIT")?
     a.clear_side(1 - next.side)?
     .Some(next)
 }
 
 /// Makes the next mark the current one, except for the `COMMIT`.
-fn Catalog.prepare_turn(mut a: Catalog, next: Mark, drops: Vec<Filed>) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn Catalog.prepare_switch(mut a: Catalog, next: Mark, drops: Vec<Filed>) needs { std.sys.Fs } fails { bsqlite.Error } {
     a.run("BEGIN IMMEDIATE")?
     for e in drops { a.change(DROP_ENTRY, [.Text(e.bytes())])? }
     a.set_mark(next)?

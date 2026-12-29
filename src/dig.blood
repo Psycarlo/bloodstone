@@ -3,7 +3,7 @@
 // as it takes to fill the answer. What the index can't tell cheaply about an event, its line does.
 //
 // Every question is one transaction, and so sees one state of the index. None of them holds a lock
-// that others need.
+// that others need. At the end is how a server thread asks, wherever the index is.
 namespace bloodstone
 
 /// How much effort reading takes, where one is a tenth of a microsecond, or about what an entry of the
@@ -64,18 +64,17 @@ fn Catalog.begin(mut c: Catalog, state: std.sync.Mutex<Shelf>, mut pins: Pins) -
 fn Catalog.end(mut c: Catalog) needs { std.sys.Fs } { let _ = try { c.run("COMMIT")? } }
 
 fn Catalog.track(mut c: Catalog, key: Key, f: Filter, size: u64, mut effort: Effort) -> Track needs { std.sys.Fs } fails { bsqlite.Error } {
-    let t = Track { from: bound_of(key, back_of(f.until)), to: bound_of(key, back_of(f.since) + 1), page: [], at: 0, size: size }
+    let (from, to) = bounds_of(key, f.since, f.until)
+    let t = Track { from: move from, to: move to, page: [], at: 0, size: size }
     c.turn_page(mut t, mut effort)?
     t
 }
 
 /// Reads the next page of a list. It is empty at the end.
 fn Catalog.turn_page(mut c: Catalog, mut t: Track, mut effort: Effort) needs { std.sys.Fs } fails { bsqlite.Error } {
-    t.page = c.list(t.from, t.to, t.size)?
+    t.page = c.next_page(mut t.from, t.to, t.size)?
     t.at = 0
     effort.add(SEEK + STEP * t.page.len())
-    if t.page.len() == 0 { return }
-    t.from = t.page[t.page.len() - 1].after()
     t.size = min_u64(t.size * 4, PAGE)
 }
 
@@ -85,18 +84,6 @@ fn Filed.is_newer(a: Filed, b: Filed) -> bool {
     if a.back != b.back { return a.back < b.back }
     if a.first != b.first { return a.first < b.first }
     a.slot < b.slot
-}
-
-fn sink(mut heap: Vec<Track>, from: u64) {
-    let i = from
-    loop {
-        let child = 2 * i + 1
-        if child >= heap.len() { return }
-        if child + 1 < heap.len() && heap[child + 1].head().is_newer(heap[child].head()) { child = child + 1 }
-        if !heap[child].head().is_newer(heap[i].head()) { return }
-        heap.swap(i, child)
-        i = child
-    }
 }
 
 /// The newest entry of all the lists.
@@ -109,30 +96,15 @@ fn Catalog.pull(mut c: Catalog, mut heap: Vec<Track>, mut effort: Effort) -> Opt
         let last = heap.try_pop() ?? return .Some(e)
         if heap.len() > 0 { heap[0] = move last }
     }
-    if heap.len() > 0 { sink(mut heap, 0) }
+    sift_down(mut heap, 0) { x, y => x.head().is_newer(y.head()) }
     .Some(e)
-}
-
-/// Every way to find the events of a filter, the one that is likely the shortest first.
-fn Catalog.routes(c: Catalog, f: Filter) -> Vec<Route> {
-    let all: Vec<Route> = []
-    if f.ids is .Some(ids) { all.push(Route { driver: .Ids, keys: ids.clone(), count: LONG }) }
-    for i in 0..f.tags.len() { all.push(Route { driver: .Tag { n: i }, keys: f.tags[i].clone(), count: LONG }) }
-    if f.authors is .Some(authors) {
-        if f.kinds is .Some(kinds) && authors.len() * kinds.len() <= MOST_PAIRS {
-            all.push(Route { driver: .Pairs, keys: c.keys.pairs(authors, kinds), count: LONG })
-        } else {
-            all.push(Route { driver: .Authors, keys: authors.clone(), count: LONG })
-        }
-    }
-    if f.kinds is .Some(kinds) { all.push(Route { driver: .Kinds, keys: [c.keys.kind(k) for k in kinds if k < 65536], count: LONG }) }
-    if all.len() == 0 { all.push(Route { driver: .All, keys: [c.keys.all()], count: LONG }) }
-    all
 }
 
 /// The way that is taken: one that is short, or else the first one.
 fn Catalog.route(mut c: Catalog, f: Filter, counted: bool, mut effort: Effort) -> Route needs { std.sys.Fs } fails { bsqlite.Error } {
-    let all = c.routes(f)
+    let all: Vec<Route> = []
+    for (driver, keys) in move f.routes(c.keys) { all.push(Route { driver: driver, keys: move keys, count: LONG }) }
+    if all.len() == 0 { all.push(Route { driver: .All, keys: [c.keys.all()], count: LONG }) }
     let best: u64 = 0
     for k in 1..all.len() + 1 {
         let i = k % all.len()
@@ -142,7 +114,8 @@ fn Catalog.route(mut c: Catalog, f: Filter, counted: bool, mut effort: Effort) -
         for key in all[i].keys {
             // Once it is no better than another one, it doesn't matter by how much.
             if n >= all[best].count || effort.is_over() { break }
-            let some = c.length(bound_of(key, back_of(f.until)), bound_of(key, back_of(f.since) + 1), all[best].count - n)?
+            let (from, to) = bounds_of(key, f.since, f.until)
+            let some = c.length(from, to, all[best].count - n)?
             effort.add(SEEK + TALLY * some)
             n = n + some
         }
@@ -170,11 +143,9 @@ fn Catalog.has_word(mut c: Catalog, mut s: Sheet, slot: u32, mut effort: Effort)
     list_has(s.slots.view_of(), slot)
 }
 
-/// Whether an event has all the words. New ones aren't in the lists of the words yet: `fresh` has
-/// those that do.
-fn Catalog.has_words(mut c: Catalog, m: Mark, slot: u32, mut sheets: Vec<Sheet>, fresh: Vec<u32>, mut effort: Effort) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if slot.to_u64() >= m.merged { return has_word(fresh, slot) }
-    for i in 0..sheets.len() {
+/// Whether an event has the words of all sheets from number `from` on.
+fn Catalog.has_words(mut c: Catalog, slot: u32, mut sheets: Vec<Sheet>, from: u64, mut effort: Effort) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in from..sheets.len() {
         if !c.has_word(mut sheets[i], slot, mut effort)? { return false }
     }
     true
@@ -231,14 +202,7 @@ fn Catalog.slots_with(mut c: Catalog, m: Mark, mut sheets: Vec<Sheet>, mut effor
     let all: Vec<u32> = []
     for slot in first {
         if slot.to_u64() >= m.merged || effort.is_over() { break }
-        let whole = true
-        for i in 1..sheets.len() {
-            if !c.has_word(mut sheets[i], slot, mut effort)? {
-                whole = false
-                break
-            }
-        }
-        if whole { all.push(slot) }
+        if c.has_words(slot, mut sheets, 1, mut effort)? { all.push(slot) }
     }
     all
 }
@@ -275,75 +239,79 @@ fn Catalog.is_match(c: Catalog, m: Mark, pins: Pins, f: Filter, sight: Sight, dr
     sight.includes(facts)
 }
 
+/// The events in some slots, the oldest first.
+fn Catalog.events_in(mut c: Catalog, m: Mark, slots: Vec<u32>, mut effort: Effort) -> Vec<Held> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all: Vec<Held> = []
+    for slot in slots {
+        if effort.is_over() { break }
+        effort.add(PLACE)
+        let s = c.event(m.side, slot)? ?? continue
+        if s.state == .Live { all.push(Held { number: slot, filed: true, slot: s }) }
+    }
+    all.sort_unstable_by { a, b => if a.slot.time != b.slot.time { a.slot.time.cmp(b.slot.time) } else { std.bytes.cmp(b.slot.id[0..32], a.slot.id[0..32]) } }
+    all
+}
+
 /// Appends what the filter asks for, the newest first. Events that `seen` has are left out, and
 /// the others added to it. Gives up when that takes too much effort.
 fn Catalog.gather(mut c: Catalog, m: Mark, pins: Pins, f: Filter, sight: Sight, most: u64, mut seen: Set<u32>, mut found: Vec<Held>, mut effort: Effort) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     if most == 0 { return }
-    let n: u64 = 0
-    let sheets: Vec<Sheet> = []
-    let fresh: Vec<u32> = []
     let route = c.route(f, f.words is .Some(_), mut effort)?
-    if route.count == 0 { return }
+    let driver = route.driver
+    let sheets: Vec<Sheet> = []
+    // The new events that have the words, and those to go through if it is better to begin with the words.
+    let fresh: Vec<u32> = []
+    let picked: Vec<Held> = []
     if f.words is .Some(words) {
         if words.len() == 0 { return }
         fresh = c.fresh_with(m, words, mut effort)?
         let (some, least) = c.sheets(words, mut effort)?
         sheets = move some
-        // If the words are spread evenly, one in `apart` events has them.
-        let apart = m.live / max_u64(least, 1) + 1
-        let length = if route.count < LONG { route.count } else { m.live }
-        let steps = if most < length / apart { most * apart } else { length }
-        if steps >= least {
-            // It is better to begin with the events that have them.
+        if steps_to(most, if route.count < LONG { route.count } else { m.live }, least, m.live) >= least {
             let slots = if least == 0 { [] } else { c.slots_with(m, mut sheets, mut effort)? }
             slots.append_copy(fresh)
-            let picked: Vec<Held> = []
-            for slot in slots {
-                if effort.is_over() { return }
-                effort.add(PLACE)
-                let s = c.event(m.side, slot)? ?? continue
-                if s.state == .Live { picked.push(Held { number: slot, filed: true, slot: s }) }
-            }
-            picked.sort_unstable_by { a, b => if a.slot.time != b.slot.time { b.slot.time.cmp(a.slot.time) } else { std.bytes.cmp(a.slot.id[0..32], b.slot.id[0..32]) } }
-            for h in picked {
-                if effort.is_over() { return }
-                if !c.is_match(m, pins, f, sight, .Words, h.slot, mut effort)? { continue }
-                if seen.insert(h.number) { found.push(h) }
-                n = n + 1
-                if n == most { return }
-            }
-            return
+            picked = c.events_in(m, slots, mut effort)?
+            driver = .Words
         }
     }
-    let heap: Vec<Track> = Vec.with_capacity(route.keys.len())
-    let size = if route.keys.len() == 1 { min_u64(most + 1, PAGE / 4) } else { 8 }
-    for key in route.keys {
-        if effort.is_over() { return }
-        let t = c.track(key, f, size, mut effort)?
-        if t.page.len() > 0 { heap.push(move t) }
+    let heap: Vec<Track> = []
+    if driver != .Words {
+        let size = if route.keys.len() == 1 { min_u64(most + 1, PAGE / 4) } else { 8 }
+        for key in route.keys {
+            if effort.is_over() { return }
+            let t = c.track(key, f, size, mut effort)?
+            if t.page.len() > 0 { heap.push(move t) }
+        }
+        for i in 0..heap.len() / 2 { sift_down(mut heap, heap.len() / 2 - 1 - i) { x, y => x.head().is_newer(y.head()) } }
     }
-    for i in 0..heap.len() / 2 { sink(mut heap, heap.len() / 2 - 1 - i) }
+    let n: u64 = 0
     let last: Option<u32> = .None
     while !effort.is_over() {
-        let e = c.pull(mut heap, mut effort)? ?? break
-        // The same event under two values of a tag.
-        if last == .Some(e.slot) { continue }
-        last = .Some(e.slot)
-        if sheets.len() > 0 && !c.has_words(m, e.slot, mut sheets, fresh, mut effort)? { continue }
-        effort.add(PLACE)
-        let s = c.event(m.side, e.slot)? ?? continue
-        if !c.is_match(m, pins, f, sight, route.driver, s, mut effort)? { continue }
-        if seen.insert(e.slot) { found.push(Held { number: e.slot, filed: true, slot: s }) }
+        let h = picked.try_pop() ?? {
+            let e = c.pull(mut heap, mut effort)? ?? break
+            // The same event under two values of a tag.
+            if last == .Some(e.slot) { continue }
+            last = .Some(e.slot)
+            if sheets.len() > 0 {
+                // The sheets don't have the new ones yet.
+                let has_them = if e.slot.to_u64() >= m.merged { has_word(fresh, e.slot) } else { c.has_words(e.slot, mut sheets, 0, mut effort)? }
+                if !has_them { continue }
+            }
+            effort.add(PLACE)
+            Held { number: e.slot, filed: true, slot: c.event(m.side, e.slot)? ?? continue }
+        }
+        if !c.is_match(m, pins, f, sight, driver, h.slot, mut effort)? { continue }
+        if seen.insert(h.number) { found.push(h) }
         n = n + 1
         if n == most { return }
     }
 }
 
-/// What is stored that has to do with an event.
-fn Catalog.kin(mut c: Catalog, m: Mark, e: Event) -> Kin needs { std.sys.Fs } fails { bsqlite.Error } {
+/// What is stored of what a deletion names.
+fn Catalog.named(mut c: Catalog, m: Mark, e: Event) -> Vec<Named> needs { std.sys.Fs } fails { bsqlite.Error } {
     let none: Set<u32> = Set.new()
     let keys = c.keys
-    kin_of(keys, e) { key, since => c.first(m.side, key, since, none)? }?
+    named_by(keys, e) { key, since => c.first(m.side, key, since, none)? }?
 }
 
 /// The stored events that any of the filters asks for, each one once.
@@ -362,7 +330,8 @@ fn Catalog.count(mut c: Catalog, m: Mark, pins: Pins, filters: Vec<Filter>, sigh
         let route = c.route(f, false, mut effort)?
         // One list, and nothing else to check: only its entries have to be counted.
         if route.keys.len() == 1 && f.is_only(route.driver) {
-            let n = c.length(bound_of(route.keys[0], back_of(f.until)), bound_of(route.keys[0], back_of(f.since) + 1), effort.left() / TALLY + 1)?
+            let (from, to) = bounds_of(route.keys[0], f.since, f.until)
+            let n = c.length(from, to, effort.left() / TALLY + 1)?
             effort.add(SEEK + TALLY * n)
             return n
         }
@@ -459,8 +428,8 @@ fn Worker.items(mut w: Worker, h: Hall, f: Filter, sight: Sight, most: u64, mut 
     }
 }
 
-/// What is stored that has to do with an event.
-fn Worker.kin(mut w: Worker, h: Hall, e: Event) -> Option<Kin> needs { std.sys.Fs, std.sys.Stdio } {
-    if w.catalog.len() == 0 { return .Some(h.shelf.with { s => s.book.kin(e) }) }
-    w.look(h) { mut c, m, _pins => try { .Ok(c.kin(m, e)?) } catch { e => .Err(Trouble.Index { e: e }) } }
+/// What is stored of what a deletion names.
+fn Worker.named(mut w: Worker, h: Hall, e: Event) -> Option<Vec<Named>> needs { std.sys.Fs, std.sys.Stdio } {
+    if w.catalog.len() == 0 { return .Some(h.shelf.with { s => s.book.named(e) }) }
+    w.look(h) { mut c, m, _pins => try { .Ok(c.named(m, e)?) } catch { e => .Err(Trouble.Index { e: e }) } }
 }

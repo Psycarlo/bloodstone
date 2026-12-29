@@ -52,12 +52,13 @@ pub struct Kin {
     deleted: bool,
     /// The version of it that is here.
     held: Option<Held>,
-    /// What it names if it is a deletion, whoever wrote that.
+    /// What it names if it is a deletion that isn't here yet.
     named: Vec<Named>,
 }
 
+/// Something stored that a deletion names, whoever wrote it.
 @derive(Copy)
-struct Named { held: Held, by_address: bool }
+pub struct Named { held: Held, by_address: bool }
 
 /// What is to be done with an event that arrives.
 pub enum Verdict {
@@ -194,7 +195,7 @@ fn kin_of(k: Keys, e: Event, first: |Key, u64| -> Option<Held> fails E) -> Kin f
     kin
 }
 
-/// What the deletion `e` names.
+/// What is stored of what the deletion `e` names.
 fn named_by(k: Keys, e: Event, first: |Key, u64| -> Option<Held> fails E) -> Vec<Named> fails E {
     let all: Vec<Named> = []
     for target in e.targets() {
@@ -208,6 +209,8 @@ fn named_by(k: Keys, e: Event, first: |Key, u64| -> Option<Held> fails E) -> Vec
 }
 
 pub fn Book.kin(b: Book, e: Event) -> Kin { kin_of(b.keys, e) { key, since => b.first(key, since) } }
+
+pub fn Book.named(b: Book, e: Event) -> Vec<Named> { named_by(b.keys, e) { key, since => b.first(key, since) } }
 
 /// Decides about an event, by the rules alone: who may send it is another matter.
 pub fn Kin.judge(k: Kin, e: Event, keys: Keys) -> Verdict {
@@ -234,12 +237,12 @@ pub fn Kin.judge(k: Kin, e: Event, keys: Keys) -> Verdict {
 @derive(Copy, Eq)
 pub enum Told { All, Unsealed, Nothing }
 
-/// Whether a deletion names stored events of its own author, and of others.
-pub fn Kin.targets_of(k: Kin, e: Event, keys: Keys, told: Told) -> (bool, bool) {
+/// Whether what the deletion `e` names is of its own author, and of others.
+pub fn whose(named: Vec<Named>, e: Event, keys: Keys, told: Told) -> (bool, bool) {
     let own = false
     let others = false
     let author = keys.author(e.author).hi
-    for n in k.named {
+    for n in named {
         let old = n.held.slot
         if old.state != .Live || (n.by_address && old.time > e.time) { continue }
         let kind = old.kind.to_u64()

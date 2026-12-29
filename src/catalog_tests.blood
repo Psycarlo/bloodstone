@@ -18,7 +18,7 @@ fn compare(memory: std.sync.Mutex<Shelf>, disk: std.sync.Mutex<Shelf>, all: Vec<
     defer { here.close() }
     let there = Pins.new()
     defer { there.close() }
-    let c = Catalog.open("/d", test_keys())?
+    let c = Catalog.open("/d")?
     defer { Catalog.close(move c) }
     let m = c.begin(disk, mut there)?
     defer { c.end() }
@@ -377,7 +377,7 @@ test "long lists are read in parts" {
         let (shelf, writer, _) = open_store("/d", test_keys(), true)?
         defer { shelf.close() }
         defer { writer.close() }
-        let c = Catalog.open("/d", test_keys())?
+        let c = Catalog.open("/d")?
         defer { Catalog.close(move c) }
         let slots: Vec<u32> = [i.to_u32() * 3 for i in 0..SHEET_ROOM * (SHEETS_AT_ONCE * 2 + 1) + 7]
         writer.clerk[0].begin()?
@@ -400,7 +400,7 @@ test "long lists are read in parts" {
 fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> u64 needs { std.sys.Fs } {
     let wrong: u64 = 0
     try {
-        let c = Catalog.open("/d", test_keys())?
+        let c = Catalog.open("/d")?
         defer { Catalog.close(move c) }
         let pins = Pins.new()
         defer { pins.close() }

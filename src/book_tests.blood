@@ -32,7 +32,7 @@ fn Book.add(mut b: Book, e: Event, at: u64) {
     let _ = b.put(e, at, b.keys.entries_of(e, facts, 0), facts.words)
 }
 
-fn Pile.targets_of(s: Pile, e: Event, told: Told) -> (bool, bool) { s.book.kin(e).targets_of(e, s.book.keys, told) }
+fn Pile.targets_of(s: Pile, e: Event, told: Told) -> (bool, bool) { whose(s.book.named(e), e, s.book.keys, told) }
 
 /// Offers an event and says what came of it.
 fn Pile.offer(mut s: Pile, e: Event) -> str fails { Bad } {

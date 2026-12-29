@@ -1,6 +1,6 @@
 // Keeps the events in one file, `events.jsonl`: a line of JSON for each, in the order they came.
 // The file only grows until it is compacted. Reading it from the start through the same rules
-// gives back the same state, so nothing else is written, and any text tool can read it. When the
+// gives back the same state, so nothing else is needed, and any text tool can read it. When the
 // owner bans something, a line says what is removed at this point.
 //
 // One thread writes. The others look things up in the `Shelf`, under its lock, and then read the
@@ -30,7 +30,7 @@ pub linear struct Shelf {
     log: std.sync.Shared<Log>,
     /// Counts the logs: each compaction starts a new one.
     number: u64,
-    /// How many events were saved since the start.
+    /// How many events were saved since the start. With an index on the disk, its `Mark` counts them.
     saves: u64,
     /// Whether somebody found the index on the disk damaged.
     broken: bool,

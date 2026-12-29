@@ -203,10 +203,12 @@ pub fn main() -> u8 {
                 run(read_config(file)?)?
                 0u8
             } else if command == "export" && args.len() == 2 {
-                export_to(dir_setting(file), args[1], filed_setting(file)?, yes_setting(file, "BLOODSTONE_SEARCH", true)?)?
+                let filed = filed_setting(file)?
+                export_to(dir_setting(file), args[1], filed, filed && searches_setting(file)?)?
                 0
             } else if command == "import" && args.len() == 2 {
-                if import_from(dir_setting(file), args[1], filed_setting(file)?, yes_setting(file, "BLOODSTONE_SEARCH", true)?)? { 0 } else { 1 }
+                let filed = filed_setting(file)?
+                if import_from(dir_setting(file), args[1], filed, filed && searches_setting(file)?)? { 0 } else { 1 }
             } else if command == "import-files" && args.len() == 3 {
                 if import_files_from(dir_setting(file), args[1], args[2])? { 0 } else { 1 }
             } else if command == "version" || command == "--version" {

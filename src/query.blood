@@ -78,26 +78,23 @@ fn Keys.pairs(k: Keys, authors: Vec<Key>, kinds: Vec<u64>) -> Vec<Key> {
     pairs
 }
 
+/// The lists that have every event a filter asks for, whatever its time: any one of these is enough.
+fn Filter.routes(f: Filter, k: Keys) -> Vec<(Driver, Vec<Key>)> {
+    let all: Vec<(Driver, Vec<Key>)> = []
+    if f.ids is .Some(ids) { all.push((.Ids, ids.clone())) }
+    for i in 0..f.tags.len() { all.push((.Tag { n: i }, f.tags[i].clone())) }
+    if f.authors is .Some(authors) {
+        if f.kinds is .Some(kinds) && authors.len() * kinds.len() <= MOST_PAIRS { all.push((.Pairs, k.pairs(authors, kinds))) } else { all.push((.Authors, authors.clone())) }
+    }
+    if f.kinds is .Some(kinds) { all.push((.Kinds, [k.kind(n) for n in kinds if n < 65536])) }
+    all
+}
+
 fn Book.plan(b: Book, f: Filter, mut effort: Effort) -> Plan {
     let all = b.tree.range(b.keys.all(), f.since, f.until)
     let best = Plan { driver: .All, ranges: [], cost: START + b.tree.count(all) }
     if all.from != all.to { best.ranges.push(all) }
-    if f.ids is .Some(ids) { b.consider(mut best, .Ids, ids, f, mut effort) }
-    for i in 0..f.tags.len() { b.consider(mut best, .Tag { n: i }, f.tags[i], f, mut effort) }
-    if f.authors is .Some(authors) {
-        if f.kinds is .Some(kinds) && authors.len() * kinds.len() <= MOST_PAIRS {
-            b.consider(mut best, .Pairs, b.keys.pairs(authors, kinds), f, mut effort)
-        } else {
-            b.consider(mut best, .Authors, authors, f, mut effort)
-        }
-    }
-    if f.kinds is .Some(kinds) {
-        let wanted: Vec<Key> = Vec.with_capacity(kinds.len())
-        for k in 0..kinds.len() {
-            if kinds[k] < 65536 { wanted.push(b.keys.kind(kinds[k])) }
-        }
-        b.consider(mut best, .Kinds, wanted, f, mut effort)
-    }
+    for (driver, wanted) in f.routes(b.keys) { b.consider(mut best, driver, wanted, f, mut effort) }
     best
 }
 
@@ -106,13 +103,14 @@ fn is_newer(a: Walk, b: Walk, slots: Vec<Slot>) -> bool {
     is_first(a.head.slot, b.head.slot, slots)
 }
 
-fn sift_down(mut heap: Vec<Walk>, from: u64, slots: Vec<Slot>) {
+/// Brings what is at `from` to where it belongs, in a heap whose first is before all others.
+fn sift_down<T>(mut heap: Vec<T>, from: u64, is_before: |T, T| -> bool) {
     let i = from
     loop {
         let child = 2 * i + 1
         if child >= heap.len() { return }
-        if child + 1 < heap.len() && is_newer(heap[child + 1], heap[child], slots) { child = child + 1 }
-        if !is_newer(heap[child], heap[i], slots) { return }
+        if child + 1 < heap.len() && is_before(heap[child + 1], heap[child]) { child = child + 1 }
+        if !is_before(heap[child], heap[i]) { return }
         heap.swap(i, child)
         i = child
     }
@@ -128,7 +126,7 @@ fn Book.pull(b: Book, mut heap: Vec<Walk>) -> Option<Entry> {
         let last = heap.try_pop() ?? return .Some(e)
         if heap.len() > 0 { heap[0] = move last }
     }
-    sift_down(mut heap, 0, b.slots)
+    sift_down(mut heap, 0) { x, y => is_newer(x, y, b.slots) }
     .Some(e)
 }
 
@@ -190,6 +188,13 @@ fn Book.has_words(b: Book, slot: u32, words: Vec<u32>, mut effort: Effort) -> bo
     true
 }
 
+/// How many events of a list have to be gone through until `most` turn up that have some words, when
+/// `least` of all the `live` events have them. If they are spread evenly, one in `apart` does.
+fn steps_to(most: u64, length: u64, least: u64, live: u64) -> u64 {
+    let apart = live / max_u64(least, 1) + 1
+    if most < length / apart { most * apart } else { length }
+}
+
 /// The events of the filter's time that have all of its words, the oldest first, if it is better
 /// to begin with them. For words that are in many events, `None`: going through the events of
 /// `plan` from the newest on, enough that have them turn up soon.
@@ -205,10 +210,7 @@ fn Book.with_words(b: Book, f: Filter, words: Vec<u32>, plan: Plan, most: u64, m
             rarest = i
         }
     }
-    // If the words are spread evenly, one in `apart` events has them.
-    let apart = b.live / least + 1
-    let steps = if most < plan.cost / apart { most * apart } else { plan.cost }
-    if steps < least { return .None }
+    if steps_to(most, plan.cost, least, b.live) < least { return .None }
     let others: Vec<u32> = [words[i] for i in 0..words.len() if i != rarest]
     let all: Vec<Entry> = []
     let r = b.words.range(words[rarest])
@@ -240,7 +242,7 @@ fn Book.gather(b: Book, f: Filter, sight: Sight, most: u64, mut seen: Marks, mut
         let r = plan.ranges[i]
         if b.tree.next(mut r) is .Some(e) { heap.push(Walk { range: r, head: e }) }
     }
-    for i in 0..heap.len() / 2 { sift_down(mut heap, heap.len() / 2 - 1 - i, b.slots) }
+    for i in 0..heap.len() / 2 { sift_down(mut heap, heap.len() / 2 - 1 - i) { x, y => is_newer(x, y, b.slots) } }
     let marks: Vec<Marks> = []
     for _ in 0..f.tags.len() { marks.push(Marks.none()) }
     let n: u64 = 0
@@ -293,6 +295,9 @@ fn Filter.fields(f: Filter) -> u64 {
     if f.words is .Some(_) { n = n + 1 }
     n
 }
+
+/// Whether it asks for everything there is.
+fn Filter.is_open(f: Filter) -> bool { f.fields() == 0 && f.since == 0 && f.until == MAX_NUMBER }
 
 /// Whether the lists that were picked have nothing but events that the filter asks for.
 fn Filter.is_only(f: Filter, driver: Driver) -> bool {
