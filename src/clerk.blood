@@ -12,6 +12,10 @@ const PENDING: u64 = 2000000
 const FEW_PENDING: u64 = 100000
 const MOST_PAGES: u64 = 130000
 
+/// While the relay runs, others wait for each change, so it is over sooner: so many entries take less
+/// than half a second.
+const ENOUGH_PENDING: u64 = 8192
+
 /// How many events may wait with their words in `fresh`, where one with many words counts as more. A
 /// search goes through all of them.
 const MOST_FRESH: u64 = 2048
@@ -113,6 +117,9 @@ fn Clerk.roll_back(mut k: Clerk) needs { std.sys.Fs } {
 fn Clerk.is_clear(k: Clerk) -> bool { k.book.live == 0 && k.changes.len() == 0 && k.drops.len() == 0 }
 
 fn Clerk.is_full(k: Clerk) -> bool { k.pending >= k.most }
+
+/// The same while others are waiting.
+fn Clerk.has_enough(k: Clerk) -> bool { k.pending >= ENOUGH_PENDING }
 
 fn Clerk.clear(mut k: Clerk) {
     k.book = Book.new(k.catalog.keys)
@@ -587,6 +594,9 @@ fn Writer.save_filed(mut w: Writer, e: Event, facts: Facts) -> Saved needs { std
 
 /// Whether it is time to settle, when many events are saved one after the other.
 pub fn Writer.is_full(w: Writer) -> bool { w.clerk.len() > 0 && w.clerk[0].is_full() }
+
+/// The same while others are waiting.
+pub fn Writer.has_enough(w: Writer) -> bool { w.clerk.len() > 0 && w.clerk[0].has_enough() }
 
 /// With an index on the disk: has everybody find what was saved. The lines are safe then, too. When
 /// this fails with an `IoError`, all that was saved since the last time is gone again. Without such

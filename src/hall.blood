@@ -220,9 +220,6 @@ fn Hall.manage(h: Hall, seat: Seat, move call: Call) -> bool {
     std.sync.Channel.try_send(h.tasks, .Manage { seat: seat, call: move call }) is .Ok(_)
 }
 
-/// With an index on the disk, no more events are saved together once they have so many bytes: they can
-/// have a lot of tags, and there is a limit to how much of the index can change at once.
-const BATCH_BYTES: u64 = 1048576
 
 /// Saves some events and tells everybody who should know.
 fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
@@ -278,7 +275,14 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
         }
         if !is_sure { unsure.push((seat.server, done[seat.server].len())) }
         done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message })
+        // Events with a lot of tags take the index long, and can't all go in at once.
+        if w.has_enough() { tell_all(h, mut w, mut news, mut done, mut unsure)? }
     }
+    tell_all(h, mut w, mut news, mut done, mut unsure)?
+}
+
+/// Has the events that were saved kept and found, and then tells those who should know.
+fn tell_all(h: Hall, mut w: Writer, mut news: Vec<News>, mut done: Vec<Vec<Done>>, mut unsure: Vec<(u64, u64)>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     try { w.settle(h.shelf)? } catch {
         std.sys.IoError { kind, path } => {
             // What isn't kept anyway can still be passed on.
@@ -304,6 +308,8 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
         }
         if any { h.wake(i) }
     }
+    news = []
+    unsure = []
 }
 
 /// How much of the file may be of no use before it is written anew, in bytes, besides half of what
@@ -352,24 +358,18 @@ fn manage(h: Hall, mut w: Writer, seat: Seat, call: Call) needs { std.sys.Fs, st
 /// when the channel is closed.
 fn take_tasks(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let batch: Vec<Order> = []
-    let size: u64 = 0
-    let most = if w.clerk.len() > 0 { BATCH_BYTES } else { MAX_NUMBER }
     let first = std.sync.Channel.recv_timeout(h.tasks, wait)
     if first is .Err(.Closed) { return false }
     let next: Option<Task> = if move first is .Ok(t) { .Some(move t) } else { .None }
     while move next is .Some(t) {
         match move t {
-            .Save { order } => {
-                size = size + order.event.line.len()
-                batch.push(move order)
-            },
+            .Save { order } => batch.push(move order),
             .Manage { seat, call } => {
                 if batch.len() > 0 { save_all(h, mut w, std.mem.replace(mut batch, []))? }
-                size = 0
                 manage(h, mut w, seat, call)?
             },
         }
-        if batch.len() == BATCH || size >= most { break }
+        if batch.len() == BATCH { break }
         next = if std.sync.Channel.try_recv(h.tasks) is .Ok(t) { .Some(move t) } else { .None }
     }
     if batch.len() > 0 { save_all(h, mut w, move batch)? }

@@ -626,17 +626,17 @@ test "what was let in before the relay stops is saved" {
     }
 }
 
-test "with an index on the disk, large events are saved in smaller groups" {
-    for filed in [false, true] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
-            let r = Room.open(Config { filed: filed, ..test_config()? }, 1)?
-            defer { Room.close(move r) }
-            assert r.log_in(0, OWNER)? == "true"
-            let text = "x".repeat(400000)
-            for i in 0..4 { r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, i, "[]", text)?)}]") }
-            r.h.writer.with { mut w => let _ = take_tasks(r.h, mut w, 0)? }
-            assert r.h.inboxes[0].with { b => b.done.len() } == if filed { 3 } else { 4 }
+test "with an index on the disk, events with many tags are saved in smaller groups" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let r = Room.open(Config { filed: true, ..test_config()? }, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        for (count, groups) in [(10u64, 1u64), (ENOUGH_PENDING / 3, 2)] {
+            let tags = joined(["[\"t\",\"$n\"]" for n in 0..count], ",")
+            let before = r.h.writer.with { w => w.clerk[0].mark.turn }
+            for i in 0..4 { r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, i, "[$tags]", "")?)}]") }
             r.settle()?
+            assert r.h.writer.with { w => w.clerk[0].mark.turn } == before + groups
             assert r.heard(0) == "true, true, true, true"
         }
     }
