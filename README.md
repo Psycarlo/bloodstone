@@ -89,13 +89,46 @@ relay.example.com {
 
 Other proxies may refuse big uploads until they are told not to. For nginx that is `client_max_body_size 110m;`.
 
-Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd.
+Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd. On `SIGTERM` and `SIGINT` it saves what it has let in and exits.
 
 On a Mac, don't turn on files for a public relay. macOS has little memory for connections, 256 MB on ours, and a proxy on the same Mac takes several MB for each download that a client starts but doesn't read. A few dozen of them can use it all up. Linux doesn't have this problem.
 
 `/health` answers as long as the relay runs. With `BLOODSTONE_METRICS_TOKEN` set, `/metrics` has numbers for [Prometheus](https://prometheus.io), for whoever sends the token.
 
 A private relay lets an address open 9 connections at once and then 3 every 5 minutes, as in Haven. Raise `PRIVATE_RELAY_CONNECTION_RATE_LIMITER_*` if your team shares one address.
+
+### With Docker
+
+```bash
+docker build -t bloodstone .
+docker run -d --name bloodstone --restart unless-stopped \
+  -p 127.0.0.1:3355:3355 \
+  -v bloodstone-data:/data \
+  -v "$PWD/lists:/lists:ro" \
+  -e OWNER_NPUB=npub1... \
+  -e RELAY_URL=relay.example.com \
+  -e WHITELISTED_NPUBS_FILE=/lists/members.json \
+  bloodstone
+```
+
+Everything is in the volume at `/data`. The relay runs as user 1000, so if you mount a directory of the host instead, that user has to own it. Mount the directory with the list of members and not the file alone: many editors replace a file when they save it, and the container would keep the old one.
+
+Backups can't be next to the data, so there is `/backup` for them:
+
+```bash
+docker exec bloodstone bloodstone export /backup/team.zip
+docker cp bloodstone:/backup/team.zip .
+```
+
+To import, stop the relay and run another container with its volume. User 1000 has to be able to read the file:
+
+```bash
+docker stop bloodstone
+docker run --rm -v bloodstone-data:/data -v "$PWD:/in:ro" bloodstone import /in/team.zip
+docker start bloodstone
+```
+
+In [Coolify](https://coolify.io), use the build pack Dockerfile with port 3355, and add a volume at `/data`. Choose a consistent container name in the advanced settings, which turns off rolling updates: two relays can't share their data, so the old one has to stop before the new one starts.
 
 ## Backup
 
