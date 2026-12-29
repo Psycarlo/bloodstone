@@ -5,7 +5,7 @@
 <p>Nostr relay for teams, private or public, written in Blood</p>
 </div>
 
-By default only members can read, and an event is kept only if a member wrote it or sent it. Strangers don't even get a count. If you want, anyone can read, write, or both. Bloodstone is a single small program written in [Blood](https://github.com/anomalyco/blood), without a database: your events are lines of JSON in a file you can open, copy and take with you.
+By default only members can read, and an event is kept only if a member wrote it or sent it. Strangers don't even get a count. If you want, anyone can read, write, or both. Bloodstone is a single small program written in [Blood](https://github.com/anomalyco/blood). Your events aren't locked up in a database: they are lines of JSON in a file you can open, copy and take with you.
 
 If you want, it stores your members' pictures and videos, too. It answers like the private relay of [Haven](https://github.com/barrydeen/haven) and reads the same settings and backups.
 
@@ -79,7 +79,7 @@ Whoever uploaded a file can delete it, and the owner can delete any. A ban also 
 
 ### 7. Store millions of events
 
-The index of all events is in memory. That is the fastest, but takes about half a gigabyte for a million events. With `BLOODSTONE_INDEX=disk` it is in a SQLite database next to the events instead. This is 1.76 million events, 1.2 GB, on one Linux machine:
+The index of all events is in memory. That is the fastest, but takes 0.4 to 0.8 GB for a million events, depending on how many words they have. With `BLOODSTONE_INDEX=disk` it is in a SQLite database next to the events instead. This is 1.76 million events, 1.2 GB, on one Linux machine:
 
 | | `memory` (default) | `disk` |
 | --- | ---: | ---: |
@@ -96,7 +96,7 @@ The events themselves stay in `events.jsonl`. The database, `index.db`, takes ab
 What else is different:
 
 - Every event is on the drive before it is confirmed, as with `BLOODSTONE_WAIT_FOR_DISK=true`.
-- A filter gets 10,000 events at most, and requests that would take more than about two seconds are refused.
+- A filter gets 10,000 events at most, and requests that would take more than about two seconds are refused. Strangers can do less, such as count about 250,000 events.
 - When replaced and deleted events are cleared from the file, new ones have to wait, about 5 seconds for each million that is stored.
 - The data directory has to be on a drive of the machine, not on a network share.
 
