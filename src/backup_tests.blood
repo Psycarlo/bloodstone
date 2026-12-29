@@ -135,12 +135,14 @@ test "files, bare and zipped" {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 100000000000 })
         let lines = "${wire(signed_by(OWNER, 1, 20, "[]", "two")?)}\n${wire(signed_by(MEMBER, 1, 10, "[]", "ﷺ one")?)}\n"
         filled("/a", lines)?
-        for name in ["/x.jsonl", "/x.zip"] {
-            export_to("/a", name)?
-            let dir = "$name.d"
-            assert import_from(dir, name)?
+        for way in 0..4u64 {
+            let name = if way % 2 == 0 { "/x.jsonl" } else { "/x.zip" }
+            let filed = way > 1
+            export_to("/a", name, filed, true)?
+            let dir = "$name.$filed"
+            assert import_from(dir, name, filed, true)?
             assert exported(dir, 100)? == lines
-            assert import_from(dir, name)?
+            assert import_from(dir, name, filed, true)?
             assert exported(dir, 100)? == lines
         }
         assert std.text.from_utf8_lossy(std.sys.Fs.read("/x.jsonl")?) == lines
@@ -157,13 +159,13 @@ test "files, bare and zipped" {
             zipped[i] = whole[i]
         }
         std.sys.Fs.write_durable("/y.zip", zipped[0..zipped.len() - 30], .Stable)?
-        assert try { import_from("/y", "/y.zip")? } catch { Refused { why } => why == "/y.zip is not a zip file that can be read", _ => ? }
+        assert try { import_from("/y", "/y.zip", false, true)? } catch { Refused { why } => why == "/y.zip is not a zip file that can be read", _ => ? }
 
         // The events themselves are no place for a backup, whatever the way there.
         let events = std.sys.Fs.read("/a/events.jsonl")?
         for path in ["/a/events.jsonl", "/a/../a/events.jsonl", "/a/team.zip"] {
             assert try {
-                export_to("/a", path)?
+                export_to("/a", path, false, true)?
                 false
             } catch { Refused { why } => why == "a backup can't be in /a, next to the events themselves", _ => ? }
         }
@@ -171,7 +173,7 @@ test "files, bare and zipped" {
 
         // Nothing to export.
         assert try {
-            export_to("/nowhere", "/z.zip")?
+            export_to("/nowhere", "/z.zip", false, true)?
             false
         } catch { Refused { why } => why == "there are no events in /nowhere", _ => ? }
         assert !std.sys.Fs.exists("/z.zip")?
@@ -190,5 +192,39 @@ test "what is banned is not taken from a backup" {
         let _ = a.w.remove(a.shelf, .Event { id: one.id })?
         a.w.sync()?
         assert exported("/a", 100)? == ""
+    }
+}
+
+test "a backup is the same wherever the index is" (seed: u64) {
+    provide { Archive, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // Some of the events have expired by then.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 130000000000 })
+        std.sys.Fs.make_dir_all("/d")?
+        let state = seed * 7919 + 1
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let shared = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move shared).close() }
+        defer { writer.close() }
+        let all: Vec<Event> = []
+        for n in 0..200 {
+            let e = random_event(mut state, n, all)?
+            if writer.save(shared, e)? is .New { .. } { all.push(move e) }
+        }
+        let _ = writer.sweep(shared, 110)?
+        if seed % 2 == 0 { writer.compact(shared)? }
+        writer.finish(shared)?
+        // The relay goes on running.
+        let lock = lock_dir("/d")?
+        defer { std.sys.Fs.Lock.release(move lock) }
+        export_to("/d", "/disk.jsonl", true, true)?
+        export_to("/d", "/memory.jsonl", false, true)?
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read("/disk.jsonl")?)
+        assert text == std.text.from_utf8_lossy(std.sys.Fs.read("/memory.jsonl")?)
+        assert text.contains("created_at") && !std.sys.Fs.exists("/disk.jsonl.part")?
+        // Without an index, all events are read. Before that it waits a bit, in which more expire.
+        remove_index("/d")?
+        export_to("/d", "/disk.jsonl", true, true)?
+        export_to("/d", "/memory.jsonl", false, true)?
+        assert std.sys.Fs.read("/disk.jsonl")? == std.sys.Fs.read("/memory.jsonl")?
     }
 }

@@ -51,6 +51,58 @@ fn export_lines(file: std.os.Fd, keys: Keys, now: u64, mut out: std.bytes.Bytes)
     (all.len(), loaded.damaged.len())
 }
 
+/// Where the lines of all events are, by the index on the disk, for more events than fit into memory.
+fn Catalog.places(mut c: Catalog, m: Mark, now: u64) -> Vec<(u64, u32)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let expired: Set<u32> = Set.new()
+    let from = bound_of(c.keys.expiry(), back_of(now))
+    loop {
+        let some = c.list(from, bound_of(c.keys.expiry(), back_of(0) + 1), PAGE)?
+        if some.len() == 0 { break }
+        for e in some { let _ = expired.insert(e.slot) }
+        from = some[some.len() - 1].after()
+    }
+    let all: Vec<(u64, u32)> = []
+    from = bound_of(c.keys.all(), 0)
+    loop {
+        let some = c.list(from, bound_of(c.keys.all(), back_of(0) + 1), PAGE)?
+        if some.len() == 0 { return move all }
+        for e in some {
+            if expired.contains(e.slot) { continue }
+            let s = c.event(m.side, e.slot)? ?? continue
+            all.push((s.at, s.len))
+        }
+        from = some[some.len() - 1].after()
+    }
+}
+
+/// The same as `export_lines` from the index on the disk, as it is now, if it is one for the file.
+/// `take` gets the lines in pieces.
+fn export_filed(dir: str, now: u64, take: |[u8]| -> () fails E) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, E } {
+    if !std.sys.Fs.exists(index_path(dir))? { return .None }
+    let c = Catalog.open(dir, Keys.of_seed([0; 32], false))?
+    defer { Catalog.close(move c) }
+    c.keys = c.origin()? ?? return .None
+    c.run("BEGIN")?
+    let m = c.mark()?
+    let file = std.sys.Fs.open(events_path(dir), .Read)?
+    defer { std.sys.Fs.close_quiet(move file) }
+    if !m.fits(file, std.sys.Fs.size(file)?, c.keys)? { return .None }
+    let places = c.places(m, now)?
+    // Lines stay where they are in this file, and a relay can't tidy up its index before this is over.
+    c.end()
+    let out = std.bytes.Bytes.with_capacity(BLOCK)
+    for i in 0..places.len() {
+        let (at, len) = places[i]
+        // With its line break.
+        read_whole(file, at, len.to_u64() + 1, mut out)?
+        if out.len() < BLOCK { continue }
+        take(out.view_of())?
+        out.clear()
+    }
+    take(out.view_of())?
+    .Some(places.len())
+}
+
 /// Whether a file at `path` would be among the relay's own in `dir`, where it could replace the
 /// events.
 fn is_inside(path: str, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -59,10 +111,55 @@ fn is_inside(path: str, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.I
     there is .Some(_) && there == std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?.file_id()
 }
 
+/// Brings the index on the disk up to date, unless a relay is running, which does that itself.
+fn refresh_index(dir: str, searches: bool) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    let lock = std.sys.Fs.try_lock_path(events_path(dir))? ?? return
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let (shelf, w, loaded) = open_filed(dir, Keys.random(searches)?)?
+    report_loaded(dir, loaded)
+    Shelf.close(move shelf)
+    Writer.close(move w)
+}
+
+/// Writes a new file piece by piece. It only gets its name when it is whole.
+fn write_filed(dir: str, path: str, now: u64) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let part = "$path.part"
+    let to = std.sys.Fs.open(part, .ReadWriteCreateTrunc)?
+    defer { std.sys.Fs.close_quiet(move to) }
+    errdefer { std.sys.Fs.remove(part) ?? () }
+    let count = export_filed(dir, now) { piece => std.sys.Fs.write_all(to, piece)? }?
+    if count is .None {
+        std.sys.Fs.remove(part)?
+        return .None
+    }
+    std.sys.Fs.sync(to, .Stable)?
+    std.sys.Fs.rename(part, path)?
+    let parent = std.path.parent(path) ?? ""
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent == "" { "." } else { parent }))?
+    count
+}
+
 /// Writes all events of the relay in `dir` to a new file. The relay may be running.
-pub fn export_to(dir: str, path: str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused, std.os.Errno } {
+pub fn export_to(dir: str, path: str, filed: bool, searches: bool) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused, std.os.Errno } {
     if !std.sys.Fs.exists(events_path(dir))? { fail Refused { why: "there are no events in $dir" } }
     if is_inside(path, dir)? { fail Refused { why: "a backup can't be in $dir, next to the events themselves" } }
+    if filed && !is_zip_name(path) {
+        refresh_index(dir, searches)?
+        // Right when a relay puts a new file in place, the index may not fit for a moment, and while it
+        // starts nobody else gets at it.
+        for _ in 0..10 {
+            let count = try { write_filed(dir, path, seconds_now())? } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+                e => if e == .Busy { .None } else { fail index_error(e) },
+            }
+            if count is .Some(n) {
+                std.sys.Stdio.eprintln("exported ${counted(n, "event")} to $path")
+                return
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+        }
+        std.sys.Stdio.eprintln("bloodstone: a relay without an index on the disk is running, so all events are read")
+    }
     let keys = Keys.random(false)?
     let lines = std.bytes.Bytes.new()
     let file = std.sys.Fs.open(events_path(dir), .Read)?
@@ -128,6 +225,7 @@ fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, rules: R
                     .New { .. } => sum.new = sum.new + 1,
                     _ => sum.skipped = sum.skipped + 1,
                 }
+                if w.is_full() { w.tend(state)? }
             }
         }
         if problem is .Some(why) {
@@ -135,6 +233,7 @@ fn import_lines(raw: [u8], state: std.sync.Mutex<Shelf>, mut w: Writer, rules: R
             if sum.refused <= 10 { std.sys.Stdio.eprintln("line $n: $why") }
         }
     }
+    w.tend(state)?
     w.sync()?
     if sum.refused > 10 { std.sys.Stdio.eprintln("and ${sum.refused - 10} more") }
     sum
@@ -159,7 +258,7 @@ fn lines_in_zip(raw: [u8], path: str) -> Vec<u8> needs { std.sys.Stdio } fails {
 
 /// Adds the events in a backup to those in `dir`, whose relay must not be running. Gives whether
 /// there was nothing wrong with any of them.
-pub fn import_from(dir: str, path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, Secp } fails { std.sys.IoError, Bad, Refused, Halt, NoSecp, std.os.Errno } {
+pub fn import_from(dir: str, path: str, filed: bool, searches: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, Secp } fails { std.sys.IoError, Bad, Refused, Halt, NoSecp, std.os.Errno } {
     let raw = std.sys.Fs.read(path)?
     if raw.len() > 3 && raw[0] == 'P' && raw[1] == 'K' { raw = lines_in_zip(raw, path)? }
     let lock = lock_dir(dir)?
@@ -167,7 +266,8 @@ pub fn import_from(dir: str, path: str) -> bool needs { std.sys.Fs, std.tasks.Ta
     let rules = read_rules(dir)?
     let secp = SecpContext.open()?
     defer { SecpContext.close(move secp) }
-    let (shelf, w, loaded) = open_shelf(dir, Keys.random(false)?)?
+    // An index that is only for this command doesn't need the words.
+    let (shelf, w, loaded) = open_store(dir, Keys.random(filed && searches)?, filed)?
     let state = std.sync.Mutex.new(move shelf)
     defer { Shelf.close(std.sync.Mutex.into_inner(move state)) }
     defer { Writer.close(move w) }
