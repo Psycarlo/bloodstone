@@ -91,12 +91,13 @@ The index of all events is in memory. That is the fastest, but takes 0.4 to 0.8 
 | Newest 100 notes of 300 authors | **2.0 ms** | 7.0 ms |
 | Search for two common words | **0.9 ms** | 11 ms |
 
-The events themselves stay in `events.jsonl`. The database, `index.db`, takes about as much space as they do, and has nothing that isn't in that file, so it needs no backup. When it is missing, damaged or doesn't fit the file, the next start builds it anew. If that is interrupted, it goes on where it was.
+The events themselves stay in `events.jsonl`. The database, `index.db`, takes about as much space as they do, and has nothing that isn't in that file, so it needs no backup. When it is missing, damaged or doesn't fit the file, the next start builds it anew. If that is interrupted, it goes on where it was. Next to it, `index.db-wal` usually stays below 100 MB, but can reach 1 GB when a lot is written.
 
 What else is different:
 
 - Every event is on the drive before it is confirmed, as with `BLOODSTONE_WAIT_FOR_DISK=true`.
-- A filter gets 10,000 events at most, and requests that would take more than about two seconds are refused. Strangers can do less, such as count about 250,000 events.
+- A filter gets 10,000 events at most, and requests that would take more than about two seconds are refused, or ten when the drive is slow. Strangers can do less, such as count about 250,000 events.
+- For strangers, an event with hundreds of tags counts as several. A deletion is refused when the events that it names have more than 100,000 tags together.
 - When replaced and deleted events are cleared from the file, new ones have to wait, about 5 seconds for each million that is stored.
 - The data directory has to be on a drive of the machine, not on a network share.
 
