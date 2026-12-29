@@ -2,7 +2,7 @@
 // thread, which has checked it, to the writer, and comes back as an answer for whoever sent it and
 // as news for everybody else. By then it is in the file, which nothing but a loss of power or of
 // the whole system can undo. The file is brought to the disk once a second, or, for those who want
-// to be sure, before every answer.
+// to be sure and with an index on the disk, before every answer.
 namespace bloodstone
 
 /// How many events are brought to the disk together, at most.
@@ -29,7 +29,7 @@ pub enum Task {
 pub struct Answered { seat: Seat, reply: Reply }
 
 /// What the sender of an event gets to hear.
-pub struct Done { seat: Seat, id: [u8; 32], accepted: bool, message: str, stored: bool }
+pub struct Done { seat: Seat, id: [u8; 32], accepted: bool, message: str }
 
 /// An event that is new. Ephemeral ones aren't saved and have no number.
 pub struct News { number: Option<u64>, line: std.bytes.Bytes, facts: Facts }
@@ -86,7 +86,8 @@ pub struct Hall {
     /// Only the writer changes the rules.
     policy: std.sync.Mutex<Policy>,
     used: std.sync.Mutex<Vec<Used>>,
-    /// Whether answers and news have to wait until the event is safe from a loss of power.
+    /// Whether answers and news have to wait until the event is safe from a loss of power. With an
+    /// index on the disk they do anyway.
     waits: bool,
     tasks: std.sync.Channel<Task>,
     /// How many bytes of events are in `tasks`.
@@ -219,13 +220,16 @@ fn Hall.manage(h: Hall, seat: Seat, move call: Call) -> bool {
     std.sync.Channel.try_send(h.tasks, .Manage { seat: seat, call: move call }) is .Ok(_)
 }
 
-/// How much of events is saved together, at most, in bytes, unless a single one is larger.
+/// With an index on the disk, no more events are saved together once they have so many bytes: they can
+/// have a lot of tags, and there is a limit to how much of the index can change at once.
 const BATCH_BYTES: u64 = 1048576
 
 /// Saves some events and tells everybody who should know.
 fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let news: Vec<News> = []
     let done: Vec<Vec<Done>> = [[] for _i in 0..h.inboxes.len()]
+    // The answers that are only true once all of it is settled: whose, and which one.
+    let unsure: Vec<(u64, u64)> = []
     // A server thread may not have heard of a ban yet when it let an event through.
     let refusals: Vec<Option<str>> = h.policy.with { p => [p.rules.refusal(o.event) for o in orders] }
     let n: u64 = 0
@@ -234,7 +238,7 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
         h.waiting.fetch_sub(event.line.len(), .Relaxed)
         let accepted = true
         let message = ""
-        let stored = !is_ephemeral(event.kind)
+        let is_sure = true
         let refusal = std.mem.replace(mut refusals[n], .None)
         n = n + 1
         if refusal is .Some(why) {
@@ -245,9 +249,19 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
         } else {
             try {
                 match w.save_known(h.shelf, event, facts)? {
-                    .New { number } => news.push(News { number: .Some(number), line: event.line.clone(), facts: facts }),
-                    .Known => message = "duplicate: already have this event",
-                    .Older => message = "duplicate: already have a newer version of this event",
+                    .New { number } => {
+                        is_sure = false
+                        news.push(News { number: .Some(number), line: event.line.clone(), facts: facts })
+                    },
+                    .Known => {
+                        // It may have come just before.
+                        is_sure = !news.any({ n => n.facts.id == facts.id })
+                        message = "duplicate: already have this event"
+                    },
+                    .Older => {
+                        is_sure = false
+                        message = "duplicate: already have a newer version of this event"
+                    },
                     .Deleted => {
                         accepted = false
                         message = "blocked: this event has been deleted"
@@ -262,19 +276,18 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
                 _ => ?,
             }
         }
-        done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message, stored: stored && accepted })
+        if !is_sure { unsure.push((seat.server, done[seat.server].len())) }
+        done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message })
     }
     try { w.settle(h.shelf)? } catch {
         std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("can't save ${counted(news.len(), "event")}: ${kind.message()} ($path)")
-            // What isn't kept can still be passed on.
-            news = [n.clone() for n in news if n.number is .None]
-            for i in 0..done.len() {
-                for k in 0..done[i].len() {
-                    if !done[i][k].stored { continue }
-                    done[i][k].accepted = false
-                    done[i][k].message = "error: could not save the event"
-                }
+            // What isn't kept anyway can still be passed on.
+            let rest = [n.clone() for n in news if n.number is .None]
+            std.sys.Stdio.eprintln("can't save ${counted(news.len() - rest.len(), "event")}: ${kind.message()} ($path)")
+            news = move rest
+            for (server, i) in unsure {
+                done[server][i].accepted = false
+                done[server][i].message = "error: could not save the event"
             }
         },
         _ => ?,
@@ -340,6 +353,7 @@ fn manage(h: Hall, mut w: Writer, seat: Seat, call: Call) needs { std.sys.Fs, st
 fn take_tasks(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let batch: Vec<Order> = []
     let size: u64 = 0
+    let most = if w.clerk.len() > 0 { BATCH_BYTES } else { MAX_NUMBER }
     let first = std.sync.Channel.recv_timeout(h.tasks, wait)
     if first is .Err(.Closed) { return false }
     let next: Option<Task> = if move first is .Ok(t) { .Some(move t) } else { .None }
@@ -351,10 +365,11 @@ fn take_tasks(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std
             },
             .Manage { seat, call } => {
                 if batch.len() > 0 { save_all(h, mut w, std.mem.replace(mut batch, []))? }
+                size = 0
                 manage(h, mut w, seat, call)?
             },
         }
-        if batch.len() == BATCH || size >= BATCH_BYTES { break }
+        if batch.len() == BATCH || size >= most { break }
         next = if std.sync.Channel.try_recv(h.tasks) is .Ok(t) { .Some(move t) } else { .None }
     }
     if batch.len() > 0 { save_all(h, mut w, move batch)? }
@@ -370,8 +385,8 @@ pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std
     let looked = std.sys.Clock.now()
     let now = looked
     let tidied = Tidied { at: looked, failed: false }
-    // Not before this time.
-    let tended = looked
+    // The index isn't looked after before this time.
+    let rested = looked
     while take_tasks(h, mut w, looked + NS - now)? {
         now = std.sys.Clock.now()
         if now < looked + NS { continue }
@@ -385,8 +400,8 @@ pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std
             _ => ?,
         }
         tidy(h, mut w, mut tidied, now)?
-        if now < tended { continue }
-        tended = try {
+        if now < rested { continue }
+        rested = try {
             w.tend(h.shelf)?
             now
         } catch {
