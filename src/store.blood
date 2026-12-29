@@ -90,11 +90,10 @@ fn read_event(file: std.os.Fd, at: u64, len: u64) -> Event needs { std.sys.Fs } 
 
 /// Does with an event what was done when it came.
 fn Book.replay(mut b: Book, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Keep { gone } = b.judge(e) else { return }
-    for i in 0..gone.len() {
-        let slot = b.slots[gone[i].to_u64()]
-        let old = read_event(file, slot.at, slot.len.to_u64())?
-        b.drop(gone[i], old)
+    let .Keep { gone } = b.kin(e).judge(e, b.keys) else { return }
+    for g in gone {
+        let old = read_event(file, g.slot.at, g.slot.len.to_u64())?
+        b.drop(g.number, old)
     }
     b.put(e, at, entries, words)
 }
@@ -309,6 +308,10 @@ pub enum Saved {
 /// The events in some slots, from the file.
 fn Writer.read_slots(w: Writer, state: std.sync.Mutex<Shelf>, slots: Vec<u32>) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
     let places: Vec<Slot> = state.with { s => [s.book.slots[n.to_u64()] for n in slots] }
+    w.read_all(places)?
+}
+
+fn Writer.read_all(w: Writer, places: Vec<Slot>) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
     let all: Vec<Event> = []
     for i in 0..places.len() {
         all.push(with_file(w.log) { file => read_event(file, places[i].at, places[i].len.to_u64())? }?)
@@ -343,18 +346,18 @@ pub fn Writer.save(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event) -> Sav
 
 /// The same when the event's facts are known already.
 pub fn Writer.save_known(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event, facts: Facts) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
-    let (verdict, keys) = state.with { s => (s.book.judge(e), s.book.keys) }
+    let (verdict, keys) = state.with { s => (s.book.kin(e).judge(e, s.book.keys), s.book.keys) }
     let gone = match move verdict {
         .Known => return .Known,
         .Older => return .Older,
         .Deleted => return .Deleted,
         .Keep { gone } => gone,
     }
-    let old = w.read_slots(state, gone)?
+    let old = w.read_all([g.slot for g in gone])?
     let at = w.append(e.line.view_of())?
     let entries = keys.entries_of(e, facts, 0)
     let number = state.with { mut s =>
-        for i in 0..gone.len() { s.book.drop(gone[i], old[i]) }
+        for i in 0..gone.len() { s.book.drop(gone[i].number, old[i]) }
         s.book.put(e, at, entries, facts.words)
         s.saves = s.saves + 1
         s.saves

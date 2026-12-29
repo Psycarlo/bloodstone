@@ -38,10 +38,29 @@ pub struct Book {
 
 pub fn Book.new(keys: Keys) -> Book { Book { keys: keys, slots: [], free: [], tree: Tree.new(), words: Words.new(), live: 0, live_bytes: 0 } }
 
+/// An event that is stored, and the number of its slot.
+@derive(Copy)
+pub struct Held { number: u32, slot: Slot }
+
+/// What is stored that has to do with an event that arrives.
+pub struct Kin {
+    /// The event is here already.
+    known: bool,
+    /// Its author deleted it.
+    deleted: bool,
+    /// The version of it that is here.
+    held: Option<Held>,
+    /// What it names if it is a deletion, whoever wrote that.
+    named: Vec<Named>,
+}
+
+@derive(Copy)
+struct Named { held: Held, by_address: bool }
+
 /// What is to be done with an event that arrives.
 pub enum Verdict {
-    /// Keep it, and drop the events in these slots.
-    Keep { gone: Vec<u32> }
+    /// Keep it, and drop these events.
+    Keep { gone: Vec<Held> }
     /// It is here already.
     Known
     /// A newer version of it is here.
@@ -148,53 +167,67 @@ pub fn Book.find(b: Book, id: [u8]) -> Option<u32> {
     .Some(e.slot)
 }
 
-/// The event that has an address now.
-fn Book.holder(b: Book, address: Key) -> Option<u32> {
-    let r = b.tree.range(address, 0, MAX_NUMBER)
+/// The newest event under a key that isn't older than `since`.
+fn Book.first(b: Book, key: Key, since: u64) -> Option<Held> {
+    let r = b.tree.range(key, since, MAX_NUMBER)
     let e = b.tree.next(mut r) ?? return .None
-    .Some(e.slot)
+    .Some(Held { number: e.slot, slot: b.slots[e.slot.to_u64()] })
 }
 
-/// The slot of something that the deletion `e` names, whoever wrote it.
-fn Book.slot_of(b: Book, e: Event, target: Target) -> Option<u32> {
-    match target {
-        .Id { id } => b.find(id),
-        .Address { kind, author, d } => b.holder(b.keys.address(kind, author, cut(e.tags_text(), d))),
+/// Which list `kin_of` looks into. Of an event that expired, only its address is left.
+@derive(Copy, Eq)
+enum List { Address, Other }
+
+/// Looks for what has to do with an event. `first` gives the newest event under a key that isn't
+/// older than a time.
+fn kin_of(k: Keys, e: Event, first: |Key, u64, List| -> Option<Held> fails E) -> Kin fails E {
+    let kin = Kin { known: false, deleted: false, held: .None, named: [] }
+    let has_place = has_address(e.kind)
+    if e.kind != DELETION {
+        kin.deleted = first(k.id_deletion(e.id, e.author), 0, .Other)? is .Some(_)
+        // A deletion of an address is about the versions up to its own time.
+        if !kin.deleted && has_place { kin.deleted = first(k.address_deletion(e.kind, e.author, e.d()), e.time, .Other)? is .Some(_) }
+        if kin.deleted { return kin }
     }
+    kin.known = first(k.id(e.id), 0, .Other)? is .Some(_)
+    if kin.known { return kin }
+    if has_place { kin.held = first(k.address(e.kind, e.author, e.d()), 0, .Address)? }
+    kin.named = named_by(k, e, first)?
+    kin
 }
 
-fn Book.is_deleted(b: Book, e: Event) -> bool {
-    if e.kind == DELETION { return false }
-    let by_id = b.tree.range(b.keys.id_deletion(e.id, e.author), 0, MAX_NUMBER)
-    if b.tree.next(mut by_id) is .Some(_) { return true }
-    if !has_address(e.kind) { return false }
-    // A deletion of an address is about the versions up to its own time.
-    let by_address = b.tree.range(b.keys.address_deletion(e.kind, e.author, e.d()), e.time, MAX_NUMBER)
-    b.tree.next(mut by_address) is .Some(_)
+/// What the deletion `e` names.
+fn named_by(k: Keys, e: Event, first: |Key, u64, List| -> Option<Held> fails E) -> Vec<Named> fails E {
+    let all: Vec<Named> = []
+    for target in e.targets() {
+        let (held, by_address) = match target {
+            .Id { id } => (first(k.id(id), 0, .Other)?, false),
+            .Address { kind, author, d } => (first(k.address(kind, author, cut(e.tags_text(), d)), 0, .Address)?, true),
+        }
+        if held is .Some(h) { all.push(Named { held: h, by_address: by_address }) }
+    }
+    all
 }
+
+pub fn Book.kin(b: Book, e: Event) -> Kin { kin_of(b.keys, e) { key, since, _list => b.first(key, since) } }
 
 /// Decides about an event, by the rules alone: who may send it is another matter.
-pub fn Book.judge(b: Book, e: Event) -> Verdict {
-    if b.is_deleted(e) { return .Deleted }
-    if b.find(e.id) is .Some(_) { return .Known }
-    let gone: Vec<u32> = []
-    if has_address(e.kind) {
-        if b.holder(b.keys.address(e.kind, e.author, e.d())) is .Some(held) {
-            let old = b.slots[held.to_u64()]
-            let newer = old.time < e.time || (old.time == e.time && std.bytes.cmp(e.id, old.id) == .Less)
-            if !newer { return .Older }
-            gone.push(held)
-        }
+pub fn Kin.judge(k: Kin, e: Event, keys: Keys) -> Verdict {
+    if k.deleted { return .Deleted }
+    if k.known { return .Known }
+    let gone: Vec<Held> = []
+    if k.held is .Some(held) {
+        let old = held.slot
+        let newer = old.time < e.time || (old.time == e.time && std.bytes.cmp(e.id, old.id) == .Less)
+        if !newer { return .Older }
+        gone.push(held)
     }
-    let author = b.keys.author(e.author).hi
-    let targets = e.targets()
-    for i in 0..targets.len() {
-        let .Some(slot) = b.slot_of(e, targets[i]) else { continue }
-        let old = b.slots[slot.to_u64()]
-        let by_address = targets[i] is .Address { .. }
+    let author = keys.author(e.author).hi
+    for n in k.named {
+        let old = n.held.slot
         // Nobody deletes what others wrote, and deletions can't be deleted.
-        if old.author != author || old.kind.to_u64() == DELETION || (by_address && old.time > e.time) { continue }
-        if !gone.contains(slot) { gone.push(slot) }
+        if old.author != author || old.kind.to_u64() == DELETION || (n.by_address && old.time > e.time) { continue }
+        if !gone.any({ g => std.bytes.eq(g.slot.id, old.id) }) { gone.push(n.held) }
     }
     .Keep { gone: gone }
 }
@@ -204,15 +237,13 @@ pub fn Book.judge(b: Book, e: Event) -> Verdict {
 pub enum Told { All, Unsealed, Nothing }
 
 /// Whether a deletion names stored events of its own author, and of others.
-pub fn Book.targets_of(b: Book, e: Event, told: Told) -> (bool, bool) {
+pub fn Kin.targets_of(k: Kin, e: Event, keys: Keys, told: Told) -> (bool, bool) {
     let own = false
     let others = false
-    let author = b.keys.author(e.author).hi
-    let targets = e.targets()
-    for i in 0..targets.len() {
-        let .Some(slot) = b.slot_of(e, targets[i]) else { continue }
-        let old = b.slots[slot.to_u64()]
-        if old.state != .Live || (targets[i] is .Address { .. } && old.time > e.time) { continue }
+    let author = keys.author(e.author).hi
+    for n in k.named {
+        let old = n.held.slot
+        if old.state != .Live || (n.by_address && old.time > e.time) { continue }
         let kind = old.kind.to_u64()
         if old.author == author {
             if kind != DELETION { own = true }

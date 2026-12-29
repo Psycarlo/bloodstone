@@ -290,7 +290,7 @@ fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> 
     let others = false
     if e.kind == DELETION {
         let told = s.told(w)
-        let (mine, theirs) = h.shelf.with { x => x.book.targets_of(e, told) }
+        let (mine, theirs) = h.shelf.with { x => x.book.kin(e).targets_of(e, w.keys, told) }
         // Whoever wrote something here may take it back, member or not.
         if mine && !theirs { return .None }
         others = theirs

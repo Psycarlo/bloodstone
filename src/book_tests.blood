@@ -36,16 +36,18 @@ fn Book.add(mut b: Book, e: Event, at: u64) {
     b.put(e, at, b.keys.entries_of(e, facts, 0), facts.words)
 }
 
+fn Pile.targets_of(s: Pile, e: Event, told: Told) -> (bool, bool) { s.book.kin(e).targets_of(e, s.book.keys, told) }
+
 /// Offers an event and says what came of it.
 fn Pile.offer(mut s: Pile, e: Event) -> str fails { Bad } {
-    match s.book.judge(e) {
+    match s.book.kin(e).judge(e, s.book.keys) {
         .Known => "known",
         .Older => "older",
         .Deleted => "deleted",
         .Keep { gone } => {
             for i in 0..gone.len() {
-                let old = s.load(gone[i])?
-                s.book.drop(gone[i], old)
+                let old = s.load(gone[i].number)?
+                s.book.drop(gone[i].number, old)
             }
             let at = s.file.len()
             s.file.push_bytes(e.line.view_of())
@@ -162,23 +164,23 @@ test "others cannot delete" {
     assert s.offer(note)? == "kept"
     assert s.offer(card)? == "kept"
     let theirs = made(2, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"],[\"a\",\"30302:${author(1)}:x\"]]", "theirs")?
-    assert s.book.targets_of(theirs, .All) == (false, true)
-    assert s.book.targets_of(theirs, .Unsealed) == (false, true)
-    assert s.book.targets_of(theirs, .Nothing) == (false, false)
+    assert s.targets_of(theirs, .All) == (false, true)
+    assert s.targets_of(theirs, .Unsealed) == (false, true)
+    assert s.targets_of(theirs, .Nothing) == (false, false)
     assert s.offer(theirs)? == "kept"
     assert s.find("{}")? == "theirs note card" || s.find("{}")? == "theirs card note"
     assert s.offer(note)? == "known"
     assert s.offer(made(1, 30302, 101, "[[\"d\",\"x\"]]", "card2")?)? == "kept"
-    assert s.book.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?, .Nothing) == (true, false)
+    assert s.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?, .Nothing) == (true, false)
     // A deletion can't be deleted, and is no reason to let a stranger write.
-    assert s.book.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?, .All) == (false, false)
+    assert s.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?, .All) == (false, false)
     assert s.offer(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "no")?)? == "kept"
     assert s.find("{\"ids\":[\"${hex_of(theirs.id)}\"]}")? == "theirs"
     let letter = made(1, 1059, 100, "[]", "letter")?
     assert s.offer(letter)? == "kept"
     let nosy = made(2, 5, 300, "[[\"e\",\"${hex_of(letter.id)}\"]]", "nosy")?
-    assert s.book.targets_of(nosy, .All) == (false, true)
-    assert s.book.targets_of(nosy, .Unsealed) == (false, false)
+    assert s.targets_of(nosy, .All) == (false, true)
+    assert s.targets_of(nosy, .Unsealed) == (false, false)
 }
 
 test "one version is kept" {
@@ -257,7 +259,7 @@ test "expired events go, and don't let older versions back in" {
     let slot = s.book.expired(1000, 10)[0]
     s.book.expire(slot, last)
     let deletion = made(2, 5, 200, "[[\"a\",\"30023:${author(2)}:x\"]]", "d")?
-    assert s.book.targets_of(deletion, .All) == (false, false)
+    assert s.targets_of(deletion, .All) == (false, false)
     assert s.offer(deletion)? == "kept"
     assert s.offer(last)? == "deleted"
 }
