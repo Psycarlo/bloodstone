@@ -16,7 +16,7 @@ If you want, it stores your members' pictures and videos, too. It answers like t
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.26 (0.0.23 and newer also work)
+- [Blood](https://github.com/anomalyco/blood) 0.0.26 (0.0.24 and newer also work)
 - [libsecp256k1](https://github.com/bitcoin-core/secp256k1) with Schnorr signatures: `brew install secp256k1`, or on Ubuntu `sudo apt install clang lld libsecp256k1-dev`
 
 ### 1. Build
@@ -76,6 +76,31 @@ With `BLOODSTONE_BLOSSOM=true`, Bloodstone is also a [Blossom](https://github.co
 One file may have up to 110 MB, and all of them 10 GB together. [Both can be changed](.env.example). When it's full, uploads are refused and nothing is deleted. A member can have up to 64 uploads on their way at once.
 
 Whoever uploaded a file can delete it, and the owner can delete any. A ban also deletes the files of whoever is banned, while those of members who are only taken off the list stay. Browsers and CDNs that already have a file may keep their copy.
+
+### 7. Store millions of events
+
+The index of all events is in memory. That is the fastest, but takes about half a gigabyte for a million events. With `BLOODSTONE_INDEX=disk` it is in a SQLite database next to the events instead. This is 1.76 million events, 1.2 GB, on one Linux machine:
+
+| | `memory` (default) | `disk` |
+| --- | ---: | ---: |
+| Memory | 765 MB | **41 MB** |
+| Start | 27 s | **0.2 s** |
+| First start | 27 s | 91 s |
+| Newest 500 notes | **2.9 ms** | 3.9 ms |
+| Newest 100 notes of an author | **0.4 ms** | 0.8 ms |
+| Newest 100 notes of 300 authors | **2.0 ms** | 7.0 ms |
+| Search for two common words | **0.9 ms** | 11 ms |
+
+The events themselves stay in `events.jsonl`. The database, `index.db`, takes about as much space as they do, and has nothing that isn't in that file, so it needs no backup. When it is missing, damaged or doesn't fit the file, the next start builds it anew. If that is interrupted, it goes on where it was.
+
+What else is different:
+
+- Every event is on the drive before it is confirmed, as with `BLOODSTONE_WAIT_FOR_DISK=true`.
+- A filter gets 10,000 events at most, and requests that would take more than about two seconds are refused.
+- When replaced and deleted events are cleared from the file, new ones have to wait, about 5 seconds for each million that is stored.
+- The data directory has to be on a drive of the machine, not on a network share.
+
+To change the events by hand, stop the relay and delete `index.db` as well.
 
 ### Putting it online
 
@@ -137,7 +162,7 @@ In [Coolify](https://coolify.io), use the build pack Dockerfile with port 3355, 
 ./bloodstone import team.zip
 ```
 
-Exporting works while the relay runs. Importing needs it stopped, checks every signature, and changes nothing the second time. Names ending in `.jsonl` give plain text instead of a zip.
+Exporting works while the relay runs. Importing needs it stopped, checks every signature, and changes nothing the second time. Names ending in `.jsonl` give plain text instead of a zip. With millions of events, choose that together with `BLOODSTONE_INDEX=disk`: a zip is put together in memory. An import always takes as much memory as the backup is big.
 
 Files aren't part of an export. To back them up, copy `files.jsonl` from the data directory first, and then the directory `files`. That works while the relay runs, too. If `cp` complains that a file vanished, that was an unfinished upload or a file that was just deleted.
 
@@ -204,7 +229,7 @@ strfry collects new events for 100 ms before it sends them on, which is a choice
 | Memory at the end | 111 MB | 1,044 MB | **77 MB** |
 | Start | 68 ms | 162 ms | **16 ms** |
 
-Bloodstone reads its whole file at the start and keeps every index in memory. Relays that keep their index on the drive start faster, and Haven with LMDB also needs less memory. It held fewer events at the end though, 39,000 against 188,000, because it takes fewer in the same time.
+Here, Bloodstone reads its whole file at the start and keeps every index in memory. Relays that keep their index on the drive start faster, and Haven with LMDB also needs less memory. It held fewer events at the end though, 39,000 against 188,000, because it takes fewer in the same time.
 
 **Files**, against the same Haven. Bloodstone confirms an upload when the drive has the file, Haven before that.
 
@@ -251,7 +276,7 @@ With NIP-50, clients can search. An event is found if it has all the words, in a
 
 The same requests were sent to Haven's private relay and to Bloodstone and the answers compared. What differs is meant to:
 
-- A request gets every event that matches. Haven stops at 1,000, or at 250 without a `limit`.
+- A request gets every event that matches, or up to 10,000 for each filter with the index on the disk. Haven stops at 1,000, or at 250 without a `limit`.
 - Tags longer than 100 characters can be searched.
 - A stranger is told `restricted` instead of being asked to log in again.
 - Filters it doesn't understand are refused instead of ignored.
@@ -265,7 +290,9 @@ Bloodstone is one relay, where Haven is four with an address each, and it has no
 
 An event is confirmed, and passed on to others, once it is in the file. If the program crashes or is killed, nothing is lost. The file is brought to the drive every second, so a power cut can cost about the last second. With `BLOODSTONE_WAIT_FOR_DISK=true` every event is on the drive before it is confirmed, which makes a client that waits for each answer about 120 times slower. Many clients at once are almost as fast as before.
 
-All indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 notes take about 160 MB of memory and 0.6 seconds to start, or 100 MB with `BLOODSTONE_SEARCH=false`. That suits a team or a community, not an archive of all of Nostr.
+By default all indexes are kept in memory and rebuilt from the file at the start, on all cores, so there is no second file that could disagree with the first. 200,000 notes take about 160 MB of memory and 0.6 seconds to start, or 100 MB with `BLOODSTONE_SEARCH=false`. That suits a team or a community.
+
+With `BLOODSTONE_INDEX=disk` there is a second file, and the first one decides. Events that come in together are written to `events.jsonl`, brought to the drive, and then added to the index in one transaction that also notes how much of the file it covers. After a crash or a power cut, the start adds what is missing. Every request sees one state of the index, while new events are being added.
 
 Replaced and deleted events are cleared from the file from time to time.
 
