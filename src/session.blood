@@ -49,10 +49,23 @@ pub linear struct Worker {
     pins: Pins,
     secp: SecpContext,
     tally: Tally,
+    /// One if the index is on the disk, or else none.
+    catalog: Vec<Catalog>,
+}
+
+/// The server thread with this number. The keys are those that the index was made with.
+pub fn Worker.open(server: u64, c: Config, h: Hall) -> Worker needs { std.sys.Fs, Secp } fails { std.sys.IoError, NoSecp } {
+    let secp = SecpContext.open()?
+    let keys = h.shelf.with { s => s.book.keys }
+    let w = Worker { server: server, config: c.clone(), keys: keys, standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new(), catalog: [] }
+    errdefer { Worker.close(move w) }
+    if c.filed { w.catalog.push(try { Catalog.open(c.dir, keys)? } catch { e => fail index_error(e) }) }
+    w
 }
 
 pub fn Worker.close(move w: Worker) needs { std.sys.Fs, Secp } {
-    let Worker { server: _, config: _, keys: _, standing: _, pins, secp, tally: _ } = move w
+    let Worker { server: _, config: _, keys: _, standing: _, pins, secp, tally: _, catalog } = move w
+    for c in move catalog { Catalog.close(move c) }
     Pins.close(move pins)
     SecpContext.close(move secp)
 }
@@ -255,7 +268,7 @@ fn Session.stranger_problem(s: Session, w: Worker, e: Event) -> Option<str> {
 }
 
 /// Why an event is refused, if it is.
-fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> Option<str> needs { std.sys.Clock, Secp } {
+fn Session.event_problem(s: Session, mut w: Worker, h: Hall, e: Event, now: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } {
     if w.standing.rules.refusal(e) is .Some(why) { return .Some(why) }
     if !std.bytes.eq(e.true_id(), e.id) { return .Some("invalid: id is computed incorrectly") }
     if !w.secp.verifies(e.author[0..32], e.id[0..32], e.sig[0..64]) { return .Some("invalid: signature is invalid") }
@@ -290,7 +303,8 @@ fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> 
     let others = false
     if e.kind == DELETION {
         let told = s.told(w)
-        let (mine, theirs) = h.shelf.with { x => x.book.kin(e).targets_of(e, w.keys, told) }
+        let kin = w.kin(h, e) ?? return .Some(UNREADABLE)
+        let (mine, theirs) = kin.targets_of(e, w.keys, told)
         // Whoever wrote something here may take it back, member or not.
         if mine && !theirs { return .None }
         others = theirs
@@ -303,9 +317,9 @@ fn Session.event_problem(s: Session, w: Worker, h: Hall, e: Event, now: u64) -> 
     .None
 }
 
-fn Session.take_event(mut s: Session, seat: Seat, mut w: Worker, h: Hall, move e: Event, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Clock, Secp } {
+fn Session.take_event(mut s: Session, seat: Seat, mut w: Worker, h: Hall, move e: Event, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } {
     let id = e.id
-    if s.event_problem(w, h, e, now) is .Some(why) {
+    if s.event_problem(mut w, h, e, now) is .Some(why) {
         w.tally.refused = w.tally.refused + 1
         // First, so that a client that logs in right away knows what for.
         if why.starts_with("auth-required:") { s.push_challenge(mut out) }
@@ -378,6 +392,7 @@ fn take_filters(raw: [u8], mut at: u64, keys: Keys, most: u64) -> Vec<Filter> fa
     all
 }
 
+const UNREADABLE: str = "error: could not read the events"
 const TOO_MUCH: str = "error: too much to go through, please ask for less"
 const NOT_YOURS: str = "auth-required: direct messages are only for those they are from or for"
 
@@ -396,7 +411,7 @@ fn Session.asking_problem(s: Session, w: Worker, h: Hall, id: [u8], now: u64) ->
 }
 
 /// Answers a REQ or COUNT, whose name is `id`. The filters start at `at`.
-fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) {
+fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, move id: std.bytes.Bytes, raw: [u8], at: u64, mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Stdio } {
     // A name that is used again is a new subscription.
     if !counts { s.unsubscribe(id.view_of(), h.inboxes[w.server]) }
     if s.asking_problem(w, h, id.view_of(), now) is .Some(why) {
@@ -430,9 +445,12 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
             return
         }
     }
-    let effort = Effort.new(if guest { GUEST_EFFORT } else { MAX_NUMBER })
+    let effort = w.effort(if guest { GUEST_EFFORT } else { MAX_NUMBER })
     if counts {
-        let n = h.shelf.with { x => x.book.count(filters, sight, mut effort) }
+        let .Some(n) = w.count(h, filters, sight, mut effort) else {
+            push_closed(mut out, id.view_of(), UNREADABLE)
+            return
+        }
         if guest { h.charge(s.client, effort.spent) }
         if effort.is_over() {
             push_closed(mut out, id.view_of(), TOO_MUCH)
@@ -455,11 +473,12 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
     }
     // Before the search: what is saved after it has to come as news.
     h.inboxes[w.server].with { mut b => b.listeners = b.listeners + 1 }
-    let (answer, saves) = ask(h.shelf, mut w.pins, filters, sight, mut effort)
+    let asked = w.ask(h, filters, sight, mut effort)
     if guest { h.charge(s.client, effort.spent) }
-    if effort.is_over() {
+    if effort.is_over() { asked = .None }
+    let (answer, saves) = asked ?? {
         h.inboxes[w.server].with { mut b => b.listeners = b.listeners - 1 }
-        push_closed(mut out, id.view_of(), TOO_MUCH)
+        push_closed(mut out, id.view_of(), if effort.is_over() { TOO_MUCH } else { UNREADABLE })
         return
     }
     let size: u64 = 0
@@ -468,7 +487,7 @@ fn Session.take_question(mut s: Session, mut w: Worker, h: Hall, counts: bool, m
 }
 
 /// Deals with one message.
-fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw: [u8], mut out: std.bytes.Bytes, now: u64) needs { std.sys.Clock, Secp } {
+fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw: [u8], mut out: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } {
     try {
         let at: u64 = 0
         need_mark(raw, mut at, '[', "a message is a JSON list")?
@@ -506,7 +525,7 @@ fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw:
             copy.push_bytes(raw)
             s.held = .Some(copy)
         } else if syncs {
-            s.open_sync(w, h, move id, raw, at, mut out, now)
+            s.open_sync(mut w, h, move id, raw, at, mut out, now)
         } else {
             s.take_question(mut w, h, counts, move id, raw, at, mut out, now)
         }
@@ -514,7 +533,7 @@ fn Session.take_message(mut s: Session, seat: Seat, mut w: Worker, h: Hall, raw:
 }
 
 /// Deals with the question that waited, if it is time.
-fn Session.take_held(mut s: Session, seat: Seat, mut w: Worker, h: Hall, mut out: std.bytes.Bytes, now: u64) -> bool needs { std.sys.Clock, Secp } {
+fn Session.take_held(mut s: Session, seat: Seat, mut w: Worker, h: Hall, mut out: std.bytes.Bytes, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Secp } {
     if s.pending > 0 || s.answers() >= MAX_ANSWERS { return false }
     let .Some(raw) = std.mem.replace(mut s.held, .None) else { return false }
     s.take_message(seat, mut w, h, raw.view_of(), mut out, now)
@@ -542,7 +561,7 @@ fn Session.go_on(mut s: Session, mut w: Worker, h: Hall, mut out: std.bytes.Byte
             }
             if failed {
                 out.truncate(before)
-                push_closed(mut out, s.subs[at].id.view_of(), "error: could not read the events")
+                push_closed(mut out, s.subs[at].id.view_of(), UNREADABLE)
                 let id = s.subs[at].id.clone()
                 s.unsubscribe(id.view_of(), h.inboxes[w.server])
                 return true

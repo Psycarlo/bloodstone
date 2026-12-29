@@ -23,9 +23,7 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
     let port = std.sys.Net.local_port(l) ?? 0
     let _ = std.os.into_raw(move l)
     std.sys.Fs.make_dir_all("/d")?
-    let secp = SecpContext.open()?
-    errdefer { SecpContext.close(move secp) }
-    let (shelf, writer, _) = open_shelf("/d", test_keys())?
+    let (shelf, writer, _) = open_store("/d", test_keys(), c.filed)?
     let h = Hall.new(move shelf, move writer, Gate.new(c, std.crypto.SipKey.from_bytes([5; 16]), std.sys.Clock.now()), c, members, Rules.new())
     errdefer { Hall.close(move h) }
     let porters: Vec<std.sync.Mutex<Porter>> = []
@@ -35,9 +33,11 @@ fn House.open(c: Config, most: u64, most_held: u64) -> House needs { std.sys.Fs,
         h.files.push(Files.new(move cellar, move keeper, c, 100))
         porters.push(std.sync.Mutex.new(Porter.open(h)?))
     }
+    let w = Worker.open(0, c, h)?
+    errdefer { Worker.close(move w) }
     let desk = Desk.open(listener, 0, h)?
     House {
-        w: Worker { server: 0, config: c.clone(), keys: test_keys(), standing: h.standing(), pins: Pins.new(), secp: move secp, tally: Tally.new() },
+        w: move w,
         h: move h,
         desk: move desk,
         lounge: Lounge.new(most, most_held),
@@ -226,41 +226,43 @@ test "pages" {
 }
 
 test "conversations over connections" {
-    provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let x = House.open(open_config()?, 100, MAX_HELD)?
-        defer { House.close(move x) }
-        let a = x.welcome(OWNER)?
-        defer { Guest.leave(move a) }
-        let b = x.welcome(MEMBER)?
-        defer { Guest.leave(move b) }
-        assert x.say(mut b, r#"["REQ","live",{"kinds":[1]}]"#, 1)? == "EOSE live"
-        assert x.say(mut a, "[\"EVENT\",${wire(signed_by(OWNER, 1, 5, "[]", "hello")?)}]", 1)? == "true"
-        assert x.hear(mut b, 1)? == "live hello"
-        // A long one, which takes several reads and writes.
-        let long = "é".repeat(200000)
-        assert x.say(mut a, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", long)?)}]", 1)? == "true"
-        assert x.hear(mut b, 1)? == "live $long"
-        assert x.say(mut a, r#"["REQ","all",{}]"#, 3)? == "all $long, all hello, EOSE all"
-        // Byte by byte, in pieces, with a ping in between.
-        let raw = std.bytes.Bytes.new()
-        push_masked(mut raw, 0x01, b"[\"COUNT\",")
-        push_masked(mut raw, 0x89, b"there?")
-        push_masked(mut raw, 0x80, b"\"n\",{}]")
-        for i in 0..raw.len() {
-            x.send(mut a, raw.view_range(i, i + 1))?
-            x.round()?
+    for filed in [false, true] {
+        provide { Street, std.sys.Clock.Live, std.tasks.PoolTasks } {
+            let x = House.open(Config { filed: filed, ..open_config()? }, 100, MAX_HELD)?
+            defer { House.close(move x) }
+            let a = x.welcome(OWNER)?
+            defer { Guest.leave(move a) }
+            let b = x.welcome(MEMBER)?
+            defer { Guest.leave(move b) }
+            assert x.say(mut b, r#"["REQ","live",{"kinds":[1]}]"#, 1)? == "EOSE live"
+            assert x.say(mut a, "[\"EVENT\",${wire(signed_by(OWNER, 1, 5, "[]", "hello")?)}]", 1)? == "true"
+            assert x.hear(mut b, 1)? == "live hello"
+            // A long one, which takes several reads and writes.
+            let long = "é".repeat(200000)
+            assert x.say(mut a, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", long)?)}]", 1)? == "true"
+            assert x.hear(mut b, 1)? == "live $long"
+            assert x.say(mut a, r#"["REQ","all",{}]"#, 3)? == "all $long, all hello, EOSE all"
+            // Byte by byte, in pieces, with a ping in between.
+            let raw = std.bytes.Bytes.new()
+            push_masked(mut raw, 0x01, b"[\"COUNT\",")
+            push_masked(mut raw, 0x89, b"there?")
+            push_masked(mut raw, 0x80, b"\"n\",{}]")
+            for i in 0..raw.len() {
+                x.send(mut a, raw.view_range(i, i + 1))?
+                x.round()?
+            }
+            assert x.hear(mut a, 2)? == "pong there?, COUNT n {count:2}"
+            // Goodbye.
+            raw.clear()
+            push_masked(mut raw, 0x88, [3, 232])
+            x.send(mut a, raw.view_of())?
+            assert x.hear(mut a, 1)? == "close 1000"
+            for _i in 0..5 { x.round()? }
+            a.read()
+            assert a.over
+            // The other one is still here.
+            assert x.say(mut b, r#"["COUNT","n",{}]"#, 1)? == "COUNT n {count:2}"
         }
-        assert x.hear(mut a, 2)? == "pong there?, COUNT n {count:2}"
-        // Goodbye.
-        raw.clear()
-        push_masked(mut raw, 0x88, [3, 232])
-        x.send(mut a, raw.view_of())?
-        assert x.hear(mut a, 1)? == "close 1000"
-        for _i in 0..5 { x.round()? }
-        a.read()
-        assert a.over
-        // The other one is still here.
-        assert x.say(mut b, r#"["COUNT","n",{}]"#, 1)? == "COUNT n {count:2}"
     }
 }
 

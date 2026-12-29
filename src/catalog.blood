@@ -1,0 +1,563 @@
+// The index on the disk, for more events than fit into memory: a SQLite database, `index.db`, next
+// to the file of events. It has what a `Book` has in memory, and nothing that isn't in the events
+// themselves. Whenever it is missing or doesn't fit the file, it is built anew.
+//
+// Only the writer changes it. New events appear in it together, once their lines are safe on the
+// disk, so it never knows of events that the file doesn't have. Every question sees one state of
+// it, from its beginning to its end, whatever is written meanwhile.
+namespace bloodstone
+
+/// Goes up when the tables change: older ones are of no use then.
+const LAYOUT: u64 = 1
+
+/// `entries` is the tree, `events` has the slots. There are two tables of these: writing the file
+/// anew moves every event, so the other one is filled meanwhile. `words` has the events of each
+/// word, in pieces. Because an event has many words, those of new events wait in `fresh` until
+/// there are enough to make it worthwhile, and so do those of events that are gone.
+///
+/// The keys of the entries are bytes, but have to be called text: to delete a row by its key, bsqlite
+/// only looks up numbers and text, and goes through the whole table for anything else.
+const TABLES: str = "CREATE TABLE about(n INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE entries(k TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE events0(slot INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE events1(slot INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE words(k INTEGER PRIMARY KEY, slots BLOB NOT NULL);
+CREATE TABLE fresh(slot INTEGER PRIMARY KEY, added INTEGER NOT NULL, words BLOB NOT NULL)"
+
+/// The rows of `about`: the layout and the keys, the mark, and what follows when the file that is
+/// being written anew takes the place of the old one: the next mark, and entries that go then.
+const ORIGIN: i64 = 0
+const NOW: i64 = 1
+const NEXT: i64 = 2
+
+/// What everyone asks, by number.
+const ABOUT: u64 = 0
+const LIST: u64 = 1
+const EVENT: u64 = 2
+const SHEET: u64 = 4
+const SHEETS: u64 = 5
+const FRESH: u64 = 6
+const COUNT: u64 = 7
+const QUESTIONS: [str; 8] = [
+    "SELECT data FROM about WHERE n = ?1",
+    "SELECT k FROM entries WHERE k >= ?1 AND k < ?2 ORDER BY k LIMIT ?3",
+    "SELECT data FROM events0 WHERE slot = ?1",
+    "SELECT data FROM events1 WHERE slot = ?1",
+    "SELECT slots, k FROM words WHERE k >= ?1 AND k <= ?2 ORDER BY k DESC LIMIT 1",
+    "SELECT slots FROM words WHERE k >= ?1 AND k <= ?2 ORDER BY k LIMIT ?3",
+    "SELECT words, slot, added FROM fresh WHERE slot >= ?1 ORDER BY slot LIMIT ?2",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM entries WHERE k >= ?1 AND k < ?2 LIMIT ?3)",
+]
+
+/// What only the writer does, by number.
+const SET_ABOUT: u64 = 8
+const ADD_ENTRY: u64 = 9
+const DROP_ENTRY: u64 = 10
+const SET_EVENT: u64 = 11
+const DROP_ROW: u64 = 13
+const EVENTS: u64 = 15
+const SET_SHEET: u64 = 17
+const DROP_SHEET: u64 = 18
+const SET_FRESH: u64 = 19
+const DROP_FRESH: u64 = 20
+const CHANGES: [str; 13] = [
+    "INSERT OR REPLACE INTO about VALUES(?1, ?2)",
+    "INSERT OR IGNORE INTO entries VALUES(?1)",
+    "DELETE FROM entries WHERE k = ?1",
+    "INSERT OR REPLACE INTO events0 VALUES(?1, ?2)",
+    "INSERT OR REPLACE INTO events1 VALUES(?1, ?2)",
+    "DELETE FROM events0 WHERE slot = ?1",
+    "DELETE FROM events1 WHERE slot = ?1",
+    "SELECT data, slot FROM events0 WHERE slot >= ?1 ORDER BY slot LIMIT ?2",
+    "SELECT data, slot FROM events1 WHERE slot >= ?1 ORDER BY slot LIMIT ?2",
+    "INSERT OR REPLACE INTO words VALUES(?1, ?2)",
+    "DELETE FROM words WHERE k = ?1",
+    "INSERT OR REPLACE INTO fresh VALUES(?1, ?2, ?3)",
+    "DELETE FROM fresh WHERE slot = ?1",
+]
+
+/// A connection to the index. Not marked `linear`, though its parts are, so that it can be in a
+/// list: whoever has one or none keeps it in a list.
+pub struct Catalog {
+    db: bsqlite.Database,
+    asks: Vec<bsqlite.Statement>,
+    keys: Keys,
+}
+
+/// Which state of the file the index is about, and what is in it.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    /// Which of the two tables has the events.
+    side: u64,
+    /// The size of the file up to the last line that was looked at, and a hash of its last bytes.
+    covered: u64,
+    tail: u64,
+    /// The slot of the next event. Slots aren't used twice, and events that came later have
+    /// higher ones.
+    next: u64,
+    /// The words of the slots before this one are in `words`, those of the others in `fresh`.
+    merged: u64,
+    live: u64,
+    live_bytes: u64,
+    /// The number of the log.
+    number: u64,
+    /// How many events were saved so far.
+    saves: u64,
+    /// Counts the changes, to find out whether one went through.
+    turn: u64,
+}
+
+fn index_path(dir: str) -> str { "$dir/index.db" }
+
+/// Whether the index itself is the problem, so that only a new one helps.
+fn is_broken(e: bsqlite.Error) -> bool {
+    match e {
+        .Io | .ResourceLimit | .Full | .BrokenPipe | .Busy | .Transaction => false,
+        _ => true,
+    }
+}
+
+/// An error of the index the way those of files are told.
+fn index_error(e: bsqlite.Error) -> std.sys.IoError {
+    std.sys.IoError { kind: .Other { code: if e == .Full { std.os.ENOSPC } else { std.os.EIO } }, path: "index.db: $e" }
+}
+
+/// An entry of the tree on the disk. The bytes of a key are in the order of the entries: `first`,
+/// the beginning of the event's id, sorts those of the same second.
+@derive(Copy, Eq, Ord)
+struct Filed { hi: u64, lo: u32, back: u64, first: u64, slot: u32 }
+
+const FILED_SIZE: u64 = 31
+
+fn Filed.bytes(f: Filed) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FILED_SIZE)
+    out.push_u64_be(f.hi)
+    out.push_u32_be(f.lo)
+    // Times have 53 bits.
+    out.push_byte((f.back >> 48).to_u8())
+    out.push_u16_be((f.back >> 32).to_u16())
+    out.push_u32_be(f.back.to_u32())
+    out.push_u64_be(f.first)
+    out.push_u32_be(f.slot)
+    out.into_vec()
+}
+
+fn filed_from(raw: [u8]) -> Filed fails { bsqlite.Error } {
+    if raw.len != FILED_SIZE { fail .Corrupt }
+    Filed {
+        hi: std.bytes.load_u64_be(raw, 0),
+        lo: std.bytes.load_u32_be(raw, 8),
+        // The byte before it belongs to `lo`.
+        back: std.bytes.load_u64_be(raw, 11) & 0xffffffffffffff,
+        first: std.bytes.load_u64_be(raw, 19),
+        slot: std.bytes.load_u32_be(raw, 27),
+    }
+}
+
+fn first_of(id: [u8; 32]) -> u64 { std.bytes.load_u64_be(id[0..32], 0) }
+
+fn filed_of(e: Entry, slot: u32, id: [u8; 32]) -> Filed { Filed { hi: e.hi, lo: e.lo, back: e.back, first: first_of(id), slot: slot } }
+
+/// The place before all entries of a key that aren't newer than what `back` stands for.
+fn bound_of(key: Key, back: u64) -> Vec<u8> { Filed { hi: key.hi, lo: key.lo, back: back, first: 0, slot: 0 }.bytes() }
+
+/// The place right behind an entry.
+fn Filed.after(f: Filed) -> Vec<u8> {
+    let raw = f.bytes()
+    raw.push(0)
+    raw
+}
+
+const SLOT_SIZE: u64 = 63
+
+fn Slot.bytes(s: Slot) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SLOT_SIZE)
+    out.push_bytes(s.id[0..32])
+    out.push_u64_be(s.at)
+    out.push_u64_be(s.time)
+    out.push_u64_be(s.author)
+    out.push_u32_be(s.len)
+    out.push_u16_be(s.kind)
+    out.push_byte(if s.state == .Spent { 1 } else { 0 })
+    out.into_vec()
+}
+
+fn slot_from(raw: [u8]) -> Slot fails { bsqlite.Error } {
+    if raw.len != SLOT_SIZE { fail .Corrupt }
+    let id: [u8; 32] = [0; 32]
+    for i in 0..32 { id[i] = raw[i] }
+    Slot {
+        id: id,
+        at: std.bytes.load_u64_be(raw, 32),
+        time: std.bytes.load_u64_be(raw, 40),
+        author: std.bytes.load_u64_be(raw, 48),
+        len: std.bytes.load_u32_be(raw, 56),
+        kind: std.bytes.load_u16_be(raw, 60),
+        state: if raw[62] == 0 { .Live } else { .Spent },
+    }
+}
+
+const MARK_SIZE: u64 = 80
+
+fn Mark.bytes(m: Mark) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(MARK_SIZE)
+    for n in [m.side, m.covered, m.tail, m.next, m.merged, m.live, m.live_bytes, m.number, m.saves, m.turn] { out.push_u64_be(n) }
+    out.into_vec()
+}
+
+fn mark_from(raw: [u8]) -> Mark fails { bsqlite.Error } {
+    if raw.len != MARK_SIZE { fail .Corrupt }
+    let n: [u64; 10] = [0; 10]
+    for i in 0..10 { n[i] = std.bytes.load_u64_be(raw, i * 8) }
+    if n[0] > 1 { fail .Corrupt }
+    Mark { side: n[0], covered: n[1], tail: n[2], next: n[3], merged: n[4], live: n[5], live_bytes: n[6], number: n[7], saves: n[8], turn: n[9] }
+}
+
+/// Numbers of 32 bits, one after the other.
+fn bytes_of_list(list: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(list.len * 4)
+    for i in 0..list.len { out.push_u32_be(list[i]) }
+    out.into_vec()
+}
+
+/// Whether a sorted list of such numbers has `n`.
+fn list_has(raw: [u8], n: u32) -> bool {
+    let low: u64 = 0
+    let high = raw.len / 4
+    while low < high {
+        let mid = (low + high) / 2
+        let there = std.bytes.load_u32_be(raw, mid * 4)
+        if there == n { return true }
+        if there < n { low = mid + 1 } else { high = mid }
+    }
+    false
+}
+
+/// A row of `words`: a word, and the first of its slots.
+fn sheet_key(word: u32, slot: u32) -> i64 {
+    // The upper half of the numbers without a sign are the negative ones.
+    let half = 1u64 << 63
+    let n = word_entry(word, slot)
+    if n < half { n.to_i64() } else { (n - half).to_i64() - std.i64.MAX - 1 }
+}
+
+/// The slot in such a key.
+fn slot_of_sheet(k: i64) -> u32 { (k & 0xffffffff).to_u32() }
+
+fn let_statement_go(move st: bsqlite.Statement) {
+    let _: () = loop (cur: bsqlite.Statement = move st) {
+        match move bsqlite.Statement.release_closed(move cur) {
+            .None => break,
+            .Some(still) => continue(move still),
+        }
+    }
+}
+
+/// Opening the database fails while somebody else is just doing that. How long to wait before the
+/// next try, in nanoseconds: twice as long each time, and not longer than this. It makes 0.1 seconds.
+const SHORTEST_PAUSE: u64 = 100000
+const LONGEST_PAUSE: u64 = 51200000
+
+fn wait_for(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
+fn open_database(path: str, writes: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let pause = SHORTEST_PAUSE
+    loop {
+        // Nobody else writes to it, and whether it is whole shows when it is read. To go through all
+        // of it at every start would take too long.
+        let opened = if writes { try { bsqlite.Database.open_rw_trusted(path)? } } else { try { bsqlite.Database.open(path)? } }
+        match move opened {
+            .Ok(db) => return move db,
+            .Err(e) => if e != .Busy || pause > LONGEST_PAUSE { fail e },
+        }
+        wait_for(pause)
+        pause = pause * 2
+    }
+}
+
+/// How long to wait for another connection that is in the way.
+const PATIENT: std.time.Duration = std.time.Duration { ns: 10000000000 }
+
+/// Opens a connection.
+fn connect(dir: str, keys: Keys, writes: bool) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = Catalog { db: open_database(index_path(dir), writes)?, asks: [], keys: keys }
+    errdefer { Catalog.close(move a) }
+    a.db.set_busy_timeout(PATIENT)
+    if writes {
+        a.run("PRAGMA journal_mode=WAL")?
+        // The lines are what has to be safe. Of the index it is enough that nothing is out of order.
+        a.run("PRAGMA synchronous=NORMAL")?
+        // The clerk does it, who also has to know how long the log gets.
+        a.run("PRAGMA wal_autocheckpoint=0")?
+    }
+    // In KiB.
+    a.run(if writes { "PRAGMA cache_size=-65536" } else { "PRAGMA cache_size=-8192" })?
+    a
+}
+
+fn Catalog.prepare(mut a: Catalog, writes: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..QUESTIONS.len { a.asks.push(a.db.prepare(QUESTIONS[i])?) }
+    if writes { for i in 0..CHANGES.len { a.asks.push(a.db.prepare(CHANGES[i])?) } }
+}
+
+/// Opens the index to ask it something. The writer has to have it open already, or nobody.
+pub fn Catalog.open(dir: str, keys: Keys) -> Catalog needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = connect(dir, keys, false)?
+    errdefer { Catalog.close(move a) }
+    a.prepare(false)?
+    a
+}
+
+pub fn Catalog.close(move a: Catalog) needs { std.sys.Fs } {
+    let Catalog { db, asks, keys: _ } = move a
+    for st in move asks {
+        match move bsqlite.Statement.finish(move st, mut db) {
+            .Closed | .Failed(_) => (),
+            .WrongOwner(other) => let_statement_go(move other),
+        }
+    }
+    bsqlite.Database.close(move db)
+}
+
+/// Closes the connection and opens another one, as after an error. Fails when that doesn't work,
+/// and the old one stays.
+fn Catalog.renew(mut a: Catalog, dir: str, writes: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // What it still holds could be in the way of the new one.
+    let _ = try { a.run("ROLLBACK")? }
+    let b = connect(dir, a.keys, writes)?
+    errdefer { Catalog.close(move b) }
+    b.prepare(writes)?
+    Catalog.close(std.mem.replace(mut a, move b))
+}
+
+fn Catalog.run(mut a: Catalog, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } { let _ = a.db.exec(sql)? }
+
+/// Asks a question, whose rows `take` then gets one by one.
+fn Catalog.ask_for(mut a: Catalog, n: u64, move values: Vec<bsqlite.OwnedVal>, take: |bsqlite.Statement| -> () fails E) needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    // A question that isn't over would be in the way of all others.
+    errdefer { let _ = try { a.asks[n].reset(mut a.db)? } }
+    let i: u32 = 1
+    for v in move values {
+        a.asks[n].bind(i, v)?
+        i = i + 1
+    }
+    while a.asks[n].step(mut a.db)? is .Row { take(a.asks[n])? }
+    a.asks[n].reset(mut a.db)?
+}
+
+/// The bytes in a column of the current row.
+fn bytes_in(st: bsqlite.Statement, column: u32) -> [u8] from { st } fails { bsqlite.Error } {
+    match st.column(column)? {
+        .Blob(raw) | .Text(raw) => raw.view_of(),
+        _ => fail .Corrupt,
+    }
+}
+
+fn int_in(st: bsqlite.Statement, column: u32) -> i64 fails { bsqlite.Error } {
+    match st.column(column)? {
+        .Int(n) => n,
+        _ => fail .Corrupt,
+    }
+}
+
+/// The bytes that a question for one row gives, if there is such a row.
+fn Catalog.bytes_at(mut a: Catalog, n: u64, move values: Vec<bsqlite.OwnedVal>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found: Option<Vec<u8>> = .None
+    a.ask_for(n, move values) { st => found = .Some(bytes_in(st, 0)?.to_vec()) }?
+    found
+}
+
+fn Catalog.change(mut a: Catalog, n: u64, move values: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } { a.ask_for(n, move values) { _st => () }? }
+
+fn Catalog.mark(mut a: Catalog) -> Mark needs { std.sys.Fs } fails { bsqlite.Error } { mark_from((a.bytes_at(ABOUT, [.Int(NOW)])? ?? fail .Corrupt).view_of())? }
+
+/// Brings what is in the log of the database to where it belongs, and has the log begin anew. Gives
+/// whether that worked: not while anybody is reading.
+fn Catalog.cut_log(mut a: Catalog) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    a.db.set_busy_timeout(std.time.Duration { ns: 0 })
+    let cut = try { a.run("PRAGMA wal_checkpoint(TRUNCATE)")? }
+    a.db.set_busy_timeout(PATIENT)
+    match cut {
+        .Ok(_) => true,
+        .Err(e) => if e == .Busy { false } else { fail e },
+    }
+}
+
+/// The next mark and what goes with it, if the file was being written anew.
+fn Catalog.next(mut a: Catalog) -> Option<(Mark, Vec<Filed>)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = a.bytes_at(ABOUT, [.Int(NEXT)])? ?? return .None
+    if raw.len() < MARK_SIZE { fail .Corrupt }
+    let drops: Vec<Filed> = []
+    let at = MARK_SIZE
+    while at < raw.len() {
+        drops.push(filed_from(raw[at..min_u64(at + FILED_SIZE, raw.len())])?)
+        at = at + FILED_SIZE
+    }
+    .Some((mark_from(raw[0..MARK_SIZE])?, move drops))
+}
+
+/// The event in a slot, unless it is gone.
+fn Catalog.event(mut a: Catalog, side: u64, slot: u32) -> Option<Slot> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = a.bytes_at(EVENT + side, [.Int(slot.to_i64())])? ?? return .None
+    .Some(slot_from(raw.view_of())?)
+}
+
+/// How many rows of `fresh` are read at once. The database keeps all that it finds in memory until it
+/// was looked at, and gives up at 128 MB.
+const FRESH_AT_ONCE: u64 = 512
+
+/// Goes through `fresh`: `take` gets the words of an event, its slot, and whether it is a new one.
+fn Catalog.each_fresh(mut a: Catalog, take: |[u8], u32, bool| -> () fails E) needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let from: i64 = 0
+    loop {
+        let n: u64 = 0
+        a.ask_for(FRESH, [.Int(from), .Int(FRESH_AT_ONCE.to_i64())]) { st =>
+            let slot = int_in(st, 1)?
+            take(bytes_in(st, 0)?, slot.to_u32(), int_in(st, 2)? == 1)?
+            from = slot + 1
+            n = n + 1
+        }?
+        if n < FRESH_AT_ONCE { return }
+    }
+}
+
+/// Up to `most` entries from one place up to another.
+fn Catalog.list(mut a: Catalog, from: Vec<u8>, to: Vec<u8>, most: u64) -> Vec<Filed> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all: Vec<Filed> = []
+    a.ask_for(LIST, [.Text(from.clone()), .Text(to.clone()), .Int(most.to_i64())]) { st => all.push(filed_from(bytes_in(st, 0)?)?) }?
+    all
+}
+
+/// How many entries there are from one place up to another, or `most` if there are more.
+fn Catalog.length(mut a: Catalog, from: Vec<u8>, to: Vec<u8>, most: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n: u64 = 0
+    a.ask_for(COUNT, [.Text(from.clone()), .Text(to.clone()), .Int(most.to_i64())]) { st => n = int_in(st, 0)?.to_u64() }?
+    n
+}
+
+/// The newest event under a key that isn't older than `since`, leaving out those in `gone`.
+fn Catalog.first(mut a: Catalog, side: u64, key: Key, since: u64, gone: Set<u32>) -> Option<Held> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let from = bound_of(key, 0)
+    let to = bound_of(key, back_of(since) + 1)
+    let most: u64 = 2
+    loop {
+        let some = a.list(from, to, most)?
+        for e in some {
+            if gone.contains(e.slot) { continue }
+            if a.event(side, e.slot)? is .Some(slot) { return .Some(Held { number: e.slot, filed: true, slot: slot }) }
+        }
+        if some.len() < most { return .None }
+        from = some[some.len() - 1].after()
+        most = 256
+    }
+}
+
+/// How much of the end of the file has to be the same for an index to be about it.
+const TAIL: u64 = 4096
+
+fn tail_of(file: std.os.Fd, covered: u64, keys: Keys) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = min_u64(covered, TAIL)
+    let raw = std.bytes.Bytes.with_capacity(len)
+    read_whole(file, covered - len, len, mut raw)?
+    keys.first.hash24(raw.view_of())
+}
+
+fn Mark.fits(m: Mark, file: std.os.Fd, size: u64, keys: Keys) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    m.covered <= size && tail_of(file, m.covered, keys)? == m.tail
+}
+
+/// The mark that is about `file`: usually the current one. When the relay was stopped right after it
+/// had put a new file in place, it is the next one, and becomes the current one here.
+fn Catalog.find_mark(mut a: Catalog, file: std.os.Fd) -> Option<Mark> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    let now = a.mark()?
+    let .Some((next, drops)) = a.next()? else { return if now.fits(file, size, a.keys)? { .Some(now) } else { .None } }
+    if now.fits(file, size, a.keys)? {
+        a.clear_side(1 - now.side)?
+        return .Some(now)
+    }
+    if !next.fits(file, size, a.keys)? { return .None }
+    a.prepare_turn(next, drops)?
+    a.run("COMMIT")?
+    a.clear_side(1 - next.side)?
+    .Some(next)
+}
+
+/// Makes the next mark the current one, except for the `COMMIT`.
+fn Catalog.prepare_turn(mut a: Catalog, next: Mark, drops: Vec<Filed>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    a.run("BEGIN IMMEDIATE")?
+    for e in drops { a.change(DROP_ENTRY, [.Text(e.bytes())])? }
+    a.set_mark(next)?
+    a.run("DELETE FROM about WHERE n = $NEXT")?
+}
+
+/// Clears a table of events that isn't in use, and what was noted for it.
+fn Catalog.clear_side(mut a: Catalog, side: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    a.run("DELETE FROM about WHERE n = $NEXT")?
+    a.run("DELETE FROM events$side")?
+}
+
+fn Catalog.set_mark(mut a: Catalog, m: Mark) needs { std.sys.Fs } fails { bsqlite.Error } { a.change(SET_ABOUT, [.Int(NOW), .Blob(m.bytes())])? }
+
+/// The keys that an index was made with, if this program can use it.
+fn Catalog.origin(mut a: Catalog) -> Option<Keys> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = a.bytes_at(ABOUT, [.Int(ORIGIN)])? ?? return .None
+    if raw.len() != 48 || std.bytes.load_u64_be(raw, 0) != LAYOUT { return .None }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[16 + i] }
+    .Some(Keys.of_seed(seed, std.bytes.load_u64_be(raw, 8) == 1))
+}
+
+fn remove_index(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for end in ["-shm", "-wal", ""] {
+        let path = "${index_path(dir)}$end"
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+}
+
+/// The index that is there, if it is one for `file`.
+fn take_up_index(dir: str, file: std.os.Fd, keys: Keys) -> Option<(Catalog, Mark)> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let a = connect(dir, keys, true)?
+    let mark: Option<Mark> = .None
+    {
+        errdefer { Catalog.close(move a) }
+        a.prepare(true)?
+        if a.origin()? is .Some(own) {
+            a.keys = own
+            if own.searches == keys.searches { mark = a.find_mark(file)? }
+        }
+    }
+    if mark is .Some(m) { return .Some((move a, m)) }
+    Catalog.close(move a)
+    .None
+}
+
+/// Opens the index for the writer, a new one with these keys if there is none for `file`.
+fn open_index(dir: str, file: std.os.Fd, keys: Keys) -> (Catalog, Mark) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if std.sys.Fs.exists(index_path(dir))? {
+        let old = try { take_up_index(dir, file, keys)? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+            e => if is_broken(e) { .None } else { fail e },
+        }
+        if move old is .Some(there) { return move there }
+    }
+    remove_index(dir)?
+    let a = connect(dir, keys, true)?
+    errdefer { Catalog.close(move a) }
+    a.run("BEGIN")?
+    a.run(TABLES)?
+    let origin = std.bytes.Bytes.with_capacity(48)
+    origin.push_u64_be(LAYOUT)
+    origin.push_u64_be(if keys.searches { 1 } else { 0 })
+    origin.push_bytes(keys.seed[0..32])
+    let mark = Mark { side: 0, covered: 0, tail: tail_of(file, 0, keys)?, next: 0, merged: 0, live: 0, live_bytes: 0, number: 0, saves: 0, turn: 0 }
+    a.prepare(true)?
+    a.change(SET_ABOUT, [.Int(ORIGIN), .Blob(origin.into_vec())])?
+    a.set_mark(mark)?
+    a.run("COMMIT")?
+    (move a, mark)
+}

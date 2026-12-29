@@ -110,3 +110,16 @@ test "settings for files" {
     assert complaint("BLOODSTONE_BLOSSOM_MAX_FILE_MB=0") == "BLOODSTONE_BLOSSOM_MAX_FILE_MB: must be between 1 and 1000000"
     assert complaint("BLOODSTONE_BLOSSOM_MAX_TOTAL_GB=1000001") == "BLOODSTONE_BLOSSOM_MAX_TOTAL_GB: must be between 1 and 1000000"
 }
+
+test "where the index is" {
+    let head = "OWNER_NPUB=$NPUB\nRELAY_URL=relay.example.com\n"
+    for text in ["", "BLOODSTONE_INDEX=", "BLOODSTONE_INDEX=memory"] {
+        let c = config_of("$head$text")?
+        assert !c.filed && !c.info(Rules.new()).contains("max_limit")
+    }
+    let c = config_of("${head}BLOODSTONE_INDEX=disk")?
+    assert c.filed && c.info(Rules.new()).contains("\"max_limit\":10000,")
+    let open = config_of("${head}BLOODSTONE_INDEX=disk\nBLOODSTONE_PUBLIC_READ=true")?
+    assert open.filed && open.info(Rules.new()).contains("\"max_limit\":1000,")
+    assert complaint("BLOODSTONE_INDEX=Disk") == "BLOODSTONE_INDEX: \"Disk\" is neither memory nor disk"
+}

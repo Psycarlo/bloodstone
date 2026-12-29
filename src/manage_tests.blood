@@ -167,7 +167,7 @@ test "the owner manages a running relay" {
         assert x.say(mut b, "[\"EVENT\",${wire(second)}]", 1)? == "false blocked: the author is banned from this relay"
         assert x.say(mut a, "[\"EVENT\",${wire(second)}]", 1)? == "false blocked: the author is banned from this relay"
         assert x.say(mut a, r#"["REQ","all",{}]"#, 2)? == "all mine, EOSE all"
-        assert look("/d")?.0.len() == 1 && read_rules("/d")?.banned_keys.contains(member)
+        assert look("/d", false)?.0.len() == 1 && read_rules("/d")?.banned_keys.contains(member)
         assert x.manage("{\"method\":\"unbanpubkey\",\"params\":[\"$member\"]}")? == "200 {\"result\":true}"
         assert x.say(mut b, "[\"EVENT\",${wire(second)}]", 1)? == "true"
         assert x.hear(mut a, 1)? == "all second"
@@ -247,24 +247,26 @@ test "an answer that took the writer long" {
 }
 
 test "an event that was let in before a ban" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
-        let r = Room.open(test_config()?, 1)?
-        defer { Room.close(move r) }
-        assert r.log_in(0, MEMBER)? == "true"
-        // The writer gets it after the ban, from a thread that didn't know.
-        assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .BanKey { key: key_of(MEMBER)?, reason: "" })
-        r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 5, "[]", "late")?)}]")
-        r.settle()?
-        assert r.heard(0) == "false blocked: the author is banned from this relay"
-        assert r.h.inboxes[0].with { b => b.replies.len() == 1 && b.replies[0].seat.fd == 5 && b.replies[0].reply.status == 200 }
-        // And before it, together with one that comes after.
-        assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .UnbanKey { key: key_of(MEMBER)? })
-        r.settle()?
-        r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 6, "[]", "early")?)}]")
-        assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .BanKey { key: key_of(MEMBER)?, reason: "" })
-        r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 7, "[]", "late")?)}]")
-        r.settle()?
-        assert r.heard(0) == "true, false blocked: the author is banned from this relay"
-        assert r.h.shelf.with { s => s.book.live } == 0
+    for filed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+            let r = Room.open(Config { filed: filed, ..test_config()? }, 1)?
+            defer { Room.close(move r) }
+            assert r.log_in(0, MEMBER)? == "true"
+            // The writer gets it after the ban, from a thread that didn't know.
+            assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .BanKey { key: key_of(MEMBER)?, reason: "" })
+            r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 5, "[]", "late")?)}]")
+            r.settle()?
+            assert r.heard(0) == "false blocked: the author is banned from this relay"
+            assert r.h.inboxes[0].with { b => b.replies.len() == 1 && b.replies[0].seat.fd == 5 && b.replies[0].reply.status == 200 }
+            // And before it, together with one that comes after.
+            assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .UnbanKey { key: key_of(MEMBER)? })
+            r.settle()?
+            r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 6, "[]", "early")?)}]")
+            assert r.h.manage(Seat { server: 0, fd: 5, serial: 5 }, .BanKey { key: key_of(MEMBER)?, reason: "" })
+            r.tell(0, "[\"EVENT\",${wire(signed_by(MEMBER, 1, 7, "[]", "late")?)}]")
+            r.settle()?
+            assert r.heard(0) == "true, false blocked: the author is banned from this relay"
+            assert r.h.shelf.with { s => s.book.live } == 0
+        }
     }
 }

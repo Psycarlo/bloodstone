@@ -29,7 +29,7 @@ pub enum Task {
 pub struct Answered { seat: Seat, reply: Reply }
 
 /// What the sender of an event gets to hear.
-pub struct Done { seat: Seat, id: [u8; 32], accepted: bool, message: str }
+pub struct Done { seat: Seat, id: [u8; 32], accepted: bool, message: str, stored: bool }
 
 /// An event that is new. Ephemeral ones aren't saved and have no number.
 pub struct News { number: Option<u64>, line: std.bytes.Bytes, facts: Facts }
@@ -219,6 +219,9 @@ fn Hall.manage(h: Hall, seat: Seat, move call: Call) -> bool {
     std.sync.Channel.try_send(h.tasks, .Manage { seat: seat, call: move call }) is .Ok(_)
 }
 
+/// How much of events is saved together, at most, in bytes, unless a single one is larger.
+const BATCH_BYTES: u64 = 1048576
+
 /// Saves some events and tells everybody who should know.
 fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let news: Vec<News> = []
@@ -231,6 +234,7 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
         h.waiting.fetch_sub(event.line.len(), .Relaxed)
         let accepted = true
         let message = ""
+        let stored = !is_ephemeral(event.kind)
         let refusal = std.mem.replace(mut refusals[n], .None)
         n = n + 1
         if refusal is .Some(why) {
@@ -258,7 +262,22 @@ fn save_all(h: Hall, mut w: Writer, move orders: Vec<Order>) needs { std.sys.Fs,
                 _ => ?,
             }
         }
-        done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message })
+        done[seat.server].push(Done { seat: seat, id: event.id, accepted: accepted, message: message, stored: stored && accepted })
+    }
+    try { w.settle(h.shelf)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("can't save ${counted(news.len(), "event")}: ${kind.message()} ($path)")
+            // What isn't kept can still be passed on.
+            news = [n.clone() for n in news if n.number is .None]
+            for i in 0..done.len() {
+                for k in 0..done[i].len() {
+                    if !done[i][k].stored { continue }
+                    done[i][k].accepted = false
+                    done[i][k].message = "error: could not save the event"
+                }
+            }
+        },
+        _ => ?,
     }
     if h.waits { w.sync()? }
     for i in 0..h.inboxes.len() {
@@ -282,6 +301,9 @@ const WASTE: u64 = 67108864
 /// seconds.
 const TIDY_TIME: u64 = 86400
 const RETRY_TIME: u64 = 3600
+
+/// How long after it went wrong the index is looked after again. In seconds.
+const TEND_AGAIN: u64 = 60
 
 /// When the file was last written anew, in nanoseconds, and whether that went wrong.
 struct Tidied { at: u64, failed: bool }
@@ -317,18 +339,22 @@ fn manage(h: Hall, mut w: Writer, seat: Seat, call: Call) needs { std.sys.Fs, st
 /// when the channel is closed.
 fn take_tasks(h: Hall, mut w: Writer, wait: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
     let batch: Vec<Order> = []
+    let size: u64 = 0
     let first = std.sync.Channel.recv_timeout(h.tasks, wait)
     if first is .Err(.Closed) { return false }
     let next: Option<Task> = if move first is .Ok(t) { .Some(move t) } else { .None }
     while move next is .Some(t) {
         match move t {
-            .Save { order } => batch.push(move order),
+            .Save { order } => {
+                size = size + order.event.line.len()
+                batch.push(move order)
+            },
             .Manage { seat, call } => {
                 if batch.len() > 0 { save_all(h, mut w, std.mem.replace(mut batch, []))? }
                 manage(h, mut w, seat, call)?
             },
         }
-        if batch.len() == BATCH { break }
+        if batch.len() == BATCH || size >= BATCH_BYTES { break }
         next = if std.sync.Channel.try_recv(h.tasks) is .Ok(t) { .Some(move t) } else { .None }
     }
     if batch.len() > 0 { save_all(h, mut w, move batch)? }
@@ -344,6 +370,8 @@ pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std
     let looked = std.sys.Clock.now()
     let now = looked
     let tidied = Tidied { at: looked, failed: false }
+    // Not before this time.
+    let tended = looked
     while take_tasks(h, mut w, looked + NS - now)? {
         now = std.sys.Clock.now()
         if now < looked + NS { continue }
@@ -354,8 +382,20 @@ pub fn run_writer(h: Hall, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std
                 std.sys.Stdio.eprintln("can't look for expired events: ${kind.message()} ($path)")
                 0u64
             },
+            _ => ?,
         }
         tidy(h, mut w, mut tidied, now)?
+        if now < tended { continue }
+        tended = try {
+            w.tend(h.shelf)?
+            now
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("can't take care of the index: ${kind.message()} ($path)")
+                now + TEND_AGAIN * NS
+            },
+            _ => ?,
+        }
     }
     w.sync()?
 }

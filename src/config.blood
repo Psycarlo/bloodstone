@@ -33,6 +33,8 @@ pub struct Config {
     waits: bool,
     /// Whether events are found by their words, too.
     searches: bool,
+    /// Whether the index is on the disk, and not in memory.
+    filed: bool,
     /// What it takes to see the numbers about the relay. Nobody does when it is empty.
     metrics_token: str,
     /// Whether there is a place for files, too. How big one may be, and all of them together, in
@@ -197,6 +199,13 @@ fn url_setting(text: str) -> str fails { Bad } {
 /// Where the events are kept.
 pub fn dir_setting(file: Map<str, str>) -> str needs { std.sys.Env } { setting(file, "BLOODSTONE_DIR") ?? "data" }
 
+/// Whether the index is to be on the disk.
+pub fn filed_setting(file: Map<str, str>) -> bool needs { std.sys.Env } fails { Bad } {
+    let text = setting(file, "BLOODSTONE_INDEX") ?? "memory"
+    if text != "memory" && text != "disk" && text != "" { fail Bad { why: "BLOODSTONE_INDEX: \"$text\" is neither memory nor disk" } }
+    text == "disk"
+}
+
 /// Puts the settings together. `file` is what `.env` says.
 pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { Bad } {
     let owner = key_setting("OWNER_NPUB", setting(file, "OWNER_NPUB") ?? fail Bad { why: "OWNER_NPUB is not set" })?
@@ -250,6 +259,7 @@ pub fn read_config(file: Map<str, str>) -> Config needs { std.sys.Env } fails { 
         max_files: max_files * 1000000000,
         waits: yes_setting(file, "BLOODSTONE_WAIT_FOR_DISK", false)?,
         searches: yes_setting(file, "BLOODSTONE_SEARCH", true)?,
+        filed: filed_setting(file)?,
         metrics_token: token,
         ignored: move ignored,
     }
@@ -286,7 +296,7 @@ pub fn Config.info(c: Config, r: Rules) -> str {
     out.push_str("\",\"supported_nips\":[1,9,11,40,42,45,${if c.searches { "50," } else { "" }}70,77,86],\"software\":\"bloodstone\",\"version\":\"$VERSION\",\"limitation\":{\"max_message_length\":$MAX_MESSAGE,\"max_subid_length\":$MAX_SUB_ID")
     // What a stranger may do, if there is anything: members may do more.
     out.push_str(",\"max_subscriptions\":${if c.public_read { GUEST_SUBS } else { MAX_SUBS }}")
-    if c.public_read { out.push_str(",\"max_limit\":$GUEST_LIMIT") }
+    if c.public_read { out.push_str(",\"max_limit\":$GUEST_LIMIT") } else if c.filed { out.push_str(",\"max_limit\":$FILED_LIMIT") }
     if c.public_write { out.push_str(",\"created_at_upper_limit\":$GUEST_AHEAD") }
     out.push_str(",\"auth_required\":${c.is_private()},\"restricted_writes\":${!(c.public_read && c.public_write)}}}")
     std.text.from_utf8_lossy(out.view_of())

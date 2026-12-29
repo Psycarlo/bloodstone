@@ -26,6 +26,9 @@ fn Filter.size(f: Filter) -> u64 {
     n
 }
 
+/// Whether it asks for everything there is.
+fn Filter.is_open(f: Filter) -> bool { f.fields() == 0 && f.since == 0 && f.until == MAX_NUMBER }
+
 /// How many values of tags the filter names.
 fn Filter.tag_values(f: Filter) -> u64 {
     let n: u64 = 0

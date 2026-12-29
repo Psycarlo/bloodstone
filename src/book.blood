@@ -1,6 +1,7 @@
 // What the relay knows about its events: where each one is in the file, every way to find it, and
 // the rules on which events replace, delete and refuse others (NIP-01, NIP-09, NIP-40).
-// This is all in memory and is built from the file at every start.
+// This is all in memory and is built from the file at every start. `catalog.blood` has the same on
+// the disk.
 namespace bloodstone
 
 @derive(Copy)
@@ -30,7 +31,8 @@ pub struct Book {
     free: Vec<u32>,
     tree: Tree,
     words: Words,
-    /// How many events there are to be found.
+    /// How many events there are to be found. With an index on the disk, only this, the size and
+    /// the keys are in the book that everyone shares.
     live: u64,
     /// The size of their lines, line breaks included.
     live_bytes: u64,
@@ -38,9 +40,9 @@ pub struct Book {
 
 pub fn Book.new(keys: Keys) -> Book { Book { keys: keys, slots: [], free: [], tree: Tree.new(), words: Words.new(), live: 0, live_bytes: 0 } }
 
-/// An event that is stored, and the number of its slot.
+/// An event that is stored, and the number of its slot, in the index on the disk if it is `filed`.
 @derive(Copy)
-pub struct Held { number: u32, slot: Slot }
+pub struct Held { number: u32, filed: bool, slot: Slot }
 
 /// What is stored that has to do with an event that arrives.
 pub struct Kin {
@@ -171,45 +173,41 @@ pub fn Book.find(b: Book, id: [u8]) -> Option<u32> {
 fn Book.first(b: Book, key: Key, since: u64) -> Option<Held> {
     let r = b.tree.range(key, since, MAX_NUMBER)
     let e = b.tree.next(mut r) ?? return .None
-    .Some(Held { number: e.slot, slot: b.slots[e.slot.to_u64()] })
+    .Some(Held { number: e.slot, filed: false, slot: b.slots[e.slot.to_u64()] })
 }
-
-/// Which list `kin_of` looks into. Of an event that expired, only its address is left.
-@derive(Copy, Eq)
-enum List { Address, Other }
 
 /// Looks for what has to do with an event. `first` gives the newest event under a key that isn't
 /// older than a time.
-fn kin_of(k: Keys, e: Event, first: |Key, u64, List| -> Option<Held> fails E) -> Kin fails E {
+fn kin_of(k: Keys, e: Event, first: |Key, u64| -> Option<Held> fails E) -> Kin fails E {
     let kin = Kin { known: false, deleted: false, held: .None, named: [] }
     let has_place = has_address(e.kind)
     if e.kind != DELETION {
-        kin.deleted = first(k.id_deletion(e.id, e.author), 0, .Other)? is .Some(_)
+        kin.deleted = first(k.id_deletion(e.id, e.author), 0)? is .Some(_)
         // A deletion of an address is about the versions up to its own time.
-        if !kin.deleted && has_place { kin.deleted = first(k.address_deletion(e.kind, e.author, e.d()), e.time, .Other)? is .Some(_) }
+        if !kin.deleted && has_place { kin.deleted = first(k.address_deletion(e.kind, e.author, e.d()), e.time)? is .Some(_) }
         if kin.deleted { return kin }
     }
-    kin.known = first(k.id(e.id), 0, .Other)? is .Some(_)
+    kin.known = first(k.id(e.id), 0)? is .Some(_)
     if kin.known { return kin }
-    if has_place { kin.held = first(k.address(e.kind, e.author, e.d()), 0, .Address)? }
+    if has_place { kin.held = first(k.address(e.kind, e.author, e.d()), 0)? }
     kin.named = named_by(k, e, first)?
     kin
 }
 
 /// What the deletion `e` names.
-fn named_by(k: Keys, e: Event, first: |Key, u64, List| -> Option<Held> fails E) -> Vec<Named> fails E {
+fn named_by(k: Keys, e: Event, first: |Key, u64| -> Option<Held> fails E) -> Vec<Named> fails E {
     let all: Vec<Named> = []
     for target in e.targets() {
         let (held, by_address) = match target {
-            .Id { id } => (first(k.id(id), 0, .Other)?, false),
-            .Address { kind, author, d } => (first(k.address(kind, author, cut(e.tags_text(), d)), 0, .Address)?, true),
+            .Id { id } => (first(k.id(id), 0)?, false),
+            .Address { kind, author, d } => (first(k.address(kind, author, cut(e.tags_text(), d)), 0)?, true),
         }
         if held is .Some(h) { all.push(Named { held: h, by_address: by_address }) }
     }
     all
 }
 
-pub fn Book.kin(b: Book, e: Event) -> Kin { kin_of(b.keys, e) { key, since, _list => b.first(key, since) } }
+pub fn Book.kin(b: Book, e: Event) -> Kin { kin_of(b.keys, e) { key, since => b.first(key, since) } }
 
 /// Decides about an event, by the rules alone: who may send it is another matter.
 pub fn Kin.judge(k: Kin, e: Event, keys: Keys) -> Verdict {
@@ -282,8 +280,9 @@ fn Keys.entries_of(k: Keys, e: Event, facts: Facts, slot: u32) -> Vec<Entry> {
     all
 }
 
-/// Adds an event whose line starts at `at`, with its entries, which still need their slot, and its words.
-fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) {
+/// Adds an event whose line starts at `at`, with its entries, which still need their slot, and its
+/// words. Gives that slot.
+fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) -> u32 {
     let size = e.line.len() + 1
     let slot = Slot {
         id: e.id,
@@ -305,6 +304,7 @@ fn Book.put(mut b: Book, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>
     for i in 0..words.len() { b.words.add(words[i], n) }
     b.live = b.live + 1
     b.live_bytes = b.live_bytes + size
+    n
 }
 
 /// Drops the event in a slot. `e` is that event, read from the file.

@@ -1,0 +1,466 @@
+// Answering filters from the index on the disk. It works like `query.blood`, but reading is what
+// takes time here, so it reads as little as it can: lists of the index in pages, and only as many
+// as it takes to fill the answer. What the index can't tell cheaply about an event, its line does.
+//
+// Every question is one transaction, and so sees one state of the index. None of them holds a lock
+// that others need.
+namespace bloodstone
+
+/// How much effort reading takes, where one is a tenth of a microsecond, or about what an entry of the
+/// index in memory takes: to look something up, for each entry behind that, for one that is only
+/// counted, to find where an event is, to read it, and for each row of a word.
+const SEEK: u64 = 50
+const STEP: u64 = 10
+const TALLY: u64 = 4
+const PLACE: u64 = 30
+const READ: u64 = 100
+const ROW: u64 = 35
+
+/// How many entries of a list are enough to know that it is long.
+const LONG: u64 = 512
+
+/// How many entries are read at once, at most.
+const PAGE: u64 = 1024
+
+/// How many rows of a word are counted before it is just a common one, and how many are read at once.
+const MOST_SHEETS: u64 = 1024
+const SHEETS_AT_ONCE: u64 = 64
+
+/// What a filter without a limit gets, and what no limit goes beyond.
+pub const FILED_LIMIT: u64 = 10000
+
+/// A question that takes more than this isn't answered, whoever asks. It is about two seconds.
+pub const FILED_EFFORT: u64 = 20000000
+
+/// A list of the index that is walked, a page at a time.
+struct Track { from: Vec<u8>, to: Vec<u8>, page: Vec<Filed>, at: u64, size: u64 }
+
+/// The lists that hold every match, and how many entries they have, up to `LONG`.
+struct Route { driver: Driver, keys: Vec<Key>, count: u64 }
+
+/// The row of a word that was read last. It is the answer for all slots from `from` to `to`.
+struct Sheet { word: u32, from: u32, to: u32, slots: Vec<u8> }
+
+/// Whether the writer has everybody wait before they begin.
+fn is_paused(state: std.sync.Mutex<Shelf>) -> bool { state.with { s => std.sync.Shared.with(s.paused) { p => p.load(.Acquire) } } }
+
+/// Begins a question. The log that goes with the state it sees is pinned.
+fn Catalog.begin(mut c: Catalog, state: std.sync.Mutex<Shelf>, mut pins: Pins) -> Mark needs { std.sys.Fs } fails { bsqlite.Error } {
+    loop {
+        while is_paused(state) { wait_for(SHORTEST_PAUSE) }
+        c.run("BEGIN")?
+        errdefer { c.end() }
+        let mark = c.mark()?
+        let current = state.with { s =>
+            if s.number == mark.number { pins.pin(s) }
+            s.number == mark.number
+        }
+        if current { return mark }
+        // The file was written anew just now.
+        c.end()
+    }
+}
+
+fn Catalog.end(mut c: Catalog) needs { std.sys.Fs } { let _ = try { c.run("COMMIT")? } }
+
+fn Catalog.track(mut c: Catalog, key: Key, f: Filter, size: u64, mut effort: Effort) -> Track needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = Track { from: bound_of(key, back_of(f.until)), to: bound_of(key, back_of(f.since) + 1), page: [], at: 0, size: size }
+    c.turn_page(mut t, mut effort)?
+    t
+}
+
+/// Reads the next page of a list. It is empty at the end.
+fn Catalog.turn_page(mut c: Catalog, mut t: Track, mut effort: Effort) needs { std.sys.Fs } fails { bsqlite.Error } {
+    t.page = c.list(t.from, t.to, t.size)?
+    t.at = 0
+    effort.add(SEEK + STEP * t.page.len())
+    if t.page.len() == 0 { return }
+    t.from = t.page[t.page.len() - 1].after()
+    t.size = min_u64(t.size * 4, PAGE)
+}
+
+fn Track.head(t: Track) -> Filed { t.page[t.at] }
+
+fn Filed.is_newer(a: Filed, b: Filed) -> bool {
+    if a.back != b.back { return a.back < b.back }
+    if a.first != b.first { return a.first < b.first }
+    a.slot < b.slot
+}
+
+fn sink(mut heap: Vec<Track>, from: u64) {
+    let i = from
+    loop {
+        let child = 2 * i + 1
+        if child >= heap.len() { return }
+        if child + 1 < heap.len() && heap[child + 1].head().is_newer(heap[child].head()) { child = child + 1 }
+        if !heap[child].head().is_newer(heap[i].head()) { return }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+/// The newest entry of all the lists.
+fn Catalog.pull(mut c: Catalog, mut heap: Vec<Track>, mut effort: Effort) -> Option<Filed> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if heap.len() == 0 { return .None }
+    let e = heap[0].head()
+    heap[0].at = heap[0].at + 1
+    if heap[0].at == heap[0].page.len() { c.turn_page(mut heap[0], mut effort)? }
+    if heap[0].page.len() == 0 {
+        let last = heap.try_pop() ?? return .Some(e)
+        if heap.len() > 0 { heap[0] = move last }
+    }
+    if heap.len() > 0 { sink(mut heap, 0) }
+    .Some(e)
+}
+
+/// Every way to find the events of a filter, the one that is likely the shortest first.
+fn Catalog.routes(c: Catalog, f: Filter) -> Vec<Route> {
+    let all: Vec<Route> = []
+    if f.ids is .Some(ids) { all.push(Route { driver: .Ids, keys: ids.clone(), count: LONG }) }
+    for i in 0..f.tags.len() { all.push(Route { driver: .Tag { n: i }, keys: f.tags[i].clone(), count: LONG }) }
+    if f.authors is .Some(authors) {
+        if f.kinds is .Some(kinds) && authors.len() * kinds.len() <= MOST_PAIRS {
+            all.push(Route { driver: .Pairs, keys: c.keys.pairs(authors, kinds), count: LONG })
+        } else {
+            all.push(Route { driver: .Authors, keys: authors.clone(), count: LONG })
+        }
+    }
+    if f.kinds is .Some(kinds) { all.push(Route { driver: .Kinds, keys: [c.keys.kind(k) for k in kinds if k < 65536], count: LONG }) }
+    if all.len() == 0 { all.push(Route { driver: .All, keys: [c.keys.all()], count: LONG }) }
+    all
+}
+
+/// The way that is taken: one that is short, or else the first one.
+fn Catalog.route(mut c: Catalog, f: Filter, counted: bool, mut effort: Effort) -> Route needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all = c.routes(f)
+    let best: u64 = 0
+    for k in 1..all.len() + 1 {
+        let i = k % all.len()
+        // When all the others are long, it doesn't matter how long the first one is.
+        if i == 0 && best == 0 && !counted { break }
+        let n: u64 = 0
+        for key in all[i].keys {
+            // Once it is no better than another one, it doesn't matter by how much.
+            if n >= all[best].count || effort.is_over() { break }
+            let some = c.length(bound_of(key, back_of(f.until)), bound_of(key, back_of(f.since) + 1), all[best].count - n)?
+            effort.add(SEEK + TALLY * some)
+            n = n + some
+        }
+        if n < all[i].count { all[i].count = n }
+        if all[i].count < all[best].count { best = i }
+    }
+    all[best].clone()
+}
+
+/// Whether an event of a slot has the word of a sheet.
+fn Catalog.has_word(mut c: Catalog, mut s: Sheet, slot: u32, mut effort: Effort) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if slot < s.from || slot > s.to {
+        effort.add(SEEK)
+        if c.sheet(s.word, slot)? is .Some((k, raw)) {
+            s.from = slot_of_sheet(k)
+            s.slots = raw.clone()
+        } else {
+            s.from = 0
+            s.slots = []
+        }
+        // Rows end where the next one begins, and that is after `slot`.
+        s.to = slot
+    }
+    effort.add(1)
+    list_has(s.slots.view_of(), slot)
+}
+
+/// Whether an event has all the words. New ones aren't in the lists of the words yet: `fresh` has
+/// those that do.
+fn Catalog.has_words(mut c: Catalog, m: Mark, slot: u32, mut sheets: Vec<Sheet>, fresh: Vec<u32>, mut effort: Effort) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if slot.to_u64() >= m.merged { return has_word(fresh, slot) }
+    for i in 0..sheets.len() {
+        if !c.has_word(mut sheets[i], slot, mut effort)? { return false }
+    }
+    true
+}
+
+/// The new events that have all the words, sorted by slot.
+fn Catalog.fresh_with(mut c: Catalog, m: Mark, words: Vec<u32>, mut effort: Effort) -> Vec<u32> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all: Vec<u32> = []
+    c.each_fresh { raw, slot, _added =>
+        effort.add(STEP)
+        if slot.to_u64() >= m.merged && words.all({ w => list_has(raw, w) }) { all.push(slot) }
+    }?
+    all
+}
+
+/// The words of a filter, the rarest first, and in how many events that one is, about.
+fn Catalog.sheets(mut c: Catalog, words: Vec<u32>, mut effort: Effort) -> (Vec<Sheet>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let all: Vec<Sheet> = []
+    let least: u64 = MAX_NUMBER
+    let rarest: u64 = 0
+    for i in 0..words.len() {
+        let n: u64 = 0
+        effort.add(SEEK)
+        c.ask_for(SHEETS, [.Int(sheet_key(words[i], 0)), .Int(sheet_key(words[i], 4294967295)), .Int(MOST_SHEETS.to_i64())]) { st =>
+            effort.add(ROW)
+            n = n + bytes_in(st, 0)?.len / 4
+        }?
+        if n < least {
+            least = n
+            rarest = i
+        }
+        all.push(Sheet { word: words[i], from: 1, to: 0, slots: [] })
+    }
+    all.swap(0, rarest)
+    (all, least)
+}
+
+/// The events that have the first word, and all the others.
+fn Catalog.slots_with(mut c: Catalog, m: Mark, mut sheets: Vec<Sheet>, mut effort: Effort) -> Vec<u32> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let first: Vec<u32> = []
+    let word = sheets[0].word
+    loop {
+        let from = if first.len() == 0 { 0 } else { first[first.len() - 1] + 1 }
+        let before = first.len()
+        let rows: u64 = 0
+        c.ask_for(SHEETS, [.Int(sheet_key(word, from)), .Int(sheet_key(word, 4294967295)), .Int(SHEETS_AT_ONCE.to_i64())]) { st =>
+            let raw = bytes_in(st, 0)?
+            for i in 0..raw.len / 4 { first.push(std.bytes.load_u32_be(raw, i * 4)) }
+            rows = rows + 1
+        }?
+        effort.add(SEEK + ROW * rows + first.len() - before)
+        if rows < SHEETS_AT_ONCE || effort.is_over() { break }
+    }
+    let all: Vec<u32> = []
+    for slot in first {
+        if slot.to_u64() >= m.merged || effort.is_over() { break }
+        let whole = true
+        for i in 1..sheets.len() {
+            if !c.has_word(mut sheets[i], slot, mut effort)? {
+                whole = false
+                break
+            }
+        }
+        if whole { all.push(slot) }
+    }
+    all
+}
+
+/// Whether the line of an event has to be read to know if it is asked for.
+fn needs_line(f: Filter, driver: Driver, s: Slot, sight: Sight) -> bool {
+    for i in 0..f.tags.len() {
+        if driver != (Driver.Tag { n: i }) { return true }
+    }
+    if !is_sealed(s.kind.to_u64()) { return false }
+    match sight {
+        .Own { author, .. } => s.author != author.hi,
+        _ => false,
+    }
+}
+
+/// Whether an event is one that the filter asks for, and may be shown. Words aren't looked at.
+fn Catalog.is_match(c: Catalog, m: Mark, pins: Pins, f: Filter, sight: Sight, driver: Driver, s: Slot, mut effort: Effort) -> bool needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let kind = s.kind.to_u64()
+    if s.time < f.since || s.time > f.until { return false }
+    if f.kinds is .Some(kinds) && !has_kind(kinds, kind) { return false }
+    if f.authors is .Some(authors) && !has_author(authors, s.author) { return false }
+    if f.ids is .Some(ids) && !has_key(ids, c.keys.id(s.id)) { return false }
+    if sight is .Nothing && is_sealed(kind) { return false }
+    if !needs_line(f, driver, s, sight) { return true }
+    effort.add(READ)
+    let line = std.bytes.Bytes.with_capacity(s.len.to_u64())
+    pins.read(m.number, s.at, s.len.to_u64(), mut line)?
+    let e = try { parse_event(line.view_of())? } catch { Bad { .. } => fail bsqlite.Error.Corrupt }
+    let facts = Facts.of(e, Keys { searches: false, ..c.keys })
+    for i in 0..f.tags.len() {
+        if !share_key(f.tags[i], facts.tags) { return false }
+    }
+    sight.includes(facts)
+}
+
+/// Appends what the filter asks for, the newest first. Events that `seen` has are left out, and
+/// the others added to it. Gives up when that takes too much effort.
+fn Catalog.gather(mut c: Catalog, m: Mark, pins: Pins, f: Filter, sight: Sight, most: u64, mut seen: Set<u32>, mut found: Vec<Held>, mut effort: Effort) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if most == 0 { return }
+    let n: u64 = 0
+    let sheets: Vec<Sheet> = []
+    let fresh: Vec<u32> = []
+    let route = c.route(f, f.words is .Some(_), mut effort)?
+    if route.count == 0 { return }
+    if f.words is .Some(words) {
+        if words.len() == 0 { return }
+        fresh = c.fresh_with(m, words, mut effort)?
+        let (some, least) = c.sheets(words, mut effort)?
+        sheets = move some
+        // If the words are spread evenly, one in `apart` events has them.
+        let apart = m.live / max_u64(least, 1) + 1
+        let length = if route.count < LONG { route.count } else { m.live }
+        let steps = if most < length / apart { most * apart } else { length }
+        if steps >= least {
+            // It is better to begin with the events that have them.
+            let slots = if least == 0 { [] } else { c.slots_with(m, mut sheets, mut effort)? }
+            slots.append_copy(fresh)
+            let picked: Vec<Held> = []
+            for slot in slots {
+                if effort.is_over() { return }
+                effort.add(PLACE)
+                let s = c.event(m.side, slot)? ?? continue
+                if s.state == .Live { picked.push(Held { number: slot, filed: true, slot: s }) }
+            }
+            picked.sort_unstable_by { a, b => if a.slot.time != b.slot.time { b.slot.time.cmp(a.slot.time) } else { std.bytes.cmp(a.slot.id[0..32], b.slot.id[0..32]) } }
+            for h in picked {
+                if effort.is_over() { return }
+                if !c.is_match(m, pins, f, sight, .Words, h.slot, mut effort)? { continue }
+                if seen.insert(h.number) { found.push(h) }
+                n = n + 1
+                if n == most { return }
+            }
+            return
+        }
+    }
+    let heap: Vec<Track> = Vec.with_capacity(route.keys.len())
+    let size = if route.keys.len() == 1 { min_u64(most + 1, PAGE / 4) } else { 8 }
+    for key in route.keys {
+        if effort.is_over() { return }
+        let t = c.track(key, f, size, mut effort)?
+        if t.page.len() > 0 { heap.push(move t) }
+    }
+    for i in 0..heap.len() / 2 { sink(mut heap, heap.len() / 2 - 1 - i) }
+    let last: Option<u32> = .None
+    while !effort.is_over() {
+        let e = c.pull(mut heap, mut effort)? ?? break
+        // The same event under two values of a tag.
+        if last == .Some(e.slot) { continue }
+        last = .Some(e.slot)
+        if sheets.len() > 0 && !c.has_words(m, e.slot, mut sheets, fresh, mut effort)? { continue }
+        effort.add(PLACE)
+        let s = c.event(m.side, e.slot)? ?? continue
+        if !c.is_match(m, pins, f, sight, route.driver, s, mut effort)? { continue }
+        if seen.insert(e.slot) { found.push(Held { number: e.slot, filed: true, slot: s }) }
+        n = n + 1
+        if n == most { return }
+    }
+}
+
+/// What is stored that has to do with an event.
+fn Catalog.kin(mut c: Catalog, m: Mark, e: Event) -> Kin needs { std.sys.Fs } fails { bsqlite.Error } {
+    let none: Set<u32> = Set.new()
+    let keys = c.keys
+    kin_of(keys, e) { key, since => c.first(m.side, key, since, none)? }?
+}
+
+/// The stored events that any of the filters asks for, each one once.
+fn Catalog.query(mut c: Catalog, m: Mark, pins: Pins, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> Vec<Found> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let found: Vec<Held> = []
+    let seen: Set<u32> = Set.new()
+    for f in filters { c.gather(m, pins, f, sight, min_u64(f.limit ?? FILED_LIMIT, FILED_LIMIT), mut seen, mut found, mut effort)? }
+    [Found { at: h.slot.at, len: h.slot.len, slot: h.number } for h in found]
+}
+
+/// How many stored events the filters ask for, whatever their limits.
+fn Catalog.count(mut c: Catalog, m: Mark, pins: Pins, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if filters.len() == 1 && !filters[0].may_veil(sight) {
+        let f = filters[0]
+        if f.is_open() { return m.live }
+        let route = c.route(f, false, mut effort)?
+        // One list, and nothing else to check: only its entries have to be counted.
+        if route.keys.len() == 1 && f.is_only(route.driver) {
+            let n = c.length(bound_of(route.keys[0], back_of(f.until)), bound_of(route.keys[0], back_of(f.since) + 1), effort.left() / TALLY + 1)?
+            effort.add(SEEK + TALLY * n)
+            return n
+        }
+    }
+    let found: Vec<Held> = []
+    let seen: Set<u32> = Set.new()
+    for f in filters { c.gather(m, pins, f, sight, MAX_NUMBER, mut seen, mut found, mut effort)? }
+    found.len()
+}
+
+/// The stored events that a filter asks for, up to `most`, sorted for a sync.
+fn Catalog.items(mut c: Catalog, m: Mark, pins: Pins, f: Filter, sight: Sight, most: u64, mut effort: Effort) -> Vec<Item> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let found: Vec<Held> = []
+    let seen: Set<u32> = Set.new()
+    c.gather(m, pins, f, sight, most, mut seen, mut found, mut effort)?
+    let items = [Item { time: h.slot.time, id: h.slot.id } for h in found]
+    items.sort_unstable_by { a, b => if a.is_before(b) { .Less } else if b.is_before(a) { .Greater } else { .Equal } }
+    items
+}
+
+/// How much a question may take, for somebody who may go up to `most` when everything is in memory.
+fn Worker.effort(w: Worker, most: u64) -> Effort { Effort.new(if w.catalog.len() > 0 { min_u64(most, FILED_EFFORT) } else { most }) }
+
+/// Why something can't be looked up: because of the index, or because of the file of events.
+enum Trouble { Index { e: bsqlite.Error }, File { why: str } }
+
+/// Looks something up in the index on the disk as it is now. When that fails, it is tried again with
+/// a new connection: the old one may have been the problem. If it wasn't, the log gets to know, and
+/// the writer, if the index is damaged.
+fn Worker.look<T>(mut w: Worker, h: Hall, work: |mut Catalog, Mark, Pins| -> Result<T, Trouble>) -> Option<T> needs { std.sys.Fs, std.sys.Stdio } {
+    let trouble = Trouble.File { why: "" }
+    for n in 0..2 {
+        if n > 0 {
+            if try { w.catalog[0].renew(w.config.dir, false)? } is .Err(e) {
+                trouble = Trouble.Index { e: e }
+                break
+            }
+        }
+        let begun = try { w.catalog[0].begin(h.shelf, mut w.pins)? }
+        match begun {
+            .Ok(mark) => {
+                let answer = work(mut w.catalog[0], mark, w.pins)
+                w.catalog[0].end()
+                match move answer {
+                    .Ok(found) => return .Some(move found),
+                    .Err(why) => trouble = why,
+                }
+            },
+            .Err(e) => trouble = Trouble.Index { e: e },
+        }
+    }
+    let why = match trouble {
+        .Index { e } => {
+            if is_broken(e) { h.shelf.with { mut s => s.broken = true } }
+            index_error(e).path
+        },
+        .File { why } => why.clone(),
+    }
+    std.sys.Stdio.eprintln("can't look something up: $why")
+    .None
+}
+
+fn trouble_with(kind: std.sys.IoKind, path: str) -> Trouble { Trouble.File { why: "${kind.message()} ($path)" } }
+
+/// Finds what the filters ask for, and how many events were saved by then, wherever the index is.
+/// `None` when it can't be read, and so for the next three.
+fn Worker.ask(mut w: Worker, h: Hall, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> Option<(Answer, u64)> needs { std.sys.Fs, std.sys.Stdio } {
+    if w.catalog.len() == 0 { return .Some(ask(h.shelf, mut w.pins, filters, sight, mut effort)) }
+    w.look(h) { mut c, m, pins =>
+        try { .Ok((Answer { found: c.query(m, pins, filters, sight, mut effort)?, next: 0, log: m.number }, m.saves)) } catch {
+            std.sys.IoError { kind, path } => .Err(trouble_with(kind, path)),
+            e => .Err(Trouble.Index { e: e }),
+        }
+    }
+}
+
+fn Worker.count(mut w: Worker, h: Hall, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
+    if w.catalog.len() == 0 { return .Some(h.shelf.with { s => s.book.count(filters, sight, mut effort) }) }
+    w.look(h) { mut c, m, pins =>
+        try { .Ok(c.count(m, pins, filters, sight, mut effort)?) } catch {
+            std.sys.IoError { kind, path } => .Err(trouble_with(kind, path)),
+            e => .Err(Trouble.Index { e: e }),
+        }
+    }
+}
+
+fn Worker.items(mut w: Worker, h: Hall, f: Filter, sight: Sight, most: u64, mut effort: Effort) -> Option<Vec<Item>> needs { std.sys.Fs, std.sys.Stdio } {
+    if w.catalog.len() == 0 { return .Some(h.shelf.with { s => s.book.items(f, sight, most, mut effort) }) }
+    w.look(h) { mut c, m, pins =>
+        try { .Ok(c.items(m, pins, f, sight, most, mut effort)?) } catch {
+            std.sys.IoError { kind, path } => .Err(trouble_with(kind, path)),
+            e => .Err(Trouble.Index { e: e }),
+        }
+    }
+}
+
+/// What is stored that has to do with an event.
+fn Worker.kin(mut w: Worker, h: Hall, e: Event) -> Option<Kin> needs { std.sys.Fs, std.sys.Stdio } {
+    if w.catalog.len() == 0 { return .Some(h.shelf.with { s => s.book.kin(e) }) }
+    w.look(h) { mut c, m, _pins => try { .Ok(c.kin(m, e)?) } catch { e => .Err(Trouble.Index { e: e }) } }
+}
