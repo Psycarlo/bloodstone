@@ -507,8 +507,13 @@ test "a deletion doesn't reveal what is hidden" {
             assert r.log_in(2, MEMBER)? == "true"
             assert r.publish(2, deletion_of(note, MEMBER, 20, "")?)? == blocked
             assert r.publish(2, deletion_of(letter, MEMBER, 20, "")?)? == "true"
+            // One that was kept before there was anything to delete isn't just known already.
+            let later = signed_by(OWNER, 1, 7, "[]", "later")?
+            let early = deletion_of(later, MEMBER, 21, "")?
+            assert r.publish(2, early)? == "true" && r.publish(0, later)? == "true"
+            assert r.publish(2, early)? == blocked
             // Nothing of it is gone.
-            assert r.say(0, r#"["COUNT","a",{"kinds":[1,30302],"authors":["OWNER"]}]"#.replace("OWNER", hex_of(key_of(OWNER)?)))? == "COUNT a {count:2}"
+            assert r.say(0, r#"["COUNT","a",{"kinds":[1,30302],"authors":["OWNER"]}]"#.replace("OWNER", hex_of(key_of(OWNER)?)))? == "COUNT a {count:3}"
             assert r.say(2, r#"["COUNT","a",{"kinds":[1059]}]"#)? == "COUNT a {count:1}"
         }
     }
@@ -617,6 +622,22 @@ test "what was let in before the relay stops is saved" {
             assert r.h.shelf.with { s => s.book.live } == BATCH + 1
             assert !r.h.writer.with { w => w.unsynced }
             assert r.heard(0) == "false error: the relay is busy"
+        }
+    }
+}
+
+test "with an index on the disk, large events are saved in smaller groups" {
+    for filed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+            let r = Room.open(Config { filed: filed, ..test_config()? }, 1)?
+            defer { Room.close(move r) }
+            assert r.log_in(0, OWNER)? == "true"
+            let text = "x".repeat(400000)
+            for i in 0..4 { r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, i, "[]", text)?)}]") }
+            r.h.writer.with { mut w => let _ = take_tasks(r.h, mut w, 0)? }
+            assert r.h.inboxes[0].with { b => b.done.len() } == if filed { 3 } else { 4 }
+            r.settle()?
+            assert r.heard(0) == "true, true, true, true"
         }
     }
 }
@@ -792,5 +813,134 @@ test "searches go on" {
             assert r.publish(0, signed_by(OWNER, 4, 9, tag_of(MEMBER)?, "good secret too")?)? == "true"
             assert r.heard(1) == ""
         }
+    }
+}
+
+/// Has clients publish at the same time while the disk fails at its `at`th write since it was empty,
+/// and compares what they were told with what is there, at once and after a restart. Gives whether
+/// anybody was refused.
+fn keep_promises(filed: bool, at: u64, first: Event, all: Vec<(u64, Event)>) -> bool needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Secp, Signing } fails { std.sys.IoError, bsqlite.Error, Halt, Bad, NoSecp } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    let told: Vec<str> = ["" for _ in all]
+    // The first three are the same profile, one of them an older version.
+    let wanted = [hex_of(all[if i < 3 { 0 } else { i }].1.id) for i in 0..all.len()]
+    {
+        let r = Room.open(Config { filed: filed, ..test_config()? }, all.len())?
+        defer { Room.close(move r) }
+        for (who, _) in all { assert r.log_in(who, OWNER)? == "true" }
+        assert r.publish(0, first)? == "true"
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, ..none })
+        for (who, e) in all { r.tell(who, "[\"EVENT\",${wire(e)}]") }
+        let went = try { r.settle()? }
+        std.sim.Disk.faults(none)
+        // When it can't go on, nobody hears anything.
+        if went is .Ok(_) {
+            told = [r.heard(who) for (who, _) in all]
+            for i in 0..all.len() {
+                let found = r.say(0, "[\"COUNT\",\"a\",{\"ids\":[\"${wanted[i]}\"]}]")?
+                if told[i].starts_with("true") && found != "COUNT a {count:1}" { fail Bad { why: "at $at: event $i was promised, but isn't found" } }
+            }
+            // Once the disk works again, so does everything else.
+            if at % 2 == 0 {
+                for (who, e) in all { if !r.publish(who, e)?.starts_with("true") { fail Bad { why: "at $at: refused afterwards" } } }
+                told = ["true" for _ in all]
+            }
+        }
+    }
+    let (names, loaded) = look("/d", filed)?
+    if !names.contains(hex_of(first.id)) || loaded.damaged.len() > 0 { fail Bad { why: "at $at: what was there before is gone" } }
+    let refused = false
+    for i in 0..all.len() {
+        if told[i].starts_with("true") && !names.contains(wanted[i]) { fail Bad { why: "at $at: event $i was promised, but is gone" } }
+        if told[i] == "false error: could not save the event" { refused = true } else if told[i] != "" && !told[i].starts_with("true") { fail Bad { why: "at $at: ${told[i]}" } }
+    }
+    refused
+}
+
+test "what is promised is kept when the disk fails" {
+    for filed in [false, true] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+            let first = signed_by(OWNER, 1, 1, "[]", "first")?
+            let profile = signed_by(OWNER, 0, 10, "[]", "new")?
+            let all: Vec<(u64, Event)> = [(0, profile.clone()), (1, move profile), (2, signed_by(OWNER, 0, 5, "[]", "old")?), (3, signed_by(OWNER, 1, 6, "[]", "note")?)]
+            let refused: u64 = 0
+            for at in 1u64..150 { if keep_promises(filed, at, first, all)? { refused = refused + 1 } }
+            assert refused > 0
+        }
+    }
+}
+
+/// Asks something while the `at`th read since the disk was empty fails, with a second try or
+/// without. `None` if it can't be answered.
+fn ask_badly(at: u64, twice: bool) -> Option<u64> needs { std.sys.Fs, std.sim.Disk, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, Secp, Signing } fails { std.sys.IoError, Halt, Bad, NoSecp } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let r = Room.open(Config { filed: true, ..test_config()? }, 1)?
+    defer { Room.close(move r) }
+    assert r.log_in(0, OWNER)? == "true"
+    for i in 0..5 { assert r.publish(0, signed_by(OWNER, 1, i, "[[\"t\",\"a\"]]", "note $i")?)? == "true" }
+    let filters = filters_of("{\"#t\":[\"a\"],\"kinds\":[1]}")?
+    let work = Effort.new(MAX_NUMBER)
+    let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    std.sim.Disk.faults(std.sim.SimFsFaults { read_eio_at: at, ..none })
+    defer { std.sim.Disk.faults(none) }
+    if twice { return r.w.count(r.h, filters, .All, mut work) }
+    try {
+        let m = r.w.catalog[0].begin(r.h.shelf, mut r.w.pins)?
+        defer { r.w.catalog[0].end() }
+        .Some(r.w.catalog[0].count(m, r.w.pins, filters, .All, mut work)?)
+    } catch { _ => .None }
+}
+
+test "a read that fails is tried again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        // Hundreds of reads come before those of the question.
+        let hits: u64 = 0
+        let quiet: u64 = 0
+        let at: u64 = 1
+        while quiet < 10 && at < 3000 {
+            if ask_badly(at, false)? is .None {
+                hits = hits + 1
+                quiet = 0
+                assert ask_badly(at, true)? is .Some(5)
+            } else if hits > 0 { quiet = quiet + 1 }
+            at = at + if hits > 0 { 1 } else { 4 }
+        }
+        assert hits > 3
+    }
+}
+
+test "an index that breaks while the relay is running" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let names: Vec<str> = []
+        {
+            let r = Room.open(Config { filed: true, ..test_config()? }, 1)?
+            defer { Room.close(move r) }
+            assert r.log_in(0, OWNER)? == "true"
+            for i in 0..60 {
+                let e = signed_by(OWNER, 1, i, "[]", "note $i")?
+                assert r.publish(0, e)? == "true"
+                names.push(hex_of(e.id))
+            }
+            r.h.writer.with { mut w => w.clerk[0].shorten_log(0)? }
+            // One that has little in memory yet.
+            let w = Worker.open(0, r.w.config, r.h)?
+            Worker.close(std.mem.replace(mut r.w, move w))
+            // All but the first page is overwritten.
+            let file = std.sys.Fs.open("/d/index.db", .ReadWrite)?
+            defer { std.sys.Fs.close_quiet(move file) }
+            let size = std.sys.Fs.size(file)?
+            assert size > 8192
+            write_whole(file, 4096, Vec.filled(size - 4096, 90u8).view_of())?
+            assert r.say(0, r#"["REQ","a",{}]"#)? == "CLOSED a error: could not read the events"
+            assert r.h.shelf.with { s => s.broken }
+            // The writer hears of it, and gives up.
+            assert try {
+                r.h.writer.with { mut w => w.tend(r.h.shelf)? }
+                false
+            } catch { Halt { why } => why.contains("the next start builds it anew"), _ => ? }
+        }
+        names.sort_by { a, b => a.cmp(b) }
+        assert look("/d", true)?.0 == names
     }
 }

@@ -114,6 +114,7 @@ test "the disk finds what memory finds" (seed: u64) {
         let disk = std.sync.Mutex.new(move shelf)
         defer { std.sync.Mutex.into_inner(move disk).close() }
         defer { filed.close() }
+        // The new one has yet to find out about those that had expired before.
         assert plain.sweep(memory, 1000)? <= filed.sweep(disk, 1000)?
         filed.audit(disk)?
         assert filed.names(disk)? == plain.names(memory)? && names.len() > 0
@@ -187,8 +188,8 @@ priv fn go_through(all: Vec<Event>, mut i: u64, mut failures: u64) needs { std.s
     }
 }
 
-/// Makes operations of a kind fail, one at a time: the `first`, and every `step`th after it. Whatever it was, in the end everything has
-/// to be there. Gives how often anything came of it.
+/// Makes operations of a kind fail, one at a time: the `first`, and every `step`th after it. Whatever
+/// it was, in the end everything has to be there. Gives how often anything came of it.
 priv fn harm_each(first: u64, step: u64, harm: |u64| -> Harm) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, Halt, bsqlite.Error, Bad } {
     let all = story()?
     let want = model(all, all.len(), true)?
@@ -396,8 +397,9 @@ test "long lists are read in parts" {
     }
 }
 
-/// Asks for all notes again and again until `done`, and gives how often that went wrong.
-fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> u64 needs { std.sys.Fs } {
+/// Asks for all notes again and again until `done`. Gives how often, and how often that went wrong.
+fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> (u64, u64) needs { std.sys.Fs } {
+    let times: u64 = 0
     let wrong: u64 = 0
     try {
         let c = Catalog.open("/d")?
@@ -413,9 +415,10 @@ fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> u64 
             let a = Answer { found: move found, next: 0, log: m.number }
             for line in a.lines(pins)? { if parse_event(std.bytes.of_str(line))?.kind != 1 { wrong = wrong + 1 } }
             pins.keep([m.number])
+            times = times + 1
         }
     } catch { _ => wrong = wrong + 1 }
-    wrong
+    (times, wrong)
 }
 
 test "others ask while the index changes" {
@@ -430,23 +433,155 @@ test "others ask while the index changes" {
         let r: u64 = 1
         let all: Vec<Event> = []
         for n in 0..200 { all.push(random_event(mut r, n, all)?) }
-        let wrong: u64 = 0
+        let (times, wrong) = (0u64, 0u64)
         let went: Option<()> = .None
         scope {
-            let asking: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            let asking: Vec<std.tasks.Task<(u64, u64), std.tasks.NoError>> = []
             for _ in 0..3 { asking.push(fork { keep_asking(state, done) }) }
             went = try {
                 for i in 0..all.len() {
                     let _ = writer.save(state, all[i])?
                     if i % 4 == 0 { writer.settle(state)? }
-                    if i % 50 == 20 { writer.clerk[0].merge_words()? }
+                    if i % 50 == 20 {
+                        writer.settle(state)?
+                        writer.clerk[0].merge_words()?
+                    }
+                    if i % 50 == 30 {
+                        writer.settle(state)?
+                        writer.clerk[0].shorten_log(0)?
+                    }
                     if i % 50 == 40 { writer.compact(state)? }
                 }
             }
             done.with { mut d => d = true }
-            for t in move asking { wrong = wrong + std.tasks.Task.join_ok(move t) }
+            for t in move asking {
+                let (n, bad) = std.tasks.Task.join_ok(move t)
+                times = times + n
+                wrong = wrong + bad
+            }
         }
-        assert went is .Some(_) && wrong == 0
+        assert went is .Some(_)
+        assert wrong == 0
+        assert times > 3
         writer.audit(state)?
+    }
+}
+
+/// Begins a question and ends it. `steps` is 1 right before, and 2 after it.
+fn ask_once(state: std.sync.Mutex<Shelf>, steps: std.sync.Mutex<u64>) needs { std.sys.Fs } {
+    let _: Option<()> = try {
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let pins = Pins.new()
+        defer { pins.close() }
+        steps.with { mut n => n = 1 }
+        let _ = c.begin(state, mut pins)?
+        c.end()
+        steps.with { mut n => n = 2 }
+    }
+}
+
+test "the log of the database begins anew when nobody is reading" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for e in story()? { let _ = writer.save(state, e)? }
+        writer.settle(state)?
+        let size = log_size("/d")?
+        assert size > 0
+        writer.clerk[0].shorten_log(LONG_LOG)?
+        assert log_size("/d")? == size
+        let pins = Pins.new()
+        defer { pins.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let m = c.begin(state, mut pins)?
+        writer.clerk[0].shorten_log(0)?
+        // It didn't wait forever, and the reader still sees everything.
+        assert log_size("/d")? == size && !is_paused(state)
+        let work = Effort.new(MAX_NUMBER)
+        assert c.count(m, pins, filters_of("{}")?, .All, mut work)? == state.with { s => s.book.live }
+        c.end()
+        writer.clerk[0].shorten_log(0)?
+        assert log_size("/d")? == 0 && !is_paused(state)
+        // Whoever comes while it waits has to wait as well.
+        let steps = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move steps) }
+        writer.clerk[0].set_paused(true)
+        let before: u64 = 0
+        scope {
+            let asking = fork { ask_once(state, steps) }
+            for _ in 0..1000 {
+                if steps.with({ n => n > 0 }) { break }
+                wait_for(1000000)
+            }
+            wait_for(5000000)
+            before = steps.with { n => n }
+            writer.clerk[0].set_paused(false)
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert before == 1 && steps.with({ n => n }) == 2
+    }
+}
+
+test "changes grow as far as the log allows" {
+    assert next_most(FEW_PENDING, 100) == 2 * FEW_PENDING
+    assert next_most(PENDING, 100) == PENDING
+    assert next_most(1000000, MOST_PAGES * 2) == 499998 || next_most(1000000, MOST_PAGES * 2) == 499999
+    assert next_most(FEW_PENDING, MOST_PAGES * 2) == FEW_PENDING
+}
+
+test "words are brought to their place in time" {
+    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        // This one counts for many.
+        let long = joined(["word$i" for i in 0..FEW_WORDS * 3], " ")
+        let _ = writer.save(state, made(1, 1, 1, "[]", long)?)?
+        writer.settle(state)?
+        assert writer.clerk[0].fresh >= 4
+        writer.tend(state)?
+        assert writer.clerk[0].mark.merged == 0
+        writer.clerk[0].fresh = MOST_FRESH
+        writer.tend(state)?
+        assert writer.clerk[0].mark.merged == 1 && writer.clerk[0].fresh == 0
+        writer.audit(state)?
+    }
+}
+
+test "a filter gets so many events at most" {
+    provide { std.sys.Fs = std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..FILED_LIMIT + 3 { let _ = writer.save(state, made(1, 1, i, "[]", "")?)? }
+        writer.settle(state)?
+        let pins = Pins.new()
+        defer { pins.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let m = c.begin(state, mut pins)?
+        defer { c.end() }
+        let work = Effort.new(MAX_NUMBER)
+        for text in ["{}", "{\"kinds\":[1]}", "{\"limit\":20000}"] {
+            let found = c.query(m, pins, filters_of(text)?, .All, mut work)?
+            // The newest ones.
+            assert found.len() == FILED_LIMIT && found[0].slot == (FILED_LIMIT + 2).to_u32()
+        }
+        assert c.count(m, pins, filters_of("{\"kinds\":[1]}")?, .All, mut work)? == FILED_LIMIT + 3
+        // None of these finds much with so little.
+        for text in ["{}", "{\"kinds\":[1]}"] {
+            let little = Effort.new(5000)
+            let found = c.query(m, pins, filters_of(text)?, .All, mut little)?
+            assert little.is_over() && found.len() < 1000
+        }
     }
 }

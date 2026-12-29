@@ -388,6 +388,7 @@ test "no event is lost, wherever it is stopped" {
 }
 
 // With an index on the disk there are many more steps, so these are apart to run at the same time.
+// When only the relay ends, before a step is the same as after the one before it.
 test "with an index no event is lost when the power goes before a step" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert stop_everywhere([0, 4], true)? > 200 }
 }
@@ -396,11 +397,7 @@ test "with an index no event is lost when the power goes after a step" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert stop_everywhere([1, 5], true)? > 200 }
 }
 
-test "with an index no event is lost when the relay ends before a step" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert stop_everywhere([2, 6], true)? > 200 }
-}
-
-test "with an index no event is lost when the relay ends after a step" {
+test "with an index no event is lost when the relay ends" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } { assert stop_everywhere([3, 7], true)? > 200 }
 }
 
