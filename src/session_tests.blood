@@ -642,6 +642,31 @@ test "with an index on the disk, events with many tags are saved in smaller grou
     }
 }
 
+test "with an index on the disk, strangers pay for what takes long" {
+    for filed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+            let c = test_config()?
+            c.public_read = true
+            c.public_write = true
+            c.by_address = Rate { back: 1, every: NS, most: 30 }
+            c.requests = Rate { back: 1, every: NS, most: 30 }
+            let r = Room.open(Config { filed: filed, ..c }, 3)?
+            defer { Room.close(move r) }
+            // Many tags count like several events.
+            let tags = joined(["[\"t\",\"$n\"]" for n in 0..ENTRIES_PER_EVENT * 10], ",")
+            let sent: u64 = 0
+            while r.publish(0, signed_by(9, 1, sent, "[$tags]", "")?)? == "true" { sent = sent + 1 }
+            assert sent == if filed { 3 } else { 30 }
+            // So do events that a deletion names, whether they are there or not.
+            let names = joined(["[\"e\",\"${hex_of([(n % 256).to_u8(); 31])}${hex_of([(n / 256).to_u8()])}\"]" for n in 0..1500u64], ",")
+            assert r.publish(1, signed_by(9, 5, 50, "[$names]", "")?)? == "true"
+            let asked: u64 = 0
+            while r.say(1, r#"["COUNT","a",{"kinds":[7]}]"#)? == "COUNT a {count:0}" { asked = asked + 1 }
+            assert if filed { asked < 20 } else { asked == 30 }
+        }
+    }
+}
+
 test "a question waits for the client's own events" {
     for filed in [false, true] {
         provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {

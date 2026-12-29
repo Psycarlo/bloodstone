@@ -96,6 +96,9 @@ fn Clerk.count_fresh(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error } 
 
 fn weight_of(words: u64) -> u64 { 1 + words / FEW_WORDS }
 
+/// About how much work an event is for the index, in entries.
+fn Facts.weight(f: Facts) -> u64 { f.tags.len() + f.words.len() / 4 }
+
 fn Clerk.begin(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error } {
     if k.begun { return }
     k.catalog.run("BEGIN IMMEDIATE")?

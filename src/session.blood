@@ -31,6 +31,10 @@ const ENTRIES_PER_REQUEST: u64 = 10000
 /// A question of theirs that goes through more than this isn't answered.
 const GUEST_EFFORT: u64 = 1000000
 
+/// With an index on the disk, an event of theirs counts once more for every so many entries it has
+/// there: the writer needs about as long for them as for an ordinary event.
+const ENTRIES_PER_EVENT: u64 = 250
+
 /// How many events of a client may be on their way to the file before it has to wait.
 const MAX_PENDING: u64 = 64
 
@@ -330,6 +334,10 @@ fn Session.take_event(mut s: Session, seat: Seat, mut w: Worker, h: Hall, move e
         return
     }
     let facts = Facts.of(e, w.keys)
+    if w.catalog.len() > 0 && !s.is_member(w.standing.members) {
+        let more = facts.weight() / ENTRIES_PER_EVENT
+        if more > 0 { h.gate.with { mut g => g.by_address.charge(s.client, more) } }
+    }
     if h.order(Order { seat: seat, event: move e, facts: move facts }) {
         s.pending = s.pending + 1
     } else {
