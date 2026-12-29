@@ -656,6 +656,8 @@ pub fn Writer.settle(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.sy
             }
             w.size = before
             w.unsynced = true
+            // They may have been on the disk already, and then they would be back after a loss of power.
+            w.sync()?
             fail why
         }
         w.clerk[0].settled = size

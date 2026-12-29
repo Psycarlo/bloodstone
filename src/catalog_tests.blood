@@ -661,6 +661,43 @@ test "a deletion can be too much at once" {
     }
 }
 
+test "what was refused isn't there after a loss of power" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let first = made(1, 1, 100, "[]", "first")?
+        let second = made(1, 1, 101, "[]", "second")?
+        let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+        let refused: u64 = 0
+        for at in 1u64..80 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let was_refused = false
+            {
+                let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+                let state = std.sync.Mutex.new(move shelf)
+                defer { std.sync.Mutex.into_inner(move state).close() }
+                defer { writer.close() }
+                let _ = writer.save(state, first)?
+                writer.settle(state)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, ..none })
+                try {
+                    let _ = writer.save(state, second)?
+                    writer.settle(state)?
+                } catch {
+                    std.sys.IoError { .. } => was_refused = true,
+                    _ => (),
+                }
+                std.sim.Disk.faults(none)
+                let _ = std.sim.Disk.run(.CutCrash { seed: at })?
+            }
+            if !was_refused { continue }
+            refused = refused + 1
+            assert look("/d", true)?.0 == [hex_of(first.id)]
+        }
+        assert refused > 0
+    }
+}
+
 test "many events that expire are hidden bit by bit" {
     provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/d")?
