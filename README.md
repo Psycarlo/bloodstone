@@ -89,7 +89,7 @@ relay.example.com {
 
 Other proxies may refuse big uploads until they are told not to. For nginx that is `client_max_body_size 110m;`.
 
-Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd.
+Set `RELAY_BIND_ADDRESS="127.0.0.1"`, and run Bloodstone under something that restarts it, such as systemd. On `SIGTERM` and `SIGINT` it saves what it has let in and exits.
 
 On a Mac, don't turn on files for a public relay. macOS has little memory for connections, 256 MB on ours, and a proxy on the same Mac takes several MB for each download that a client starts but doesn't read. A few dozen of them can use it all up. Linux doesn't have this problem.
 

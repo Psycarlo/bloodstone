@@ -97,8 +97,24 @@ fn run_server(server: u64, listener: i32, most: u64, c: Config, keys: Keys, h: H
     }
 }
 
+/// The writer only comes back when the relay was told to stop, and then ends the program.
 fn run_saver(h: Hall) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     try { h.writer.with { mut w => run_writer(h, mut w)? } } catch { Halt { why } => quit(why) }
+    std.sys.Stdio.eprintln("stopped")
+    std.sys.Process.exit(0)
+}
+
+/// Waits until the relay is told to stop, and has the writer finish. Whoever asks a second time
+/// doesn't want to wait for that.
+fn run_stopper(h: Hall, asked: std.sync.Mutex<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio, std.sys.Process } {
+    try {
+        asked.with { w =>
+            while std.sys.Signals.wait(w, .None)? is .None {}
+            h.stop()
+            while std.sys.Signals.wait(w, .None)? is .None {}
+        }
+        quit("stopped before everything was written")
+    } catch { std.sys.IoError { kind, path } => quit("${kind.message()} $path") }
 }
 
 fn run_files(h: Hall, f: Files) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, System } {
@@ -115,6 +131,10 @@ fn open_listener(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { Re
 
 /// Runs the relay. It only comes back when something is wrong.
 fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { std.sys.IoError, Bad, Refused, Halt, std.os.Errno } {
+    // As the first process of a container it would never hear of these otherwise. On Linux only the
+    // threads that start later leave them to the watcher, so this comes first.
+    let asked = std.sync.Mutex.new(std.sys.Signals.open([.Term, .Int])?)
+    defer { std.sys.Signals.close(std.sync.Mutex.into_inner(move asked)) ?? () }
     for note in c.ignored { std.sys.Stdio.eprintln(note) }
     let look: Option<Look> = if c.members_file == "" { .None } else { .Some(look_at(c.members_file)?) }
     let members = read_members(c)?
@@ -156,6 +176,7 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         all.push(fork { run_saver(h) })
+        all.push(fork { run_stopper(h, asked) })
         for i in 0..c.threads { all.push(fork { run_server(i, listener, most, c, keys, h) }) }
         if c.blossom {
             all.push(fork { run_keeper(h, h.files[0]) })

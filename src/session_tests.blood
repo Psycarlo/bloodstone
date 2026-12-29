@@ -585,6 +585,22 @@ test "what is new comes once, and after what is stored" {
     }
 }
 
+test "what was let in before the relay stops is saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
+        let r = Room.open(test_config()?, 1)?
+        defer { Room.close(move r) }
+        assert r.log_in(0, OWNER)? == "true"
+        // More than the writer takes at once.
+        for i in 0..BATCH + 1 { r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 5, "[]", "$i")?)}]") }
+        r.h.stop()
+        r.tell(0, "[\"EVENT\",${wire(signed_by(OWNER, 1, 6, "[]", "late")?)}]")
+        r.h.writer.with { mut w => run_writer(r.h, mut w)? }
+        assert r.h.shelf.with { s => s.book.live } == BATCH + 1
+        assert !r.h.writer.with { w => w.unsynced }
+        assert r.heard(0) == "false error: the relay is busy"
+    }
+}
+
 test "a question waits for the client's own events" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, Secp, Signing, std.tasks.PoolTasks } {
         let r = Room.open(test_config()?, 1)?
