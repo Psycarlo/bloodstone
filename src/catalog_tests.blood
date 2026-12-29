@@ -1,0 +1,723 @@
+// The index on the disk: it has to find what the one in memory finds, whatever happens to it.
+namespace bloodstone
+
+/// The lines of an answer, in order.
+fn Answer.lines(mut a: Answer, pins: Pins) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    while !a.is_done() {
+        let line = std.bytes.Bytes.new()
+        a.push_next(pins, mut line)?
+        all.push(std.text.from_utf8_lossy(line.view_of()))
+    }
+    all
+}
+
+/// Asks both indexes for the same things, at random.
+fn compare(memory: std.sync.Mutex<Shelf>, disk: std.sync.Mutex<Shelf>, all: Vec<Event>, times: u64, mut state: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, Bad } {
+    let here = Pins.new()
+    defer { here.close() }
+    let there = Pins.new()
+    defer { there.close() }
+    let c = Catalog.open("/d")?
+    defer { Catalog.close(move c) }
+    let m = c.begin(disk, mut there)?
+    defer { c.end() }
+    let work = Effort.new(MAX_NUMBER)
+    for _ in 0..times {
+        let sight = random_sight(mut state)
+        let full = ["{${random_filter(mut state, all)}}" for _ in 0..roll(mut state, 2) + 1]
+        let filters = filters_of(joined(full, ","))?
+        assert c.count(m, there, filters, sight, mut work)? == memory.with { s => s.book.count(filters, sight, mut work) }
+        let (a, _) = ask(memory, mut here, filters, sight, mut work)
+        let b = Answer { found: c.query(m, there, filters, sight, mut work)?, next: 0, log: m.number }
+        assert a.lines(here)? == b.lines(there)?
+        let most = roll(mut state, 30) + 1
+        for i in 0..filters.len() { filters[i].limit = .Some(most) }
+        let (a, _) = ask(memory, mut here, filters, sight, mut work)
+        let b = Answer { found: c.query(m, there, filters, sight, mut work)?, next: 0, log: m.number }
+        assert a.lines(here)? == b.lines(there)?
+        let x = memory.with { s => s.book.items(filters[0], sight, MAX_NUMBER, mut work) }
+        let y = c.items(m, there, filters[0], sight, MAX_NUMBER, mut work)?
+        assert x.len() == y.len()
+        for i in 0..x.len() { assert x[i].time == y[i].time && std.bytes.eq(x[i].id, y[i].id) }
+    }
+}
+
+fn is_same(a: Saved, b: Saved) -> bool {
+    match a {
+        .New { .. } => b is .New { .. },
+        _ => a == b,
+    }
+}
+
+/// Everything at random, with both indexes at the same time.
+test "the disk finds what memory finds" (seed: u64) {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/m")?
+        std.sys.Fs.make_dir_all("/d")?
+        let state = seed * 7919 + 1
+        let (shelf, plain, _) = open_store("/m", test_keys(), false)?
+        let memory = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move memory).close() }
+        defer { plain.close() }
+        let all: Vec<Event> = []
+        for round in 0u64..3 {
+            // Every round is a new start.
+            let (shelf, filed, loaded) = open_store("/d", test_keys(), true)?
+            let disk = std.sync.Mutex.new(move shelf)
+            defer { std.sync.Mutex.into_inner(move disk).close() }
+            defer { filed.close() }
+            assert loaded.torn == 0 && loaded.damaged.len() == 0
+            // Few events at a time, or many.
+            let few = roll(mut state, 40) + 1
+            for n in 0..120 {
+                let e = random_event(mut state, round * 120 + n, all)?
+                let want = plain.save(memory, e)?
+                assert is_same(want, filed.save(disk, e)?)
+                if want is .New { .. } { all.push(move e) }
+                if roll(mut state, few) == 0 { filed.settle(disk)? }
+                match roll(mut state, 70) {
+                    0 => {
+                        let m = Marker.Event { id: all[roll(mut state, all.len())].id }
+                        assert plain.remove(memory, m)? == filed.remove(disk, m)?
+                    },
+                    1 => {
+                        let m = Marker.Author { key: [roll(mut state, 5).to_u8(); 32] }
+                        assert plain.remove(memory, m)? == filed.remove(disk, m)?
+                    },
+                    2 => {
+                        let now = 100 + roll(mut state, 60)
+                        assert plain.sweep(memory, now)? == filed.sweep(disk, now)?
+                    },
+                    3 | 4 => {
+                        filed.settle(disk)?
+                        filed.clerk[0].merge_words()?
+                    },
+                    5 => {
+                        plain.compact(memory)?
+                        filed.compact(disk)?
+                        assert filed.size == plain.size
+                    },
+                    _ => (),
+                }
+            }
+            filed.audit(disk)?
+            assert filed.names(disk)? == plain.names(memory)?
+            compare(memory, disk, all, 15, mut state)?
+        }
+        // An index that is built at once is the same as one that grew.
+        let names = plain.names(memory)?
+        plain.finish(memory)?
+        remove_index("/d")?
+        std.sys.Fs.write("/d/events.jsonl", std.sys.Fs.read("/m/events.jsonl")?)?
+        let (shelf, filed, _) = open_store("/d", test_keys(), true)?
+        let disk = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move disk).close() }
+        defer { filed.close() }
+        // The new one has yet to find out about those that had expired before.
+        assert plain.sweep(memory, 1000)? <= filed.sweep(disk, 1000)?
+        filed.audit(disk)?
+        assert filed.names(disk)? == plain.names(memory)? && names.len() > 0
+        compare(memory, disk, all, 15, mut state)?
+    }
+}
+
+/// What goes wrong with the disk: the `at`th operation of a kind fails, or there is only so much
+/// room, at first.
+@derive(Copy)
+priv enum Harm { Write { at: u64 }, Short { at: u64 }, Read { at: u64 }, Look { at: u64 }, Room { left: u64 } }
+
+/// Saves the story, two events at a time, and tries again whenever something fails. Gives how often
+/// that was.
+priv fn insist(all: Vec<Event>, harm: Harm) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, bsqlite.Error, Bad } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sys.Fs.make_dir_all("/d")?
+    let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    std.sim.Disk.faults(match harm {
+        .Write { at } => std.sim.SimFsFaults { eio_at: at, ..none },
+        .Short { at } => std.sim.SimFsFaults { short_write_at: at, ..none },
+        .Read { at } => std.sim.SimFsFaults { read_eio_at: at, ..none },
+        .Look { at } => std.sim.SimFsFaults { meta_eio_at: at, ..none },
+        .Room { left } => std.sim.SimFsFaults { space: left, ..none },
+    })
+    let i: u64 = 0
+    let failures: u64 = 0
+    while i < all.len() {
+        // After the second failure there is room again.
+        if failures == 2 && harm is .Room { .. } { std.sim.Disk.faults(none) }
+        // Every round is a new start.
+        try { go_through(all, mut i, mut failures)? } catch { _ => failures = failures + 1 }
+        assert failures < 6
+    }
+    std.sim.Disk.faults(none)
+    failures
+}
+
+priv fn go_through(all: Vec<Event>, mut i: u64, mut failures: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Halt, bsqlite.Error, Bad } {
+    let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+    let state = std.sync.Mutex.new(move shelf)
+    defer { std.sync.Mutex.into_inner(move state).close() }
+    defer { writer.close() }
+    while i < all.len() {
+        try {
+            for n in i..i + 2 { let _ = writer.save(state, all[n])? }
+            writer.settle(state)?
+            if i == 6 {
+                try { writer.clerk[0].merge_words()? } catch {
+                    std.sys.IoError { kind, path } => {
+                        let _ = writer.start_over()?
+                        fail std.sys.IoError { kind: kind, path: path }
+                    },
+                    e => {
+                        let _ = writer.start_over()?
+                        fail index_error(e)
+                    },
+                }
+            }
+            if i == 4 || i == 12 { writer.compact(state)? }
+            if i == 12 { let _ = writer.sweep(state, 200)? }
+            i = i + 2
+        } catch {
+            std.sys.IoError { .. } => {
+                failures = failures + 1
+                // The first one is tried again right away, after the second it starts anew.
+                if failures > 1 { return }
+            },
+            _ => ?,
+        }
+    }
+}
+
+/// Makes operations of a kind fail, one at a time: the `first`, and every `step`th after it. Whatever
+/// it was, in the end everything has to be there. Gives how often anything came of it.
+priv fn harm_each(first: u64, step: u64, harm: |u64| -> Harm) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sim.Disk } fails { std.sys.IoError, Halt, bsqlite.Error, Bad } {
+    let all = story()?
+    let want = model(all, all.len(), true)?
+    let hits: u64 = 0
+    let quiet: u64 = 0
+    let at = first
+    while quiet < 50 {
+        if insist(all, harm(at))? > 0 {
+            hits = hits + 1
+            quiet = 0
+        } else {
+            quiet = quiet + 1
+        }
+        let (names, loaded) = look("/d", true)?
+        if names != want || loaded.torn > 0 || loaded.damaged.len() > 0 { fail Bad { why: "at $at: ${names.len()} events" } }
+        at = at + step
+    }
+    hits
+}
+
+test "a write that fails loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Write { at: at } }? > 50 }
+}
+
+test "half a write loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Short { at: at } }? > 50 }
+}
+
+// There are many more of these.
+test "a read that fails loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 3) { at => Harm.Read { at: at } }? > 50 }
+}
+
+test "another read that fails loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(2, 3) { at => Harm.Read { at: at } }? > 50 }
+}
+
+test "a third read that fails loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(3, 3) { at => Harm.Read { at: at } }? > 50 }
+}
+
+test "a file that can't be looked at loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Look { at: at } }? > 10 }
+}
+
+test "a disk that is full for a while loses nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } { assert harm_each(1, 1) { at => Harm.Room { left: at * 4000 } }? > 20 }
+}
+
+/// Saves events, and gives the names of all that are there then.
+priv fn save_all_of(dir: str, keys: Keys, filed: bool, all: Vec<Event>, compacts: bool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Halt, bsqlite.Error } {
+    let (shelf, writer, _) = open_store(dir, keys, filed)?
+    let state = std.sync.Mutex.new(move shelf)
+    defer { std.sync.Mutex.into_inner(move state).close() }
+    defer { writer.close() }
+    for e in all { let _ = writer.save(state, e)? }
+    if compacts { writer.compact(state)? }
+    writer.finish(state)?
+    writer.audit(state)?
+    writer.names(state)?
+}
+
+test "an index that doesn't fit the file is built anew" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let all = story()?
+        let want = model(all, all.len(), false)?
+        assert save_all_of("/d", test_keys(), true, all[0..6].to_vec(), false)? == model(all, 6, false)?
+        // Others write to the file meanwhile, more than once.
+        assert save_all_of("/d", test_keys(), false, all[6..10].to_vec(), false)? == model(all, 10, false)?
+        assert save_all_of("/d", test_keys(), true, [], false)? == model(all, 10, false)?
+        assert save_all_of("/d", test_keys(), false, all[10..16].to_vec(), true)? == want
+        assert save_all_of("/d", test_keys(), true, [], false)? == want
+        // Searches are turned off and on again.
+        let quiet = Keys { searches: false, ..test_keys() }
+        assert save_all_of("/d", quiet, true, [], false)? == want
+        assert save_all_of("/d", quiet, true, [], true)? == want
+        assert save_all_of("/d", test_keys(), true, [], false)? == want
+        // The file is another one, longer or shorter.
+        let file = std.sys.Fs.read("/d/events.jsonl")?
+        let other: Vec<Event> = [made(7, 1, 1000 + i, "[]", "other $i")? for i in 0..50u64]
+        std.sys.Fs.remove("/d/events.jsonl")?
+        let names = save_all_of("/d", test_keys(), false, other, false)?
+        assert names.len() == 50 && save_all_of("/d", test_keys(), true, [], false)? == names
+        std.sys.Fs.write("/d/events.jsonl", file)?
+        assert save_all_of("/d", test_keys(), true, [], false)? == want
+        // What is there isn't an index at all.
+        for junk in [Vec.filled(0, 0u8), Vec.filled(100, 65), Vec.filled(8192, 0), Vec.filled(8192, 255)] {
+            for end in ["", "-wal", "-shm"] {
+                std.sys.Fs.write("/d/index.db$end", junk)?
+                assert save_all_of("/d", test_keys(), true, [], false)? == want
+            }
+        }
+    }
+}
+
+/// Whether the damage was noticed. If it wasn't, there must not be any.
+priv fn notices(want: Vec<str>) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Halt } {
+    try {
+        assert look("/d", true)?.0 == want
+        false
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+        Halt { why } => fail Halt { why: why },
+        e => {
+            assert is_broken(e)
+            true
+        },
+    }
+}
+
+test "a damaged index is noticed" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let all: Vec<Event> = []
+        let r: u64 = 3
+        for n in 0..150 { all.push(random_event(mut r, n, all)?) }
+        let want = save_all_of("/d", test_keys(), true, all, false)?
+        let whole = std.sys.Fs.read("/d/index.db")?
+        assert whole.len() > 40960 && whole.len() % 4096 == 0
+        let noticed: u64 = 0
+        for page in 0..whole.len() / 4096 {
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(whole.view_of())
+            for i in 0..4096 { raw.set(page * 4096 + i, 0) }
+            remove_index("/d")?
+            std.sys.Fs.write("/d/index.db", raw.into_vec())?
+            if notices(want)? {
+                noticed = noticed + 1
+                // That is what the writer does then.
+                remove_index("/d")?
+                assert look("/d", true)?.0 == want
+            }
+        }
+        assert noticed > 0
+        // Cut short.
+        for part in 1u64..8 {
+            remove_index("/d")?
+            std.sys.Fs.write("/d/index.db", whole[0..whole.len() / 8 * part].to_vec())?
+            if notices(want)? { remove_index("/d")? }
+            assert look("/d", true)?.0 == want
+        }
+    }
+}
+
+test "a file that is read in parts" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let r = seed * 7919 + 1
+        std.sys.Fs.make_dir_all("/d")?
+        {
+            let (shelf, writer, _) = open_store("/d", test_keys(), false)?
+            let state = std.sync.Mutex.new(move shelf)
+            defer { std.sync.Mutex.into_inner(move state).close() }
+            defer { writer.close() }
+            let all: Vec<Event> = []
+            for n in 0..300 {
+                let e = random_event(mut r, n, all)?
+                if writer.save(state, e)? is .New { .. } { all.push(move e) }
+                if roll(mut r, 60) == 0 { let _ = writer.remove(state, .Author { key: [roll(mut r, 4).to_u8(); 32] })? }
+                if roll(mut r, 60) == 0 { let _ = writer.remove(state, .Event { id: all[roll(mut r, all.len())].id })? }
+            }
+            writer.finish(state)?
+        }
+        let (want, _) = look("/d", false)?
+        let _ = std.sim.Disk.run(.CutCrash { seed: 1 })?
+        for step in 1u64..12 {
+            // Stopped again and again, a bit later each time, it gets on.
+            let _ = std.sim.Disk.run(.Cut { at: step * step * 3, before: step % 2 == 0 })?
+            let _: Option<()> = try {
+                let file = open_events("/d")?
+                defer { std.sys.Fs.close_quiet(move file) }
+                let k = Clerk.open("/d", file, test_keys())?
+                defer { Clerk.close(move k) }
+                k.most = 40
+                let _ = k.load(file)?
+            }
+            let _ = std.sim.Disk.run(.CutCrash { seed: seed * 100 + step })?
+        }
+        assert look("/d", true)?.0 == want
+    }
+}
+
+test "long lists are read in parts" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        defer { shelf.close() }
+        defer { writer.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let slots: Vec<u32> = [i.to_u32() * 3 for i in 0..SHEET_ROOM * (SHEETS_AT_ONCE * 2 + 1) + 7]
+        writer.clerk[0].begin()?
+        writer.clerk[0].catalog.put_on_sheets(5, slots)?
+        writer.clerk[0].catalog.put_on_sheets(6, [0])?
+        for i in 0..FRESH_AT_ONCE * 2 { writer.clerk[0].catalog.change(SET_FRESH, [.Int(i.to_i64() * 2), .Int(1), .Blob(bytes_of_list([5, 9]))])? }
+        writer.clerk[0].commit()?
+        let work = Effort.new(MAX_NUMBER)
+        let m = Mark { merged: MAX_NUMBER, ..writer.clerk[0].mark }
+        let (sheets, least) = c.sheets([5], mut work)?
+        assert least == slots.len()
+        assert c.slots_with(m, mut sheets, mut work)? == slots
+        assert c.fresh_with(Mark { merged: 0, ..m }, [9], mut work)? == [i.to_u32() * 2 for i in 0..FRESH_AT_ONCE * 2]
+        writer.clerk[0].count_fresh()?
+        assert writer.clerk[0].fresh == FRESH_AT_ONCE * 2
+    }
+}
+
+/// Asks for all notes again and again until `done`. Gives how often, and how often that went wrong.
+fn keep_asking(state: std.sync.Mutex<Shelf>, done: std.sync.Mutex<bool>) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs } {
+    let times: u64 = 0
+    let wrong: u64 = 0
+    try {
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let pins = Pins.new()
+        defer { pins.close() }
+        let filters = filters_of("{\"kinds\":[1]}")?
+        while !(done.with { d => d }) {
+            let work = Effort.new(MAX_NUMBER)
+            let m = c.begin(state, mut pins)?
+            let found = c.query(m, pins, filters, .All, mut work)?
+            c.end()
+            let a = Answer { found: move found, next: 0, log: m.number }
+            for line in a.lines(pins)? { if parse_event(std.bytes.of_str(line))?.kind != 1 { wrong = wrong + 1 } }
+            pins.keep([m.number])
+            times = times + 1
+        }
+    } catch { _ => wrong = wrong + 1 }
+    (times, wrong)
+}
+
+test "others ask while the index changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        let done = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move done) }
+        let r: u64 = 1
+        let all: Vec<Event> = []
+        for n in 0..200 { all.push(random_event(mut r, n, all)?) }
+        let (times, wrong) = (0u64, 0u64)
+        let went: Option<()> = .None
+        scope {
+            let asking: Vec<std.tasks.Task<(u64, u64), std.tasks.NoError>> = []
+            for _ in 0..3 { asking.push(fork { keep_asking(state, done) }) }
+            went = try {
+                for i in 0..all.len() {
+                    let _ = writer.save(state, all[i])?
+                    if i % 4 == 0 { writer.settle(state)? }
+                    if i % 50 == 20 {
+                        writer.settle(state)?
+                        writer.clerk[0].merge_words()?
+                    }
+                    if i % 50 == 30 {
+                        writer.settle(state)?
+                        writer.clerk[0].shorten_log(0)?
+                    }
+                    if i % 50 == 40 { writer.compact(state)? }
+                }
+            }
+            done.with { mut d => d = true }
+            for t in move asking {
+                let (n, bad) = std.tasks.Task.join_ok(move t)
+                times = times + n
+                wrong = wrong + bad
+            }
+        }
+        assert went is .Some(_)
+        assert wrong == 0
+        assert times > 3
+        writer.audit(state)?
+    }
+}
+
+/// Begins a question and ends it. `steps` is 1 right before, and 2 after it.
+fn ask_once(state: std.sync.Mutex<Shelf>, steps: std.sync.Mutex<u64>) needs { std.sys.Fs } {
+    let _: Option<()> = try {
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let pins = Pins.new()
+        defer { pins.close() }
+        steps.with { mut n => n = 1 }
+        let _ = c.begin(state, mut pins)?
+        c.end()
+        steps.with { mut n => n = 2 }
+    }
+}
+
+test "the log of the database begins anew when nobody is reading" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for e in story()? { let _ = writer.save(state, e)? }
+        writer.settle(state)?
+        let size = log_size("/d")?
+        assert size > 0
+        writer.clerk[0].shorten_log(LONG_LOG)?
+        assert log_size("/d")? == size
+        let pins = Pins.new()
+        defer { pins.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let m = c.begin(state, mut pins)?
+        writer.clerk[0].shorten_log(0)?
+        // It didn't wait forever, and the reader still sees everything.
+        assert log_size("/d")? == size && !is_paused(state)
+        let work = Effort.new(MAX_NUMBER)
+        assert c.count(m, pins, filters_of("{}")?, .All, mut work)? == state.with { s => s.book.live }
+        c.end()
+        writer.clerk[0].shorten_log(0)?
+        assert log_size("/d")? == 0 && !is_paused(state)
+        // Whoever comes while it waits has to wait as well.
+        let steps = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move steps) }
+        writer.clerk[0].set_paused(true)
+        let before: u64 = 0
+        scope {
+            let asking = fork { ask_once(state, steps) }
+            for _ in 0..1000 {
+                if steps.with({ n => n > 0 }) { break }
+                wait_for(1000000)
+            }
+            wait_for(5000000)
+            before = steps.with { n => n }
+            writer.clerk[0].set_paused(false)
+            std.tasks.Task.join_ok(move asking)
+        }
+        assert before == 1 && steps.with({ n => n }) == 2
+    }
+}
+
+test "changes grow as far as the log allows" {
+    assert next_most(FEW_PENDING, 100) == 2 * FEW_PENDING
+    assert next_most(PENDING, 100) == PENDING
+    assert next_most(1000000, MOST_PAGES * 2) == 499998 || next_most(1000000, MOST_PAGES * 2) == 499999
+    assert next_most(FEW_PENDING, MOST_PAGES * 2) == FEW_PENDING
+}
+
+test "words are brought to their place in time" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        // This one counts for many.
+        let long = joined(["word$i" for i in 0..FEW_WORDS * 3], " ")
+        let _ = writer.save(state, made(1, 1, 1, "[]", long)?)?
+        writer.settle(state)?
+        assert writer.clerk[0].fresh >= 4
+        writer.tend(state)?
+        assert writer.clerk[0].mark.merged == 0
+        writer.clerk[0].fresh = MOST_FRESH
+        writer.tend(state)?
+        assert writer.clerk[0].mark.merged == 1 && writer.clerk[0].fresh == 0
+        writer.audit(state)?
+    }
+}
+
+test "a filter gets so many events at most" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..FILED_LIMIT + 3 { let _ = writer.save(state, made(1, 1, i, "[]", "")?)? }
+        writer.settle(state)?
+        let pins = Pins.new()
+        defer { pins.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let m = c.begin(state, mut pins)?
+        defer { c.end() }
+        let work = Effort.new(MAX_NUMBER)
+        for text in ["{}", "{\"kinds\":[1]}", "{\"limit\":20000}"] {
+            let found = c.query(m, pins, filters_of(text)?, .All, mut work)?
+            // The newest ones.
+            assert found.len() == FILED_LIMIT && found[0].slot == (FILED_LIMIT + 2).to_u32()
+        }
+        assert c.count(m, pins, filters_of("{\"kinds\":[1]}")?, .All, mut work)? == FILED_LIMIT + 3
+        // None of these finds much with so little.
+        for text in ["{}", "{\"kinds\":[1]}"] {
+            let little = Effort.new(5000)
+            let found = c.query(m, pins, filters_of(text)?, .All, mut little)?
+            assert little.is_over() && found.len() < 1000
+        }
+    }
+}
+
+test "a question takes as long as its events are" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..20 { let _ = writer.save(state, made(1, 1, i, "[[\"t\",\"a\"],[\"r\",\"b\"]]", "x".repeat(20000))?)? }
+        writer.settle(state)?
+        let pins = Pins.new()
+        defer { pins.close() }
+        let c = Catalog.open("/d")?
+        defer { Catalog.close(move c) }
+        let m = c.begin(state, mut pins)?
+        defer { c.end() }
+        // With two tags, the lines have to be read.
+        let filters = filters_of("{\"#t\":[\"a\"],\"#r\":[\"b\"]}")?
+        let work = Effort.new(MAX_NUMBER)
+        assert c.query(m, pins, filters, .All, mut work)?.len() == 20
+        assert work.spent > 20 * 20000 / BYTES && work.spent < 2 * 20 * 20000 / BYTES
+        // When the time is up, that's it.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        let late = Effort { until: std.sys.Clock.now() - 1, ..Effort.new(MAX_NUMBER) }
+        assert c.query(m, pins, filters, .All, mut late)?.len() == 0 && late.is_over()
+        let words = Effort { until: std.sys.Clock.now() - 1, ..Effort.new(MAX_NUMBER) }
+        assert c.count(m, pins, filters_of("{\"kinds\":[1],\"search\":\"xx\"}")?, .All, mut words)? == 0 && words.is_over()
+    }
+}
+
+/// Events with so many tags each, by one author.
+fn crowded(count: u64, tags: u64) -> Vec<Event> fails { Bad } {
+    let all: Vec<Event> = []
+    for i in 0..count { all.push(made(1, 1, 100 + i, "[${joined(["[\"t\",\"$i $n\"]" for n in 0..tags], ",")}]", "")?) }
+    all
+}
+
+test "a deletion can be too much at once" {
+    for filed in [false, true] {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+            std.sys.Fs.make_dir_all("/d")?
+            let all = crowded(24, 10000)?
+            let names = joined(["[\"e\",\"${hex_of(e.id)}\"]" for e in all], ",")
+            let (shelf, writer, _) = open_store("/d", test_keys(), filed)?
+            let state = std.sync.Mutex.new(move shelf)
+            defer { std.sync.Mutex.into_inner(move state).close() }
+            defer { writer.close() }
+            for e in all { let _ = writer.save(state, e)? }
+            let last = made(1, 1, 200, "[]", "last")?
+            let _ = writer.save(state, last)?
+            writer.settle(state)?
+            let size = writer.size
+            let deletion = made(1, 5, 300, "[$names]", "")?
+            if filed {
+                assert writer.save(state, deletion)? == .Excess
+                assert writer.size == size && writer.names(state)?.len() == 25
+                let some = made(1, 5, 300, "[[\"e\",\"${hex_of(all[0].id)}\"],[\"e\",\"${hex_of(all[1].id)}\"]]", "")?
+                assert writer.save(state, some)? is .New { .. }
+                assert writer.names(state)?.len() == 24
+            } else {
+                // When it was saved with the index in memory, one on the disk still gets there.
+                assert writer.save(state, deletion)? is .New { .. }
+                writer.finish(state)?
+                let names = [hex_of(last.id), hex_of(deletion.id)]
+                names.sort_by { a, b => a.cmp(b) }
+                assert look("/d", true)?.0 == names
+                // Two changes for the events and what is left of them, and one where the deletion was cut short.
+                let (shelf, w, _) = open_store("/d", test_keys(), true)?
+                defer { shelf.close() }
+                defer { w.close() }
+                assert w.clerk[0].mark.turn == 3
+            }
+        }
+    }
+}
+
+test "what was refused isn't there after a loss of power" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let first = made(1, 1, 100, "[]", "first")?
+        let second = made(1, 1, 101, "[]", "second")?
+        let none = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+        let refused: u64 = 0
+        for at in 1u64..80 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/d")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let was_refused = false
+            {
+                let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+                let state = std.sync.Mutex.new(move shelf)
+                defer { std.sync.Mutex.into_inner(move state).close() }
+                defer { writer.close() }
+                let _ = writer.save(state, first)?
+                writer.settle(state)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, ..none })
+                try {
+                    let _ = writer.save(state, second)?
+                    writer.settle(state)?
+                } catch {
+                    std.sys.IoError { .. } => was_refused = true,
+                    _ => (),
+                }
+                std.sim.Disk.faults(none)
+                let _ = std.sim.Disk.run(.CutCrash { seed: at })?
+            }
+            if !was_refused { continue }
+            refused = refused + 1
+            assert look("/d", true)?.0 == [hex_of(first.id)]
+        }
+        assert refused > 0
+    }
+}
+
+test "many events that expire are hidden bit by bit" {
+    provide { std.sys.Fs = std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d")?
+        let (shelf, writer, _) = open_store("/d", test_keys(), true)?
+        let state = std.sync.Mutex.new(move shelf)
+        defer { std.sync.Mutex.into_inner(move state).close() }
+        defer { writer.close() }
+        for i in 0..3000 { let _ = writer.save(state, made(1, 30000, 1, "[[\"d\",\"$i\"],[\"expiration\",\"150\"]]", "")?)? }
+        let _ = writer.save(state, made(1, 1, 1, "[]", "stays")?)?
+        assert writer.sweep_some(state, 149)? == 0
+        let n = writer.sweep_some(state, 150)?
+        assert n >= REMOVED && n < 2000 && writer.names(state)?.len() == 3001 - n
+        writer.audit(state)?
+        assert n + writer.sweep(state, 150)? == 3000
+        assert writer.names(state)?.len() == 1 && writer.sweep_some(state, 150)? == 0
+        writer.audit(state)?
+        // Their places aren't held any longer than the file has them.
+        writer.compact(state)?
+        writer.audit(state)?
+        assert writer.size == writer.clerk[0].mark.live_bytes
+        assert writer.save(state, made(1, 30000, 0, "[[\"d\",\"7\"]]", "")?)? is .New { .. }
+    }
+}

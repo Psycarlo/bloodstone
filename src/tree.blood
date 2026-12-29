@@ -4,7 +4,7 @@
 namespace bloodstone
 
 /// The keyed hash of what is looked for. Nobody can choose values that collide without knowing
-/// the secret, which is new at every start.
+/// the secret, which is new at every start, or with every new index on the disk.
 @derive(Copy, Eq)
 pub struct Key { hi: u64, lo: u32 }
 
@@ -12,12 +12,27 @@ pub struct Key { hi: u64, lo: u32 }
 pub struct Keys {
     priv first: std.crypto.SipKey,
     priv second: std.crypto.SipKey,
+    /// What the two were made of.
+    seed: [u8; 32],
     /// Whether events are found by their words, too.
     searches: bool,
 }
 
 pub fn Keys.random(searches: bool) -> Keys needs { std.sys.Random } fails { std.os.Errno } {
-    Keys { first: std.crypto.SipKey.random()?, second: std.crypto.SipKey.random()?, searches: searches }
+    let raw = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    Keys.of_seed(seed, searches)
+}
+
+fn Keys.of_seed(seed: [u8; 32], searches: bool) -> Keys {
+    let first: [u8; 16] = [0; 16]
+    let second: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        first[i] = seed[i]
+        second[i] = seed[i + 16]
+    }
+    Keys { first: std.crypto.SipKey.from_bytes(first), second: std.crypto.SipKey.from_bytes(second), seed: seed, searches: searches }
 }
 
 pub fn Keys.of(k: Keys, data: [u8]) -> Key {

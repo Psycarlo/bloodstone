@@ -1,10 +1,13 @@
 // Keeps the events in one file, `events.jsonl`: a line of JSON for each, in the order they came.
 // The file only grows until it is compacted. Reading it from the start through the same rules
-// gives back the same state, so nothing else is written, and any text tool can read it. When the
+// gives back the same state, so nothing else is needed, and any text tool can read it. When the
 // owner bans something, a line says what is removed at this point.
 //
 // One thread writes. The others look things up in the `Shelf`, under its lock, and then read the
 // lines without it.
+//
+// With an index on the disk, the shelf has no events, only what everybody has to agree on: which
+// file is the current one. The writer has a `Clerk` then, and the others look into the `Catalog`.
 namespace bloodstone
 
 /// How much of the file is read or copied at once.
@@ -27,8 +30,12 @@ pub linear struct Shelf {
     log: std.sync.Shared<Log>,
     /// Counts the logs: each compaction starts a new one.
     number: u64,
-    /// How many events were saved since the start.
+    /// How many events were saved since the start. With an index on the disk, its `Mark` counts them.
     saves: u64,
+    /// Whether somebody found the index on the disk damaged.
+    broken: bool,
+    /// Whether to wait before reading from that index.
+    paused: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 /// Something that makes it impossible to go on without losing events.
@@ -90,13 +97,12 @@ fn read_event(file: std.os.Fd, at: u64, len: u64) -> Event needs { std.sys.Fs } 
 
 /// Does with an event what was done when it came.
 fn Book.replay(mut b: Book, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Keep { gone } = b.judge(e) else { return }
-    for i in 0..gone.len() {
-        let slot = b.slots[gone[i].to_u64()]
-        let old = read_event(file, slot.at, slot.len.to_u64())?
-        b.drop(gone[i], old)
+    let .Keep { gone } = b.kin(e).judge(e, b.keys) else { return }
+    for g in gone {
+        let old = read_event(file, g.slot.at, g.slot.len.to_u64())?
+        b.drop(g.number, old)
     }
-    b.put(e, at, entries, words)
+    let _ = b.put(e, at, entries, words)
 }
 
 /// How many lines a thread takes at least.
@@ -189,51 +195,67 @@ fn check_line(line: [u8], keys: Keys) -> Checked {
     Checked { event: .Some(move e), entries: move entries, words: facts.words.clone(), marker: .None }
 }
 
-/// Fills an empty book from the file, without changing the file. Checking the lines is most of the
-/// work and takes all threads. The rules then get them one by one, in the order of the file.
+/// Goes through the lines of a file, a block at a time.
+struct Reading {
+    raw: std.bytes.Bytes,
+    /// Where in the file `raw` starts: all lines before that were read.
+    base: u64,
+    /// Whether the end wasn't reached yet. What is in `raw` then is a line without its end.
+    more: bool,
+}
+
+/// Starts at `from`, where a line has to start.
+fn Reading.new(from: u64) -> Reading { Reading { raw: std.bytes.Bytes.with_capacity(BLOCK * 2), base: from, more: true } }
+
+/// The lines of the next block, in their order. Checking them is most of the work and takes all
+/// threads.
+fn Reading.next(mut r: Reading, file: std.os.Fd, keys: Keys) -> Vec<(Line, Checked)> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let known = r.raw.len()
+    r.more = std.sys.Fs.read_at(file, r.base + known, BLOCK, mut r.raw)? > 0
+    let lines: Vec<Line> = []
+    let from: u64 = 0
+    // What was left of the last round has no line break.
+    let end = r.raw.view_of().find_byte(known, r.raw.len(), '\n')
+    while end < r.raw.len() {
+        lines.push(Line { at: from, len: (end - from).to_u32() })
+        from = end + 1
+        end = r.raw.view_of().find_byte(from, r.raw.len(), '\n')
+    }
+    let text = r.raw.view_of()
+    let checked = std.tasks.par_map_dynamic(shares(lines.len()), 1) { s =>
+        [check_line(text[lines[i].at..lines[i].at + lines[i].len.to_u64()], keys) for i in s.from..s.to]
+    }
+    let all: Vec<(Line, Checked)> = Vec.with_capacity(lines.len())
+    for some in move checked {
+        for c in move some {
+            let line = lines[all.len()]
+            all.push((Line { at: r.base + line.at, len: line.len }, move c))
+        }
+    }
+    r.raw.consume(from)
+    r.base = r.base + from
+    all
+}
+
+/// Fills an empty book from the file, without changing the file. The rules get the lines one by
+/// one, in the order of the file.
 pub fn Book.load(mut b: Book, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let damaged: Vec<Line> = []
-    let raw = std.bytes.Bytes.with_capacity(BLOCK * 2)
-    // Where in the file `raw` starts.
-    let base: u64 = 0
-    let more = true
+    let r = Reading.new(0)
     b.words.pile_up()
-    while more {
-        let known = raw.len()
-        more = std.sys.Fs.read_at(file, base + raw.len(), BLOCK, mut raw)? > 0
-        let lines: Vec<Line> = []
-        let from: u64 = 0
-        // What was left of the last round has no line break.
-        let end = raw.view_of().find_byte(known, raw.len(), '\n')
-        while end < raw.len() {
-            lines.push(Line { at: from, len: (end - from).to_u32() })
-            from = end + 1
-            end = raw.view_of().find_byte(from, raw.len(), '\n')
-        }
-        let text = raw.view_of()
-        let keys = b.keys
-        let checked = std.tasks.par_map_dynamic(shares(lines.len()), 1) { s =>
-            [check_line(text[lines[i].at..lines[i].at + lines[i].len.to_u64()], keys) for i in s.from..s.to]
-        }
-        let n: u64 = 0
-        for some in move checked {
-            for c in move some {
-                let at = base + lines[n].at
-                if c.event is .Some(e) {
-                    b.replay(file, e, at, c.entries, c.words)?
-                } else if c.marker is .Some(m) {
-                    b.replay_marker(file, m)?
-                } else {
-                    damaged.push(Line { at: at, len: lines[n].len })
-                }
-                n = n + 1
+    while r.more {
+        for (line, c) in move r.next(file, b.keys)? {
+            if c.event is .Some(e) {
+                b.replay(file, e, line.at, c.entries, c.words)?
+            } else if c.marker is .Some(m) {
+                b.replay_marker(file, m)?
+            } else {
+                damaged.push(line)
             }
         }
-        raw.consume(from)
-        base = base + from
     }
     b.words.settle()
-    Loaded { size: base, torn: raw.len(), damaged: move damaged }
+    Loaded { size: r.base, torn: r.raw.len(), damaged: move damaged }
 }
 
 /// The only one that changes the file.
@@ -244,6 +266,8 @@ pub linear struct Writer {
     size: u64,
     /// Whether lines were written that may not be on the disk yet.
     unsynced: bool,
+    /// One if the index is on the disk, or else none.
+    clerk: Vec<Clerk>,
 }
 
 fn Log.close(move log: Log) needs { std.sys.Fs } {
@@ -268,13 +292,20 @@ fn put_aside(dir: str, file: std.os.Fd, damaged: Vec<Line>) needs { std.sys.Fs }
     std.sys.Fs.sync(aside, .Stable)?
 }
 
-/// Opens the events in `dir`, which must exist and be nobody else's.
-pub fn open_shelf(dir: str, keys: Keys) -> (Shelf, Writer, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Opens the file of events in `dir`, a new one if there is none.
+fn open_events(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(new_path(dir))? { std.sys.Fs.remove(new_path(dir))? }
     let fresh = !std.sys.Fs.exists(events_path(dir))?
     let file = std.sys.Fs.open(events_path(dir), .ReadWriteCreate)?
     errdefer { std.sys.Fs.close_quiet(move file) }
     if fresh { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+    file
+}
+
+/// Opens the events in `dir`, which must exist and be nobody else's.
+pub fn open_shelf(dir: str, keys: Keys) -> (Shelf, Writer, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = open_events(dir)?
+    errdefer { std.sys.Fs.close_quiet(move file) }
     let book = Book.new(keys)
     let loaded = book.load(file)?
     if loaded.torn > 0 { std.sys.Fs.truncate(file, loaded.size)? }
@@ -282,33 +313,87 @@ pub fn open_shelf(dir: str, keys: Keys) -> (Shelf, Writer, Loaded) needs { std.s
     // What was read may have been written just before a crash, and never have reached the disk.
     std.sys.Fs.sync(file, .Stable)?
     let log = std.sync.Shared.new(Log { raw: std.os.into_raw(move file) })
-    let writer = Writer { dir: dir.clone(), log: log.share(), size: loaded.size, unsynced: false }
-    (Shelf { book: move book, log: move log, number: 0, saves: 0 }, move writer, move loaded)
+    let writer = Writer { dir: dir.clone(), log: log.share(), size: loaded.size, unsynced: false, clerk: [] }
+    (Shelf { book: move book, log: move log, number: 0, saves: 0, broken: false, paused: std.sync.Shared.new_atomic(false) }, move writer, move loaded)
+}
+
+/// Opens them with the index in memory or on the disk.
+pub fn open_store(dir: str, keys: Keys, filed: bool) -> (Shelf, Writer, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } { if filed { open_filed(dir, keys)? } else { open_shelf(dir, keys)? } }
+
+/// The same with the index on the disk. Only what the index doesn't know yet is read. The shelf has
+/// the keys that the index was made with.
+pub fn open_filed(dir: str, keys: Keys) -> (Shelf, Writer, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = open_events(dir)?
+    errdefer { std.sys.Fs.close_quiet(move file) }
+    // The index may only know of lines that stay, whatever happens.
+    std.sys.Fs.sync(file, .Stable)?
+    let (clerk, loaded) = try { open_clerk(dir, file, keys)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+        e => {
+            if !is_broken(e) { fail index_error(e) }
+            // It looked right, but isn't. Everything in it is in the file, too.
+            remove_index(dir)?
+            try { open_clerk(dir, file, keys)? } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+                e => fail index_error(e),
+            }
+        },
+    }
+    errdefer { Clerk.close(move clerk) }
+    if loaded.torn > 0 {
+        std.sys.Fs.truncate(file, loaded.size)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    let m = clerk.mark
+    let book = Book.new(clerk.catalog.keys)
+    book.live = m.live
+    book.live_bytes = m.live_bytes
+    let paused = clerk.paused.share()
+    let log = std.sync.Shared.new(Log { raw: std.os.into_raw(move file) })
+    let writer = Writer { dir: dir.clone(), log: log.share(), size: loaded.size, unsynced: false, clerk: [] }
+    writer.clerk.push(move clerk)
+    (Shelf { book: move book, log: move log, number: m.number, saves: 0, broken: false, paused: move paused }, move writer, move loaded)
+}
+
+fn open_clerk(dir: str, file: std.os.Fd, keys: Keys) -> (Clerk, Loaded) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error, std.sys.IoError } {
+    let clerk = Clerk.open(dir, file, keys)?
+    errdefer { Clerk.close(move clerk) }
+    let loaded = clerk.load(file)?
+    (move clerk, move loaded)
 }
 
 pub fn Shelf.close(move s: Shelf) needs { std.sys.Fs } {
-    let Shelf { book: _, log, number: _, saves: _ } = move s
+    let Shelf { book: _, log, number: _, saves: _, broken: _, paused } = move s
+    std.sync.Shared.release_atomic(move paused)
     let_go(move log)
 }
 
 pub fn Writer.close(move w: Writer) needs { std.sys.Fs } {
-    let Writer { dir: _, log, size: _, unsynced: _ } = move w
+    let Writer { dir: _, log, size: _, unsynced: _, clerk } = move w
+    for c in move clerk { Clerk.close(move c) }
     let_go(move log)
 }
 
 /// What came of an event that arrived.
 @derive(Copy, Eq)
 pub enum Saved {
-    /// It is in the file, but only safe after `sync`. The number counts the saved events.
+    /// It is in the file, but only safe after `sync`, and with an index on the disk only found after
+    /// `settle`. The number counts the saved events.
     New { number: u64 }
     Known
     Older
     Deleted
+    /// It would delete more than an index on the disk can change at once.
+    Excess
 }
 
 /// The events in some slots, from the file.
 fn Writer.read_slots(w: Writer, state: std.sync.Mutex<Shelf>, slots: Vec<u32>) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
     let places: Vec<Slot> = state.with { s => [s.book.slots[n.to_u64()] for n in slots] }
+    w.read_all(places)?
+}
+
+fn Writer.read_all(w: Writer, places: Vec<Slot>) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
     let all: Vec<Event> = []
     for i in 0..places.len() {
         all.push(with_file(w.log) { file => read_event(file, places[i].at, places[i].len.to_u64())? }?)
@@ -343,19 +428,20 @@ pub fn Writer.save(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event) -> Sav
 
 /// The same when the event's facts are known already.
 pub fn Writer.save_known(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event, facts: Facts) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
-    let (verdict, keys) = state.with { s => (s.book.judge(e), s.book.keys) }
+    if w.clerk.len() > 0 { return w.save_filed(e, facts)? }
+    let (verdict, keys) = state.with { s => (s.book.kin(e).judge(e, s.book.keys), s.book.keys) }
     let gone = match move verdict {
         .Known => return .Known,
         .Older => return .Older,
         .Deleted => return .Deleted,
         .Keep { gone } => gone,
     }
-    let old = w.read_slots(state, gone)?
+    let old = w.read_all([g.slot for g in gone])?
     let at = w.append(e.line.view_of())?
     let entries = keys.entries_of(e, facts, 0)
     let number = state.with { mut s =>
-        for i in 0..gone.len() { s.book.drop(gone[i], old[i]) }
-        s.book.put(e, at, entries, facts.words)
+        for i in 0..gone.len() { s.book.drop(gone[i].number, old[i]) }
+        let _ = s.book.put(e, at, entries, facts.words)
         s.saves = s.saves + 1
         s.saves
     }
@@ -365,6 +451,7 @@ pub fn Writer.save_known(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Event, 
 /// Removes the events that a marker is about, and gives how many. After an `IoError`, some may
 /// still be there. Their text stays in the file until it is written anew.
 pub fn Writer.remove(mut w: Writer, state: std.sync.Mutex<Shelf>, m: Marker) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    if w.clerk.len() > 0 { return w.remove_filed(state, m)? }
     let n: u64 = 0
     loop {
         let slots = state.with { s => s.book.meant_by(m, REMOVED) }
@@ -399,7 +486,18 @@ pub fn Writer.sync(mut w: Writer) needs { std.sys.Fs } fails { Halt } {
 }
 
 /// Hides the events that expired by `now`, and gives how many.
-pub fn Writer.sweep(w: Writer, state: std.sync.Mutex<Shelf>, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Writer.sweep(mut w: Writer, state: std.sync.Mutex<Shelf>, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let n: u64 = 0
+    loop {
+        let some = w.sweep_some(state, now)?
+        if some == 0 { return n }
+        n = n + some
+    }
+}
+
+/// Hides as many of them as doesn't take long, and gives how many. When there are none, that was all.
+pub fn Writer.sweep_some(mut w: Writer, state: std.sync.Mutex<Shelf>, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    if w.clerk.len() > 0 { return w.sweep_filed(state, now)? }
     let n: u64 = 0
     loop {
         let slots = state.with { s => s.book.expired(now, 256) }
@@ -417,9 +515,10 @@ pub fn Writer.waste(w: Writer, state: std.sync.Mutex<Shelf>) -> u64 { w.size - s
 @derive(Copy)
 struct Move { slot: u32, len: u32, at: u64 }
 
-/// Copies the lines of `moves` to `to`, and gives the size of it. Each `at` becomes the new one.
-fn copy_lines(from: std.os.Fd, to: std.os.Fd, mut moves: Vec<Move>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let size: u64 = 0
+/// Copies the lines of `moves` to the end of `to`, which has `before` bytes, and gives the size it has
+/// then. Each `at` becomes the new one.
+fn copy_lines(from: std.os.Fd, to: std.os.Fd, mut moves: Vec<Move>, before: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = before
     let next: u64 = 0
     let raw = std.bytes.Bytes.with_capacity(BLOCK)
     while next < moves.len() {
@@ -443,6 +542,10 @@ fn copy_lines(from: std.os.Fd, to: std.os.Fd, mut moves: Vec<Move>) -> u64 needs
 /// Writes the file anew, without what was deleted, replaced or expired. Everything goes on while
 /// this runs, except for writing. An `IoError` means that the old file is still in use.
 pub fn Writer.compact(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    if w.clerk.len() > 0 {
+        w.compact_filed(state)?
+        return
+    }
     w.sync()?
     let moves: Vec<Move> = []
     let spent: Vec<u32> = []
@@ -462,13 +565,8 @@ pub fn Writer.compact(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.s
         // It may have filled the disk. Once it has its new name, there is nothing to remove.
         std.sys.Fs.remove(new_path(w.dir)) ?? ()
     }
-    let size = with_file(w.log) { old => copy_lines(old, file, mut moves)? }?
-    std.sys.Fs.sync(file, .Stable)?
-    std.sys.Fs.rename(new_path(w.dir), events_path(w.dir))?
-    // If the name could still go back to the old file, new events would be lost with it.
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.dir))? } catch {
-        std.sys.IoError { kind, path: _ } => fail Halt { why: "can't bring the new file to the disk: ${kind.message()}" }
-    }
+    let size = with_file(w.log) { old => copy_lines(old, file, mut moves, 0)? }?
+    w.put_in_place(file)?
     let log = std.sync.Shared.new(Log { raw: std.os.into_raw(move file) })
     let_go(std.mem.replace(mut w.log, log.share()))
     w.size = size
@@ -479,6 +577,16 @@ pub fn Writer.compact(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.s
         std.mem.replace(mut s.log, move log)
     }
     let_go(move old)
+}
+
+/// Gives the new file the name of the old one.
+fn Writer.put_in_place(w: Writer, file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    std.sys.Fs.sync(file, .Stable)?
+    std.sys.Fs.rename(new_path(w.dir), events_path(w.dir))?
+    // If the name could still go back to the old file, new events would be lost with it.
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.dir))? } catch {
+        std.sys.IoError { kind, path: _ } => fail Halt { why: "can't bring the new file to the disk: ${kind.message()}" }
+    }
 }
 
 /// The events that were found, on their way to a client. Plain data: the file they are in stays
@@ -524,10 +632,25 @@ pub fn Pins.close(move p: Pins) needs { std.sys.Fs } {
     for pin in move all { Pin.release(move pin) }
 }
 
+/// Holds on to the current log.
+fn Pins.pin(mut p: Pins, s: Shelf) {
+    if !p.has(s.number) { p.all.push(Pin { number: s.number, log: s.log.share() }) }
+}
+
+/// Appends the line at a place in one of the logs, without its line break.
+fn Pins.read(p: Pins, number: u64, at: u64, len: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..p.all.len() {
+        if p.all[i].number != number { continue }
+        with_file(p.all[i].log) { file => read_whole(file, at, len, mut out)? }?
+        return
+    }
+    fail std.sys.IoError { kind: .NotFound, path: "events.jsonl" }
+}
+
 /// Finds what the filters ask for, and how many events were saved by then.
 pub fn ask(state: std.sync.Mutex<Shelf>, mut pins: Pins, filters: Vec<Filter>, sight: Sight, mut effort: Effort) -> (Answer, u64) {
     state.with { s =>
-        if !pins.has(s.number) { pins.all.push(Pin { number: s.number, log: s.log.share() }) }
+        pins.pin(s)
         let found = s.book.query(filters, sight, mut effort)
         (Answer { found: found, next: 0, log: s.number }, s.saves)
     }
@@ -541,11 +664,6 @@ pub fn Answer.next_len(a: Answer) -> u64 { a.found[a.next].len.to_u64() }
 /// Appends the next line, without its line break.
 pub fn Answer.push_next(mut a: Answer, pins: Pins, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let place = a.found[a.next]
-    for i in 0..pins.all.len() {
-        if pins.all[i].number != a.log { continue }
-        with_file(pins.all[i].log) { file => read_whole(file, place.at, place.len.to_u64(), mut out)? }?
-        a.next = a.next + 1
-        return
-    }
-    fail std.sys.IoError { kind: .NotFound, path: "events.jsonl" }
+    pins.read(a.log, place.at, place.len.to_u64(), mut out)?
+    a.next = a.next + 1
 }

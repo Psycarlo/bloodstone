@@ -4,11 +4,7 @@ namespace bloodstone
 struct Pile { book: Book, file: std.bytes.Bytes }
 
 fn test_keys() -> Keys {
-    Keys {
-        first: std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
-        second: std.crypto.SipKey.from_bytes([9, 9, 9, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
-        searches: true,
-    }
+    Keys.of_seed([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 9, 9, 9, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], true)
 }
 
 fn Pile.new() -> Pile { Pile { book: Book.new(test_keys()), file: std.bytes.Bytes.new() } }
@@ -33,19 +29,21 @@ fn Pile.load(s: Pile, slot: u32) -> Event fails { Bad } {
 
 fn Book.add(mut b: Book, e: Event, at: u64) {
     let facts = Facts.of(e, b.keys)
-    b.put(e, at, b.keys.entries_of(e, facts, 0), facts.words)
+    let _ = b.put(e, at, b.keys.entries_of(e, facts, 0), facts.words)
 }
+
+fn Pile.targets_of(s: Pile, e: Event, told: Told) -> (bool, bool) { whose(s.book.named(e), e, s.book.keys, told) }
 
 /// Offers an event and says what came of it.
 fn Pile.offer(mut s: Pile, e: Event) -> str fails { Bad } {
-    match s.book.judge(e) {
+    match s.book.kin(e).judge(e, s.book.keys) {
         .Known => "known",
         .Older => "older",
         .Deleted => "deleted",
         .Keep { gone } => {
             for i in 0..gone.len() {
-                let old = s.load(gone[i])?
-                s.book.drop(gone[i], old)
+                let old = s.load(gone[i].number)?
+                s.book.drop(gone[i].number, old)
             }
             let at = s.file.len()
             s.file.push_bytes(e.line.view_of())
@@ -162,23 +160,23 @@ test "others cannot delete" {
     assert s.offer(note)? == "kept"
     assert s.offer(card)? == "kept"
     let theirs = made(2, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"],[\"a\",\"30302:${author(1)}:x\"]]", "theirs")?
-    assert s.book.targets_of(theirs, .All) == (false, true)
-    assert s.book.targets_of(theirs, .Unsealed) == (false, true)
-    assert s.book.targets_of(theirs, .Nothing) == (false, false)
+    assert s.targets_of(theirs, .All) == (false, true)
+    assert s.targets_of(theirs, .Unsealed) == (false, true)
+    assert s.targets_of(theirs, .Nothing) == (false, false)
     assert s.offer(theirs)? == "kept"
     assert s.find("{}")? == "theirs note card" || s.find("{}")? == "theirs card note"
     assert s.offer(note)? == "known"
     assert s.offer(made(1, 30302, 101, "[[\"d\",\"x\"]]", "card2")?)? == "kept"
-    assert s.book.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?, .Nothing) == (true, false)
+    assert s.targets_of(made(1, 5, 300, "[[\"e\",\"${hex_of(note.id)}\"]]", "")?, .Nothing) == (true, false)
     // A deletion can't be deleted, and is no reason to let a stranger write.
-    assert s.book.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?, .All) == (false, false)
+    assert s.targets_of(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "")?, .All) == (false, false)
     assert s.offer(made(2, 5, 300, "[[\"e\",\"${hex_of(theirs.id)}\"]]", "no")?)? == "kept"
     assert s.find("{\"ids\":[\"${hex_of(theirs.id)}\"]}")? == "theirs"
     let letter = made(1, 1059, 100, "[]", "letter")?
     assert s.offer(letter)? == "kept"
     let nosy = made(2, 5, 300, "[[\"e\",\"${hex_of(letter.id)}\"]]", "nosy")?
-    assert s.book.targets_of(nosy, .All) == (false, true)
-    assert s.book.targets_of(nosy, .Unsealed) == (false, false)
+    assert s.targets_of(nosy, .All) == (false, true)
+    assert s.targets_of(nosy, .Unsealed) == (false, false)
 }
 
 test "one version is kept" {
@@ -257,7 +255,7 @@ test "expired events go, and don't let older versions back in" {
     let slot = s.book.expired(1000, 10)[0]
     s.book.expire(slot, last)
     let deletion = made(2, 5, 200, "[[\"a\",\"30023:${author(2)}:x\"]]", "d")?
-    assert s.book.targets_of(deletion, .All) == (false, false)
+    assert s.targets_of(deletion, .All) == (false, false)
     assert s.offer(deletion)? == "kept"
     assert s.offer(last)? == "deleted"
 }
@@ -279,28 +277,60 @@ fn pick_list(mut state: u64, most: u64, make: u64 -> str) -> str {
     out
 }
 
+/// The `n`th event of a random story. Deletions are about those in `all`.
+fn random_event(mut state: u64, n: u64, all: Vec<Event>) -> Event fails { Bad } {
+    let kinds: [u64; 7] = [1, 7, 0, 30023, 5, 4, 1059]
+    let kind = kinds[roll(mut state, 7)]
+    let tags = "["
+    for t in 0..roll(mut state, 4) {
+        if t > 0 { tags.push(",") }
+        tags.push("[\"${["t", "p", "d"][roll(mut state, 3)]}\",\"v${roll(mut state, 12)}\"]")
+    }
+    if kind == 5 && all.len() > 0 {
+        if tags.len() > 1 { tags.push(",") }
+        tags.push("[\"e\",\"${hex_of(all[roll(mut state, all.len())].id)}\"],[\"a\",\"30023:${author(roll(mut state, 4).to_u8())}:v${roll(mut state, 12)}\"]")
+    }
+    if roll(mut state, 8) == 0 {
+        if tags.len() > 1 { tags.push(",") }
+        tags.push("[\"expiration\",\"${100 + roll(mut state, 60)}\"]")
+    }
+    tags.push("]")
+    // The first words are in many events, the last ones in few.
+    let content = "$n"
+    for w in 0..12 { if roll(mut state, w + 1) == 0 { content.push(" w$w") } }
+    made(roll(mut state, 4).to_u8(), kind, 100 + roll(mut state, 60), tags, content)?
+}
+
+/// What a random filter asks for, as the inside of an object. Ids are from `all`.
+fn random_filter(mut state: u64, all: Vec<Event>) -> str {
+    let parts: Vec<str> = []
+    if roll(mut state, 2) == 0 { parts.push("\"kinds\":${pick_list(mut state, 3) { n => "${[1u64, 7, 0, 30023, 5, 4, 1059][n % 7]}" }}") }
+    if roll(mut state, 2) == 0 { parts.push("\"authors\":${pick_list(mut state, 3) { n => "\"${author((n % 5).to_u8())}\"" }}") }
+    if roll(mut state, 2) == 0 { parts.push("\"#t\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
+    if roll(mut state, 3) == 0 { parts.push("\"#p\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
+    if roll(mut state, 3) == 0 { parts.push("\"since\":${100 + roll(mut state, 60)}") }
+    if roll(mut state, 3) == 0 { parts.push("\"until\":${100 + roll(mut state, 60)}") }
+    if roll(mut state, 8) == 0 { parts.push("\"ids\":${pick_list(mut state, 12) { n => "\"${hex_of(all[n].id)}\"" }}") }
+    if roll(mut state, 3) == 0 { parts.push("\"search\":\"${joined(["w${roll(mut state, 13)}" for _ in 0..roll(mut state, 3) + 1], " ")}\"") }
+    joined(parts, ",")
+}
+
+/// Everybody, nobody in particular, or one of the authors, whom tags call "v3".
+fn random_sight(mut state: u64) -> Sight {
+    match roll(mut state, 3) {
+        0 => .All,
+        1 => .Nothing,
+        _ => .Own { author: test_keys().author([roll(mut state, 4).to_u8(); 32]), tagged: test_keys().tag('p', b"v3") },
+    }
+}
+
 /// Everything at random, and every answer compared with going through all the events.
 test "random events and filters" (seed: u64) {
     let state = seed * 7919 + 1
     let s = Pile.new()
     let all: Vec<Event> = []
-    let kinds: [u64; 7] = [1, 7, 0, 30023, 5, 4, 1059]
     for n in 0..1500 {
-        let kind = kinds[roll(mut state, 7)]
-        let tags = "["
-        for t in 0..roll(mut state, 4) {
-            if t > 0 { tags.push(",") }
-            tags.push("[\"${["t", "p", "d"][roll(mut state, 3)]}\",\"v${roll(mut state, 12)}\"]")
-        }
-        if kind == 5 && all.len() > 0 {
-            if tags.len() > 1 { tags.push(",") }
-            tags.push("[\"e\",\"${hex_of(all[roll(mut state, all.len())].id)}\"],[\"a\",\"30023:${author(roll(mut state, 4).to_u8())}:v${roll(mut state, 12)}\"]")
-        }
-        tags.push("]")
-        // The first words are in many events, the last ones in few.
-        let content = "$n"
-        for w in 0..12 { if roll(mut state, w + 1) == 0 { content.push(" w$w") } }
-        let e = made(roll(mut state, 4).to_u8(), kind, 100 + roll(mut state, 60), tags, content)?
+        let e = random_event(mut state, n, all)?
         if s.offer(e)? == "kept" { all.push(e.clone()) }
     }
     // What should be left, by the rules said plainly.
@@ -325,35 +355,17 @@ test "random events and filters" (seed: u64) {
     for i in 0..facts.len() { words = words + facts[i].words.len() }
     assert s.book.is_worded(words)
     for _ in 0..300 {
-        let parts: Vec<str> = []
-        if roll(mut state, 2) == 0 { parts.push("\"kinds\":${pick_list(mut state, 3) { n => "${[1u64, 7, 0, 30023, 5, 4, 1059][n % 7]}" }}") }
-        if roll(mut state, 2) == 0 { parts.push("\"authors\":${pick_list(mut state, 3) { n => "\"${author((n % 5).to_u8())}\"" }}") }
-        if roll(mut state, 2) == 0 { parts.push("\"#t\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
-        if roll(mut state, 3) == 0 { parts.push("\"#p\":${pick_list(mut state, 12) { n => "\"v$n\"" }}") }
-        if roll(mut state, 3) == 0 { parts.push("\"since\":${100 + roll(mut state, 60)}") }
-        if roll(mut state, 3) == 0 { parts.push("\"until\":${100 + roll(mut state, 60)}") }
-        if roll(mut state, 8) == 0 { parts.push("\"ids\":${pick_list(mut state, 12) { n => "\"${hex_of(left[n].id)}\"" }}") }
-        if roll(mut state, 3) == 0 { parts.push("\"search\":\"${joined(["w${roll(mut state, 13)}" for _ in 0..roll(mut state, 3) + 1], " ")}\"") }
-        let text = "{"
-        for i in 0..parts.len() {
-            if i > 0 { text.push(",") }
-            text.push(parts[i])
-        }
+        let text = "{${random_filter(mut state, left)}"
         let limit = roll(mut state, 20) + 1
         let full = filters_of("$text}")?
         let want: Vec<u64> = []
-        // For everybody, for nobody in particular, and for one of the authors, whom tags call "v3".
-        let sight: Sight = match roll(mut state, 3) {
-            0 => .All,
-            1 => .Nothing,
-            _ => .Own { author: keys.author([roll(mut state, 4).to_u8(); 32]), tagged: keys.tag('p', b"v3") },
-        }
+        let sight = random_sight(mut state)
         for i in 0..left.len() {
             if full[0].matches(facts[i]) && sight.includes(facts[i]) { want.push(i) }
         }
         let effort = Effort.new(MAX_NUMBER)
         assert s.book.count(full, sight, mut effort) == want.len()
-        if parts.len() > 0 { text.push(",") }
+        if text.len() > 1 { text.push(",") }
         text.push("\"limit\":$limit}")
         effort = Effort.new(MAX_NUMBER)
         let found = s.book.query(filters_of(text)?, sight, mut effort)

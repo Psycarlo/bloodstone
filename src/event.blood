@@ -204,6 +204,14 @@ pub fn next_tag(tags: [u8], mut at: u64) -> Option<Tag> {
     .Some(tag)
 }
 
+/// How many tags it has.
+pub fn Event.count_tags(e: Event) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while next_tag(e.tags_text(), mut at) is .Some(_) { n = n + 1 }
+    n
+}
+
 /// The first tag of that name.
 pub fn Event.find_tag(e: Event, name: str) -> Option<Tag> {
     let tags = e.tags_text()

@@ -1,0 +1,771 @@
+// The writer's side of the index on the disk. The clerk collects what changes, by the same rules and
+// in the same kind of `Book` as when everything is in memory, and then puts it into the catalog in
+// one piece: a few events at a time while the relay runs, and many when they come from
+// a file, because entries that are sorted are written much faster than one by one.
+namespace bloodstone
+
+/// How many entries are collected at most when events come from a file. They take about 100 MB.
+const PENDING: u64 = 2000000
+
+/// How many are safe in any case, and how many pages a change of the database should have at most. In
+/// a large index the entries are far from each other, and each one can change a page of its own.
+const FEW_PENDING: u64 = 100000
+const MOST_PAGES: u64 = 130000
+
+/// While the relay runs, others wait for each change, so it is over sooner: so many entries take less
+/// than half a second. An event that would drop more than the second number isn't taken at all.
+const ENOUGH_PENDING: u64 = 8192
+const MOST_DROPPED: u64 = 100000
+
+/// How many events may wait with their words in `fresh`, where one with many words counts as more. A
+/// search goes through all of them.
+const MOST_FRESH: u64 = 2048
+const FEW_WORDS: u64 = 128
+
+/// How many slots a row of `words` has at most: as many as fit into a page.
+const SHEET_ROOM: u64 = 900
+
+/// How many words are dealt with at once, and how many events when all are moved.
+const WORDS_AT_ONCE: u64 = 20000
+const MOVED_AT_ONCE: u64 = 10000
+
+/// What a page takes in the log of the database, and how many it may have before it begins anew. The
+/// database refuses all changes at 262144, so there has to be room for a large one after the second
+/// number.
+const LOGGED_PAGE: u64 = 4120
+const LONG_LOG: u64 = 16384
+const DANGEROUS_LOG: u64 = 65536
+
+/// For how long nobody may begin to read, so that those who do come to an end, in nanoseconds: usually,
+/// and when the log is dangerously long. No question takes longer than that.
+const PATIENCE: u64 = 50000000
+const MORE_PATIENCE: u64 = LONGEST + 500000000
+
+/// What becomes of an event in the catalog: it goes, or it is only there to hold its place.
+struct Change { slot: u32, to: Option<Slot>, words: Vec<u32> }
+
+/// Not marked `linear`, though its parts are, for the same reason as the catalog.
+pub struct Clerk {
+    dir: str,
+    catalog: Catalog,
+    /// What the catalog says about itself, with what was collected taken into account.
+    mark: Mark,
+    /// New events. Their words are apart from it, by slot.
+    book: Book,
+    words: Vec<Vec<u32>>,
+    /// Events in the catalog that are to go, and their entries.
+    gone: Set<u32>,
+    changes: Vec<Change>,
+    drops: Vec<Filed>,
+    /// About how many entries all of that is, how many it may be, and how many it was the last time.
+    pending: u64,
+    most: u64,
+    last: u64,
+    /// How many pages the log of the database had after that.
+    pages: u64,
+    /// How large the file was when the catalog was last brought up to date.
+    settled: u64,
+    /// How many events are in `fresh`, by that count.
+    fresh: u64,
+    /// Whether a change of the database was begun. Looking things up is much faster within one.
+    begun: bool,
+    /// The same as in the shelf.
+    paused: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// The index of the events in `file`. What was added to the file since comes with `load`.
+fn Clerk.open(dir: str, file: std.os.Fd, keys: Keys) -> Clerk needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let (catalog, mark) = open_index(dir, file, keys)?
+    let own = catalog.keys
+    let k = Clerk { dir: dir.clone(), catalog: move catalog, mark: mark, book: Book.new(own), words: [], gone: Set.new(), changes: [], drops: [], pending: 0, most: FEW_PENDING, last: 0, pages: 0, settled: mark.covered, fresh: 0, begun: false, paused: std.sync.Shared.new_atomic(false) }
+    errdefer { Clerk.close(move k) }
+    k.count_fresh()?
+    k
+}
+
+fn Clerk.close(move k: Clerk) needs { std.sys.Fs } {
+    let Clerk { dir: _, catalog, mark: _, book: _, words: _, gone: _, changes: _, drops: _, pending: _, most: _, last: _, pages: _, settled: _, fresh: _, begun: _, paused } = move k
+    std.sync.Shared.release_atomic(move paused)
+    Catalog.close(move catalog)
+}
+
+fn Clerk.count_fresh(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n: u64 = 0
+    k.catalog.each_fresh { words, _slot, _added => n = n + weight_of(words.len / 4) }?
+    k.fresh = n
+}
+
+fn weight_of(words: u64) -> u64 { 1 + words / FEW_WORDS }
+
+/// About how much work an event is for the index, in entries.
+fn Facts.weight(f: Facts) -> u64 { f.tags.len() + f.words.len() / 4 }
+
+fn Clerk.begin(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if k.begun { return }
+    k.catalog.run("BEGIN IMMEDIATE")?
+    k.begun = true
+}
+
+fn Clerk.commit(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !k.begun { return }
+    k.catalog.run("COMMIT")?
+    k.begun = false
+}
+
+fn Clerk.roll_back(mut k: Clerk) needs { std.sys.Fs } {
+    let _ = try { k.catalog.run("ROLLBACK")? }
+    k.begun = false
+}
+
+/// Whether nothing is waiting.
+fn Clerk.is_clear(k: Clerk) -> bool { k.book.live == 0 && k.changes.len() == 0 && k.drops.len() == 0 }
+
+fn Clerk.is_full(k: Clerk) -> bool { k.pending >= k.most }
+
+/// The same while others are waiting.
+fn Clerk.has_enough(k: Clerk) -> bool { k.pending >= ENOUGH_PENDING }
+
+fn Clerk.clear(mut k: Clerk) {
+    k.book = Book.new(k.catalog.keys)
+    k.words = []
+    k.gone = Set.new()
+    k.changes = []
+    k.drops = []
+    k.pending = 0
+}
+
+/// Forgets what was collected and starts over with what the catalog has, after something went
+/// wrong. Gives whether the last change got into the catalog after all.
+fn Clerk.start_over(mut k: Clerk) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let turn = k.mark.turn
+    k.clear()
+    k.catalog.renew(k.dir, true)?
+    k.begun = false
+    k.mark = k.catalog.mark()?
+    k.count_fresh()?
+    k.mark.turn > turn
+}
+
+fn Clerk.kin(mut k: Clerk, e: Event) -> Kin needs { std.sys.Fs } fails { bsqlite.Error } {
+    k.begin()?
+    let keys = k.book.keys
+    kin_of(keys, e) { key, since =>
+        let here = k.book.first(key, since)
+        if here is .Some(_) { here } else { k.catalog.first(k.mark.side, key, since, k.gone)? }
+    }?
+}
+
+/// Adds an event whose line starts at `at`.
+fn Clerk.put(mut k: Clerk, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) {
+    let slot = k.book.put(e, at, entries, []).to_u64()
+    while k.words.len() <= slot { k.words.push([]) }
+    k.words[slot] = words.clone()
+    k.pending = k.pending + entries.len() + words.len() / 4 + 1
+}
+
+/// Drops an event. `e` is that event, read from the file.
+fn Clerk.drop(mut k: Clerk, held: Held, e: Event) {
+    if held.filed {
+        k.take_out(held, e, false)
+        return
+    }
+    k.book.drop(held.number, e)
+    k.words[held.number.to_u64()] = []
+}
+
+/// Takes an event out of the catalog. An event that expired may leave its address behind.
+fn Clerk.take_out(mut k: Clerk, held: Held, e: Event, expired: bool) {
+    let facts = Facts.of(e, k.book.keys)
+    let entries = k.book.keys.entries_of(e, facts, held.number)
+    let live = held.slot.state == .Live
+    let stays = expired && has_address(e.kind)
+    // Of a spent event, only the address is left.
+    for i in (if live { 0 } else { entries.len() - 1 })..(if stays { entries.len() - 1 } else { entries.len() }) {
+        k.drops.push(filed_of(entries[i], held.number, held.slot.id))
+    }
+    if live {
+        k.mark.live = k.mark.live - 1
+        k.mark.live_bytes = k.mark.live_bytes - held.slot.len.to_u64() - 1
+    }
+    let rest: Option<Slot> = if stays { .Some(Slot { state: .Spent, ..held.slot }) } else { .None }
+    k.changes.push(Change { slot: held.number, to: rest, words: if live { facts.words.clone() } else { [] } })
+    k.gone.insert(held.number)
+    k.pending = k.pending + entries.len()
+}
+
+/// Puts everything into the catalog, which then knows the file up to `covered`. These lines have to
+/// be safe on the disk. After an error the clerk has to start over.
+fn Clerk.settle(mut k: Clerk, file: std.os.Fd, covered: u64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    // In the order of the file, so that slots are, too.
+    let order: Vec<u32> = [i.to_u32() for i in 0..k.book.slots.len() if k.book.slots[i].state == .Live]
+    order.sort_unstable_by { a, b => k.book.slots[a.to_u64()].at.cmp(k.book.slots[b.to_u64()].at) }
+    let m = k.mark
+    // After so many events in one index, it is time for a new one.
+    if m.next + order.len() >= 4294967295 { fail .IntegerOverflow }
+    let numbers: Vec<u32> = Vec.filled(k.book.slots.len(), 0)
+    for i in 0..order.len() { numbers[order[i].to_u64()] = (m.next + i).to_u32() }
+    m.next = m.next + order.len()
+    m.live = m.live + k.book.live
+    m.live_bytes = m.live_bytes + k.book.live_bytes
+    m.covered = covered
+    m.tail = tail_of(file, covered, k.book.keys)?
+    m.turn = m.turn + 1
+    k.drops.sort_unstable_by { a, b => a.cmp(b) }
+    let fresh = k.fresh
+    k.begin()?
+    for i in 0..k.drops.len() { k.catalog.change(DROP_ENTRY, [.Text(k.drops[i].bytes())])? }
+    for i in 0..k.changes.len() {
+        let slot = k.changes[i].slot.to_i64()
+        if k.changes[i].to is .Some(s) { k.catalog.change(SET_EVENT + m.side, [.Int(slot), .Blob(s.bytes())])? } else { k.catalog.change(DROP_ROW + m.side, [.Int(slot)])? }
+        if k.changes[i].words.len() == 0 { continue }
+        if slot.to_u64() < m.merged {
+            k.catalog.change(SET_FRESH, [.Int(slot), .Int(0), .Blob(bytes_of_list(k.changes[i].words))])?
+            fresh = fresh + weight_of(k.changes[i].words.len())
+        } else {
+            k.catalog.change(DROP_FRESH, [.Int(slot)])?
+            fresh = fresh - weight_of(k.changes[i].words.len())
+        }
+    }
+    for i in 0..order.len() {
+        let n = order[i].to_u64()
+        let slot = numbers[n].to_i64()
+        k.catalog.change(SET_EVENT + m.side, [.Int(slot), .Blob(k.book.slots[n].bytes())])?
+        if k.words[n].len() == 0 { continue }
+        k.catalog.change(SET_FRESH, [.Int(slot), .Int(1), .Blob(bytes_of_list(k.words[n]))])?
+        fresh = fresh + weight_of(k.words[n].len())
+    }
+    for c in 0..k.book.tree.chunks.len() {
+        for i in 0..k.book.tree.chunks[c].len() {
+            let e = k.book.tree.chunks[c][i]
+            let n = e.slot.to_u64()
+            k.catalog.change(ADD_ENTRY, [.Text(filed_of(e, numbers[n], k.book.slots[n].id).bytes())])?
+        }
+    }
+    k.catalog.set_mark(m)?
+    k.commit()?
+    k.last = k.pending
+    k.clear()
+    k.mark = m
+    k.settled = covered
+    k.fresh = fresh
+    k.pages = log_size(k.dir)? / LOGGED_PAGE
+    k.shorten_log(DANGEROUS_LOG)?
+}
+
+/// How long the file with the log of the database is.
+fn log_size(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${index_path(dir)}-wal"
+    if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0 }
+}
+
+/// Has the log of the database begin anew when it has more than `most` pages. That only works while
+/// nobody is reading. When it doesn't, the next time does it.
+fn Clerk.shorten_log(mut k: Clerk, most: u64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let size = log_size(k.dir)?
+    if size <= most * LOGGED_PAGE { return }
+    // Most of the work can be done without anybody noticing.
+    k.catalog.run("PRAGMA wal_checkpoint(PASSIVE)")?
+    let patience = if size <= DANGEROUS_LOG * LOGGED_PAGE { PATIENCE } else { MORE_PATIENCE }
+    let waited: u64 = 0
+    k.set_paused(true)
+    defer { k.set_paused(false) }
+    while !k.catalog.cut_log()? && waited < patience {
+        wait_for(SHORTEST_PAUSE)
+        waited = waited + SHORTEST_PAUSE
+    }
+}
+
+/// Has everybody wait before they begin to read, or go on.
+fn Clerk.set_paused(k: Clerk, paused: bool) { std.sync.Shared.with(k.paused) { p => p.store(paused, .Release) } }
+
+/// How many entries the next change can have if the last one had `last` and took so many pages. The
+/// next ones may be of another kind, so it goes up step by step.
+fn next_most(last: u64, pages: u64) -> u64 { max_u64(min_u64(last * MOST_PAGES / (pages + 1), min_u64(last * 2, PENDING)), FEW_PENDING) }
+
+/// Does what has to be done from time to time.
+fn Clerk.tend(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if k.last >= FEW_PENDING / 2 {
+        k.most = next_most(k.last, k.pages)
+        k.last = 0
+    }
+    k.shorten_log(LONG_LOG)?
+    if k.fresh >= MOST_FRESH { k.merge_words()? }
+}
+
+fn word_of(entry: u64) -> u32 { (entry >> 32).to_u32() }
+
+/// Brings the words that wait in `fresh` to where they belong. It is done in several steps. When it
+/// is cut short, what is in both places does no harm, and doing it again changes nothing.
+fn Clerk.merge_words(mut k: Clerk) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let adds: Vec<u64> = []
+    let drops: Vec<u64> = []
+    k.catalog.each_fresh { raw, slot, added =>
+        for i in 0..raw.len / 4 {
+            let entry = word_entry(std.bytes.load_u32_be(raw, i * 4), slot)
+            if added { adds.push(entry) } else { drops.push(entry) }
+        }
+    }?
+    adds.sort_unstable()
+    drops.sort_unstable()
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < adds.len() || b < drops.len() {
+        k.begin()?
+        for _ in 0..WORDS_AT_ONCE {
+            if a == adds.len() && b == drops.len() { break }
+            let word = word_of(if b == drops.len() || (a < adds.len() && adds[a] < drops[b]) { adds[a] } else { drops[b] })
+            while b < drops.len() && word_of(drops[b]) == word {
+                k.catalog.take_off_sheet(word, drops[b].to_u32())?
+                b = b + 1
+            }
+            let from = a
+            while a < adds.len() && word_of(adds[a]) == word { a = a + 1 }
+            if a > from { k.catalog.put_on_sheets(word, [adds[i].to_u32() for i in from..a])? }
+        }
+        k.commit()?
+        k.shorten_log(LONG_LOG)?
+    }
+    let m = Mark { merged: k.mark.next, turn: k.mark.turn + 1, ..k.mark }
+    k.begin()?
+    k.catalog.run("DELETE FROM fresh")?
+    k.catalog.set_mark(m)?
+    k.commit()?
+    k.mark = m
+    k.fresh = 0
+    k.shorten_log(LONG_LOG)?
+}
+
+fn Catalog.take_off_sheet(mut c: Catalog, word: u32, slot: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some((k, raw)) = c.sheet(word, slot)? else { return }
+    let left: Vec<u32> = []
+    for i in 0..raw.len() / 4 {
+        let n = std.bytes.load_u32_be(raw.view_of(), i * 4)
+        if n != slot { left.push(n) }
+    }
+    // The key may be of a slot that isn't there anymore: it only has to be before all the others.
+    if left.len() == 0 { c.change(DROP_SHEET, [.Int(k)])? } else if left.len() * 4 < raw.len() { c.change(SET_SHEET, [.Int(k), .Blob(bytes_of_list(left))])? }
+}
+
+/// Adds slots, sorted, to a word. They are higher than all that it had before.
+fn Catalog.put_on_sheets(mut c: Catalog, word: u32, slots: Vec<u32>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let from: u64 = 0
+    if c.sheet(word, 4294967295)? is .Some((k, raw)) {
+        let count = raw.len() / 4
+        let last = std.bytes.load_u32_be(raw.view_of(), (count - 1) * 4)
+        while from < slots.len() && slots[from] <= last { from = from + 1 }
+        let to = min_u64(slots.len(), from + SHEET_ROOM - min_u64(count, SHEET_ROOM))
+        if to > from {
+            let all = raw.clone()
+            all.append_move(bytes_of_list(slots[from..to]))
+            c.change(SET_SHEET, [.Int(k), .Blob(move all)])?
+            from = to
+        }
+    }
+    while from < slots.len() {
+        let to = min_u64(slots.len(), from + SHEET_ROOM)
+        c.change(SET_SHEET, [.Int(sheet_key(word, slots[from])), .Blob(bytes_of_list(slots[from..to]))])?
+        from = to
+    }
+}
+
+/// Does with an event of the file what was done when it came.
+fn Clerk.replay(mut k: Clerk, file: std.os.Fd, e: Event, at: u64, entries: Vec<Entry>, words: Vec<u32>) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let .Keep { gone } = k.kin(e)?.judge(e, k.book.keys) else { return }
+    // Those that aren't in the catalog yet have other numbers once they are.
+    for g in gone { if !g.filed { k.drop(g, read_filed(file, g.slot)?) } }
+    for g in gone {
+        if !g.filed { continue }
+        k.drop(g, read_filed(file, g.slot)?)
+        // A deletion can be too much for one change. If it is cut short here, the line is read again.
+        if k.is_full() {
+            k.settle(file, at)?
+            k.tend()?
+        }
+    }
+    k.put(e, at, entries, words)
+}
+
+fn Clerk.key_of(k: Clerk, m: Marker) -> Key {
+    match m {
+        .Event { id } => k.book.keys.id(id),
+        .Author { key } => k.book.keys.author(key),
+    }
+}
+
+/// Whether there is anything that a marker is about.
+fn Clerk.has_any(mut k: Clerk, m: Marker) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = k.key_of(m)
+    k.book.first(key, 0) is .Some(_) || k.catalog.first(k.mark.side, key, 0, k.gone)? is .Some(_)
+}
+
+/// Removes all that a marker is about, and gives how many. When that is too much at once, some
+/// of it is settled on the way, as if the marker, whose line starts at `at`, was still to come.
+fn Clerk.remove(mut k: Clerk, file: std.os.Fd, m: Marker, at: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let n: u64 = 0
+    loop {
+        let slots = k.book.meant_by(m, REMOVED)
+        if slots.len() == 0 { break }
+        for slot in slots {
+            let s = k.book.slots[slot.to_u64()]
+            k.drop(Held { number: slot, filed: false, slot: s }, read_event(file, s.at, s.len.to_u64())?)
+            n = n + 1
+        }
+    }
+    let key = k.key_of(m)
+    let (from, to) = bounds_of(key, 0, MAX_NUMBER)
+    loop {
+        let some = k.catalog.next_page(mut from, to, REMOVED)?
+        for e in some {
+            if k.gone.contains(e.slot) { continue }
+            let slot = k.catalog.event(k.mark.side, e.slot)? ?? continue
+            k.take_out(Held { number: e.slot, filed: true, slot: slot }, read_filed(file, slot)?, false)
+            n = n + 1
+        }
+        if some.len() < REMOVED { return n }
+        if k.is_full() {
+            k.settle(file, at)?
+            k.tend()?
+        }
+    }
+}
+
+/// Hides events that expired by `now`, as many as go at once, and gives how many. Nothing else may be
+/// waiting.
+fn Clerk.sweep(mut k: Clerk, file: std.os.Fd, now: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let n: u64 = 0
+    let (from, to) = bounds_of(k.book.keys.expiry(), 0, now)
+    while !k.has_enough() {
+        let some = k.catalog.next_page(mut from, to, REMOVED)?
+        for e in some {
+            if k.has_enough() { break }
+            n = n + 1
+            let .Some(slot) = k.catalog.event(k.mark.side, e.slot)? else {
+                k.drops.push(e)
+                continue
+            }
+            k.take_out(Held { number: e.slot, filed: true, slot: slot }, read_filed(file, slot)?, true)
+        }
+        if some.len() < REMOVED { break }
+    }
+    if n > 0 {
+        k.settle(file, k.settled)?
+        k.tend()?
+    }
+    n
+}
+
+/// Settles the lines up to `covered`, with `some` that are damaged, which `damaged` gets then. False if
+/// that was too much at once: everything after what the catalog has now has to be read again.
+fn Clerk.catch_up(mut k: Clerk, file: std.os.Fd, covered: u64, mut some: Vec<Line>, mut damaged: Vec<Line>) -> bool needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if covered == k.mark.covered { return true }
+    // From here on, nobody looks at them again.
+    if some.len() > 0 { put_aside(k.dir, file, some)? }
+    let lines = std.mem.replace(mut some, [])
+    try { k.settle(file, covered)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+        e => {
+            if e != .ResourceLimit || k.most == FEW_PENDING { fail e }
+            // These entries were further from each other than the ones before.
+            let _ = k.start_over()?
+            k.most = FEW_PENDING
+            return false
+        },
+    }
+    damaged.append_move(move lines)
+    k.tend()?
+    true
+}
+
+/// Reads the lines of the file that the catalog doesn't know yet. The file isn't changed.
+fn Clerk.load(mut k: Clerk, file: std.os.Fd) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error, std.sys.IoError } {
+    let damaged: Vec<Line> = []
+    let r = Reading.new(k.mark.covered)
+    let some: Vec<Line> = []
+    while r.more {
+        let is_whole = true
+        for (line, c) in move r.next(file, k.book.keys)? {
+            if c.event is .Some(e) {
+                k.replay(file, e, line.at, c.entries, c.words)?
+            } else if c.marker is .Some(m) {
+                let _ = k.remove(file, m, line.at)?
+            } else {
+                some.push(line)
+            }
+            // The lines of a block can have more entries than go at once.
+            if k.is_full() && !k.catch_up(file, line.at + line.len.to_u64() + 1, mut some, mut damaged)? {
+                is_whole = false
+                break
+            }
+        }
+        if is_whole && !r.more { is_whole = k.catch_up(file, r.base, mut some, mut damaged)? }
+        if !is_whole { r = Reading.new(k.mark.covered) }
+    }
+    Loaded { size: r.base, torn: r.raw.len(), damaged: move damaged }
+}
+
+/// Writes all lines that are of use to `new`, and where they are there to the other table of events.
+/// The mark for that is noted as the next one. Events that only held their place go on the way: older
+/// versions of them are left out as well, so nothing has to do that anymore.
+fn Clerk.move_events(mut k: Clerk, old: std.os.Fd, new: std.os.Fd) -> Mark needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let side = 1 - k.mark.side
+    // From a try that went wrong.
+    k.catalog.clear_side(side)?
+    let size: u64 = 0
+    let from: i64 = 0
+    loop {
+        let rows: Vec<Held> = []
+        k.catalog.ask_for(EVENTS + k.mark.side, [.Int(from), .Int(MOVED_AT_ONCE.to_i64())]) { st => rows.push(Held { number: int_in(st, 1)?.to_u32(), filed: true, slot: slot_from(bytes_in(st, 0)?)? }) }?
+        if rows.len() == 0 { break }
+        from = rows[rows.len() - 1].number.to_i64() + 1
+        let live = [h for h in rows if h.slot.state == .Live]
+        let drops: Vec<Filed> = []
+        for h in rows {
+            if h.slot.state != .Spent { continue }
+            let e = read_filed(old, h.slot)?
+            drops.push(filed_of(entry_of(k.book.keys.address(e.kind, e.author, e.d()), e.time, 0), h.number, e.id))
+        }
+        drops.sort_unstable_by { a, b => a.cmp(b) }
+        let moves = [Move { slot: h.number, len: h.slot.len, at: h.slot.at } for h in live]
+        size = copy_lines(old, new, mut moves, size)?
+        k.begin()?
+        for i in 0..live.len() { k.catalog.change(SET_EVENT + side, [.Int(live[i].number.to_i64()), .Blob(Slot { at: moves[i].at, ..live[i].slot }.bytes())])? }
+        for e in drops {
+            k.catalog.change(DROP_ENTRY, [.Text(e.bytes())])?
+            k.catalog.change(DROP_ROW + k.mark.side, [.Int(e.slot.to_i64())])?
+        }
+        k.commit()?
+        k.shorten_log(LONG_LOG)?
+    }
+    let m = Mark { side: side, covered: size, tail: tail_of(new, size, k.book.keys)?, number: k.mark.number + 1, turn: k.mark.turn + 1, ..k.mark }
+    // This has to be safe before the new file takes its place. Otherwise neither mark could fit.
+    k.catalog.run("PRAGMA synchronous=FULL")?
+    k.catalog.change(SET_ABOUT, [.Int(NEXT), .Blob(m.bytes())])?
+    k.catalog.run("PRAGMA synchronous=NORMAL")?
+    m
+}
+
+/// An event of the catalog, from the file. If its line isn't what it was, somebody or something has
+/// changed the file, and the index has to be built anew to find out what else is wrong.
+fn read_filed(file: std.os.Fd, s: Slot) -> Event needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let line = std.bytes.Bytes.with_capacity(s.len.to_u64())
+    read_whole(file, s.at, s.len.to_u64(), mut line)?
+    let e = event_of(line.view_of()) ?? fail bsqlite.Error.Corrupt
+    if !std.bytes.eq(e.id, s.id) { fail bsqlite.Error.Corrupt }
+    e
+}
+
+/// Ends everything if the index is damaged. It is thrown away, and the next start builds it anew.
+fn Writer.give_up_on(w: Writer, e: bsqlite.Error) needs { std.sys.Fs } fails { Halt } {
+    if !is_broken(e) { return }
+    remove_index(w.dir) ?? ()
+    fail Halt { why: "the index is damaged ($e), the next start builds it anew" }
+}
+
+/// Has the clerk start over after something went wrong, and gives whether what was to be settled
+/// got into the catalog after all.
+fn Writer.start_over(mut w: Writer) -> bool needs { std.sys.Fs } fails { Halt } {
+    try { w.clerk[0].start_over()? } catch { e => {
+        w.give_up_on(e)?
+        fail Halt { why: "can't open the index again: $e" }
+    } }
+}
+
+/// Lets everybody know how much there is.
+fn Writer.share_size(w: Writer, state: std.sync.Mutex<Shelf>) {
+    let m = w.clerk[0].mark
+    state.with { mut s =>
+        s.book.live = m.live
+        s.book.live_bytes = m.live_bytes
+    }
+}
+
+fn Writer.save_filed(mut w: Writer, e: Event, facts: Facts) -> Saved needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let keys = w.clerk[0].book.keys
+    let old: Vec<Event> = []
+    let dropped: u64 = 0
+    let verdict = try {
+        let v = w.clerk[0].kin(e)?.judge(e, keys)
+        if v is .Keep { gone } {
+            for g in gone {
+                if dropped > MOST_DROPPED { break }
+                let e = with_file(w.log) { file => read_filed(file, g.slot)? }?
+                dropped = dropped + e.count_tags()
+                old.push(move e)
+            }
+        }
+        v
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+        e => {
+            w.give_up_on(e)?
+            // Nothing was changed yet, so what waits only needs another begin.
+            w.clerk[0].roll_back()
+            fail index_error(e)
+        },
+    }
+    let gone = match move verdict {
+        .Known => return .Known,
+        .Older => return .Older,
+        .Deleted => return .Deleted,
+        .Keep { gone } => gone,
+    }
+    if dropped > MOST_DROPPED { return .Excess }
+    let at = w.append(e.line.view_of())?
+    for i in 0..gone.len() { w.clerk[0].drop(gone[i], old[i]) }
+    w.clerk[0].put(e, at, keys.entries_of(e, facts, 0), facts.words)
+    w.clerk[0].mark.saves = w.clerk[0].mark.saves + 1
+    .New { number: w.clerk[0].mark.saves }
+}
+
+/// Whether it is time to settle, when many events are saved one after the other.
+pub fn Writer.is_full(w: Writer) -> bool { w.clerk.len() > 0 && w.clerk[0].is_full() }
+
+/// The same while others are waiting.
+pub fn Writer.has_enough(w: Writer) -> bool { w.clerk.len() > 0 && w.clerk[0].has_enough() }
+
+/// With an index on the disk: has everybody find what was saved. The lines are safe then, too. When
+/// this fails with an `IoError`, all that was saved since the last time is gone again. Without such
+/// an index there is nothing to do.
+pub fn Writer.settle(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    if w.clerk.len() == 0 { return }
+    if w.clerk[0].is_clear() && w.size == w.clerk[0].settled {
+        // Things may have been looked up, though.
+        if try { w.clerk[0].commit()? } is .Err(_) { let _ = w.start_over()? }
+        return
+    }
+    w.sync()?
+    let size = w.size
+    let log = w.log.share()
+    defer { let_go(move log) }
+    let problem: Option<std.sys.IoError> = try {
+        with_file(log) { file => w.clerk[0].settle(file, size)? }?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind: kind, path: path }),
+        e => {
+            w.give_up_on(e)?
+            .Some(index_error(e))
+        },
+    }
+    if problem is .Some(why) {
+        let before = w.clerk[0].settled
+        if !w.start_over()? {
+            // Nobody was told of these events yet.
+            try { with_file(w.log) { file => std.sys.Fs.truncate(file, before)? }? } catch {
+                std.sys.IoError { kind, path: _ } => fail Halt { why: "can't undo a failed write: ${kind.message()}" }
+            }
+            w.size = before
+            w.unsynced = true
+            // They may have been on the disk already, and then they would be back after a loss of power.
+            w.sync()?
+            fail why
+        }
+        w.clerk[0].settled = size
+    }
+    w.share_size(state)
+}
+
+/// Forgets a change that went wrong because of `e` or the file, though not what the file says about
+/// it, and gives back what there is to tell. Nothing else may be waiting.
+fn Writer.forget(mut w: Writer, state: std.sync.Mutex<Shelf>, e: Option<bsqlite.Error>, move why: std.sys.IoError) -> std.sys.IoError needs { std.sys.Fs } fails { Halt } {
+    if e is .Some(problem) { w.give_up_on(problem)? }
+    let _ = w.start_over()?
+    w.clerk[0].settled = w.size
+    // Some of it may have been done before that.
+    w.share_size(state)
+    move why
+}
+
+fn Writer.remove_filed(mut w: Writer, state: std.sync.Mutex<Shelf>, m: Marker) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    w.settle(state)?
+    let any = try { w.clerk[0].has_any(m)? } catch { e => {
+        w.give_up_on(e)?
+        fail index_error(e)
+    } }
+    if !any { return 0 }
+    let at = w.append(m.line().view_of())?
+    w.sync()?
+    let size = w.size
+    let log = w.log.share()
+    defer { let_go(move log) }
+    let n = try {
+        with_file(log) { file =>
+            let n = w.clerk[0].remove(file, m, at)?
+            w.clerk[0].settle(file, size)?
+            n
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail w.forget(state, .None, std.sys.IoError { kind: kind, path: path })?,
+        e => fail w.forget(state, .Some(e), index_error(e))?,
+    }
+    w.share_size(state)
+    n
+}
+
+fn Writer.sweep_filed(mut w: Writer, state: std.sync.Mutex<Shelf>, now: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    w.settle(state)?
+    let log = w.log.share()
+    defer { let_go(move log) }
+    let n = try { with_file(log) { file => w.clerk[0].sweep(file, now)? }? } catch {
+        std.sys.IoError { kind, path } => fail w.forget(state, .None, std.sys.IoError { kind: kind, path: path })?,
+        e => fail w.forget(state, .Some(e), index_error(e))?,
+    }
+    if n > 0 { w.share_size(state) }
+    n
+}
+
+/// Does what an index on the disk needs from time to time, and has a look at what others say of it.
+pub fn Writer.tend(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    if w.clerk.len() == 0 { return }
+    let broken = state.with { s => s.broken }
+    if broken { w.give_up_on(.Corrupt)? }
+    w.settle(state)?
+    try { w.clerk[0].tend()? } catch {
+        std.sys.IoError { kind, path } => fail w.forget(state, .None, std.sys.IoError { kind: kind, path: path })?,
+        e => fail w.forget(state, .Some(e), index_error(e))?,
+    }
+}
+
+/// Writes the new file and gives it the name of the old one.
+fn Writer.write_anew(mut w: Writer, state: std.sync.Mutex<Shelf>) -> (std.os.Fd, Mark) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    let file = std.sys.Fs.open(new_path(w.dir), .ReadWriteCreateTrunc)?
+    errdefer {
+        std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.remove(new_path(w.dir)) ?? ()
+    }
+    let before = w.log.share()
+    defer { let_go(move before) }
+    let next = try { with_file(before) { old => w.clerk[0].move_events(old, file)? }? } catch {
+        std.sys.IoError { kind, path } => fail w.forget(state, .None, std.sys.IoError { kind: kind, path: path })?,
+        e => fail w.forget(state, .Some(e), index_error(e))?,
+    }
+    w.put_in_place(file)?
+    (move file, next)
+}
+
+/// Everybody goes on asking meanwhile. Those who began before the switch see the old places of the
+/// events, and have the old file pinned.
+fn Writer.compact_filed(mut w: Writer, state: std.sync.Mutex<Shelf>) needs { std.sys.Fs } fails { std.sys.IoError, Halt } {
+    w.settle(state)?
+    w.sync()?
+    let (file, next) = w.write_anew(state)?
+    let log = std.sync.Shared.new(Log { raw: std.os.into_raw(move file) })
+    let_go(std.mem.replace(mut w.log, log.share()))
+    w.size = next.covered
+    // Whoever sees the new mark finds the new file, too.
+    let prepared = try { w.clerk[0].catalog.prepare_switch(next)? }
+    let turned = prepared
+    let_go(state.with { mut s =>
+        if prepared is .Ok(_) { turned = try { w.clerk[0].catalog.run("COMMIT")? } }
+        s.number = next.number
+        std.mem.replace(mut s.log, move log)
+    })
+    if turned is .Err(e) {
+        w.give_up_on(e)?
+        fail Halt { why: "can't switch to the new file in the index ($e), the next start does it" }
+    }
+    w.clerk[0].mark = next
+    w.clerk[0].settled = next.covered
+    // When this goes wrong, the next time does it.
+    if try { w.clerk[0].catalog.clear_side(1 - next.side)? } is .Err(_) { let _ = w.start_over()? }
+}

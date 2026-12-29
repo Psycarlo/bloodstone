@@ -86,9 +86,9 @@ fn watch_members(c: Config, h: Hall, first: Option<Look>) needs { std.sys.Fs, st
     }
 }
 
-fn run_server(server: u64, listener: i32, most: u64, c: Config, keys: Keys, h: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, Secp, System } {
+fn run_server(server: u64, listener: i32, most: u64, c: Config, h: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, Secp, System } {
     try {
-        let w = Worker { server: server, config: c.clone(), keys: keys, standing: h.standing(), pins: Pins.new(), secp: SecpContext.open()?, tally: Tally.new() }
+        let w = Worker.open(server, c, h)?
         defer { Worker.close(move w) }
         serve(listener, most, mut w, h)?
     } catch {
@@ -142,8 +142,7 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
     defer { std.sys.Fs.Lock.release(move lock) }
     let rules = read_rules(c.dir)?
     if has_id(rules.banned_keys, c.owner) { fail Bad { why: "the owner is banned in ${rules_path(c.dir)}" } }
-    let keys = Keys.random(c.searches)?
-    let (shelf, w, loaded) = open_shelf(c.dir, keys)?
+    let (shelf, w, loaded) = open_store(c.dir, Keys.random(c.searches)?, c.filed)?
     let h = Hall.new(move shelf, move w, Gate.new(c, std.crypto.SipKey.random()?, std.sys.Clock.now()), c, members, rules)
     defer { Hall.close(move h) }
     report_loaded(c.dir, loaded)
@@ -177,7 +176,7 @@ fn run(c: Config) needs { std.sys.Host, std.tasks.Tasks, Secp, System } fails { 
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         all.push(fork { run_saver(h) })
         all.push(fork { run_stopper(h, asked) })
-        for i in 0..c.threads { all.push(fork { run_server(i, listener, most, c, keys, h) }) }
+        for i in 0..c.threads { all.push(fork { run_server(i, listener, most, c, h) }) }
         if c.blossom {
             all.push(fork { run_keeper(h, h.files[0]) })
             all.push(fork { run_files(h, h.files[0]) })
@@ -204,10 +203,12 @@ pub fn main() -> u8 {
                 run(read_config(file)?)?
                 0u8
             } else if command == "export" && args.len() == 2 {
-                export_to(dir_setting(file), args[1])?
+                let filed = filed_setting(file)?
+                export_to(dir_setting(file), args[1], filed, filed && searches_setting(file)?)?
                 0
             } else if command == "import" && args.len() == 2 {
-                if import_from(dir_setting(file), args[1])? { 0 } else { 1 }
+                let filed = filed_setting(file)?
+                if import_from(dir_setting(file), args[1], filed, filed && searches_setting(file)?)? { 0 } else { 1 }
             } else if command == "import-files" && args.len() == 3 {
                 if import_files_from(dir_setting(file), args[1], args[2])? { 0 } else { 1 }
             } else if command == "version" || command == "--version" {
