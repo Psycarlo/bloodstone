@@ -54,30 +54,32 @@ fn export_lines(file: std.os.Fd, keys: Keys, now: u64, mut out: std.bytes.Bytes)
 /// Where the lines of all events are, by the index on the disk, for more events than fit into memory.
 fn Catalog.places(mut c: Catalog, m: Mark, now: u64) -> Vec<(u64, u32)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let expired: Set<u32> = Set.new()
-    let from = bound_of(c.keys.expiry(), back_of(now))
+    let (from, to) = bounds_of(c.keys.expiry(), 0, now)
     loop {
-        let some = c.list(from, bound_of(c.keys.expiry(), back_of(0) + 1), PAGE)?
+        let some = c.next_page(mut from, to, PAGE)?
         if some.len() == 0 { break }
         for e in some { let _ = expired.insert(e.slot) }
-        from = some[some.len() - 1].after()
     }
     let all: Vec<(u64, u32)> = []
-    from = bound_of(c.keys.all(), 0)
+    let (from, to) = bounds_of(c.keys.all(), 0, MAX_NUMBER)
     loop {
-        let some = c.list(from, bound_of(c.keys.all(), back_of(0) + 1), PAGE)?
+        let some = c.next_page(mut from, to, PAGE)?
         if some.len() == 0 { return move all }
         for e in some {
             if expired.contains(e.slot) { continue }
             let s = c.event(m.side, e.slot)? ?? continue
             all.push((s.at, s.len))
         }
-        from = some[some.len() - 1].after()
     }
 }
 
-/// The same as `export_lines` from the index on the disk, as it is now, if it is one for the file.
-/// `take` gets the lines in pieces.
-fn export_filed(dir: str, now: u64, take: |[u8]| -> () fails E) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, E } {
+/// The number of a file, and how large it was.
+@derive(Copy)
+struct Seen { number: u64, size: u64 }
+
+/// The same as `export_lines` from the index on the disk, if it is one for the file and has all of it.
+/// `take` gets the lines in pieces. `seen` is what the last try saw, and becomes what this one does.
+fn export_filed(dir: str, now: u64, mut seen: Option<Seen>, take: |[u8]| -> () fails E) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError, E } {
     if !std.sys.Fs.exists(index_path(dir))? { return .None }
     let c = Catalog.open(dir)?
     defer { Catalog.close(move c) }
@@ -85,7 +87,13 @@ fn export_filed(dir: str, now: u64, take: |[u8]| -> () fails E) -> Option<u64> n
     let m = c.mark()?
     let file = std.sys.Fs.open(events_path(dir), .Read)?
     defer { std.sys.Fs.close_quiet(move file) }
-    if !m.fits(file, std.sys.Fs.size(file)?, c.keys)? { return .None }
+    let size = std.sys.Fs.size(file)?
+    if !m.fits(file, size, c.keys)? { return .None }
+    // While a relay is running, there can be lines that aren't in the index yet, but not for long. An
+    // index that nobody takes care of never gets them.
+    let before = std.mem.replace(mut seen, .Some(Seen { number: m.number, size: size }))
+    let whole = m.covered == size || (before is .Some(s) && s.number == m.number && m.covered >= s.size)
+    if !whole { return .None }
     let places = c.places(m, now)?
     // Lines stay where they are in this file, and a relay can't tidy up its index before this is over.
     c.end()
@@ -121,12 +129,12 @@ fn refresh_index(dir: str, searches: bool) needs { std.sys.Fs, std.tasks.Tasks, 
 }
 
 /// Writes a new file piece by piece. It only gets its name when it is whole.
-fn write_filed(dir: str, path: str, now: u64) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+fn write_filed(dir: str, path: str, now: u64, mut seen: Option<Seen>) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let part = "$path.part"
     let to = std.sys.Fs.open(part, .ReadWriteCreateTrunc)?
     defer { std.sys.Fs.close_quiet(move to) }
     errdefer { std.sys.Fs.remove(part) ?? () }
-    let count = export_filed(dir, now) { piece => std.sys.Fs.write_all(to, piece)? }?
+    let count = export_filed(dir, now, mut seen) { piece => std.sys.Fs.write_all(to, piece)? }?
     if count is .None {
         std.sys.Fs.remove(part)?
         return .None
@@ -146,10 +154,11 @@ pub fn export_to(dir: str, path: str, filed: bool, searches: bool) needs { std.s
         refresh_index(dir, searches)?
         // Right when a relay puts a new file in place, the index may not fit for a moment, and while it
         // starts nobody else gets at it.
+        let seen: Option<Seen> = .None
         for _ in 0..10 {
-            let count = try { write_filed(dir, path, seconds_now())? } catch {
+            let count = try { write_filed(dir, path, seconds_now(), mut seen)? } catch {
                 std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
-                e => if e == .Busy { .None } else { fail index_error(e) },
+                e => if e == .Busy || e == .Unsupported { .None } else { fail index_error(e) },
             }
             if count is .Some(n) {
                 std.sys.Stdio.eprintln("exported ${counted(n, "event")} to $path")
@@ -157,7 +166,7 @@ pub fn export_to(dir: str, path: str, filed: bool, searches: bool) needs { std.s
             }
             std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
         }
-        std.sys.Stdio.eprintln("bloodstone: a relay without an index on the disk is running, so all events are read")
+        std.sys.Stdio.eprintln("bloodstone: the running relay has no index on the disk, or isn't done with it, so all events are read into memory")
     }
     let keys = Keys.random(false)?
     let lines = std.bytes.Bytes.new()

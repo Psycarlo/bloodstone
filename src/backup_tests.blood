@@ -228,3 +228,38 @@ test "a backup is the same wherever the index is" (seed: u64) {
         assert std.sys.Fs.read("/disk.jsonl")? == std.sys.Fs.read("/memory.jsonl")?
     }
 }
+
+test "an index that lacks something is no source for a backup" {
+    provide { Archive, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100000000000 })
+        std.sys.Fs.make_dir_all("/d")?
+        let lines = ""
+        for i in 0..6u64 {
+            let line = "${wire(signed_by(OWNER, 1, 50 - i, "[]", "note $i")?)}\n"
+            lines.push(line)
+            // Only the first three get into the index.
+            let (shelf, writer, _) = open_store("/d", test_keys(), i < 3)?
+            let state = std.sync.Mutex.new(move shelf)
+            defer { std.sync.Mutex.into_inner(move state).close() }
+            defer { writer.close() }
+            let _ = writer.save(state, parse_event(std.bytes.of_str(line.trim()))?)?
+            writer.finish(state)?
+        }
+        let lock = lock_dir("/d")?
+        defer { std.sys.Fs.Lock.release(move lock) }
+        // The relay that is running keeps its index in memory.
+        assert std.sys.Fs.exists("/d/index.db")?
+        export_to("/d", "/one.jsonl", true, true)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("/one.jsonl")?) == lines
+        // It has just begun to build one.
+        remove_index("/d")?
+        let file = std.sys.Fs.open(events_path("/d"), .Read)?
+        defer { std.sys.Fs.close_quiet(move file) }
+        let clerk = Clerk.open("/d", file, test_keys())?
+        defer { Clerk.close(move clerk) }
+        assert clerk.mark.covered == 0
+        export_to("/d", "/two.jsonl", true, true)?
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("/two.jsonl")?) == lines
+        assert !std.sys.Fs.exists("/two.jsonl.part")?
+    }
+}
