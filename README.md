@@ -3,6 +3,7 @@
 <div align="center">
 <h1>Bloodstone</h1>
 <p>Nostr relay for teams, private or public, written in Blood</p>
+<p><a href="https://ngmisl.github.io/awesome-blood/"><img src="https://img.shields.io/badge/Awesome-Blood-7a1f2b" alt="Awesome Blood"></a></p>
 </div>
 
 By default only members can read, and an event is kept only if a member wrote it or sent it. Strangers don't even get a count. If you want, anyone can read, write, or both. Bloodstone is a single small program written in [Blood](https://github.com/anomalyco/blood). Your events aren't locked up in a database: they are lines of JSON in a file you can open, copy and take with you.
